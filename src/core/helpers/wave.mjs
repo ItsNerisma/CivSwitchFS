@@ -470,6 +470,169 @@ export function nulWrites(desired) {
  * Returns the gate verdict, the pin handle the next wave has to reuse, and the
  * counter vectors the timing fit reads.
  */
+// A CMIF result code with its description bits masked off, except for the
+// 0xFFFFFFFF "not sent" sentinel which is left whole.
+function canonicalResultCode(result) {
+    var raw = Number(result) >>> 0;
+    return raw === 0xFFFFFFFF ? raw : raw & 0x3FFFFF;
+}
+
+// Diff the rename-input path buffers captured before the wave against their
+// state now: which buffers changed and which drifted from the expected bytes.
+// Returns null when no before-snapshot was taken.
+function diffRenameInputBuffers(input) {
+    if (!input.renamePathBuffers || !input.renameInputBefore) {
+        return null;
+    }
+
+    var renameBufferAfter = snapshotRenamePathBuffers(input.renamePathBuffers);
+    var renameBufferNames = ["fillerSource", "fillerDestination",
+        "guardSource", "guardDestination"];
+    var changedRenameBuffers = [];
+    var unexpectedRenameBuffers = [];
+    for (var rbi = 0; rbi < renameBufferNames.length; rbi++) {
+        var bufferName = renameBufferNames[rbi];
+        var beforeBuffer = input.renameInputBefore.buffers?.[bufferName];
+        var afterBuffer = renameBufferAfter?.[bufferName];
+
+        if (!beforeBuffer?.available || !afterBuffer?.available) {
+            unexpectedRenameBuffers.push(bufferName + ":unavailable");
+            continue;
+        }
+
+        if (beforeBuffer.hash !== afterBuffer.hash) {
+            changedRenameBuffers.push(bufferName);
+        }
+
+        if (!beforeBuffer.matchesExpected || !afterBuffer.matchesExpected) {
+            var mismatch = !afterBuffer.matchesExpected
+                ? afterBuffer.firstDiff : beforeBuffer.firstDiff;
+            unexpectedRenameBuffers.push(bufferName + "@" +
+                (mismatch ? mismatch.offset : "unknown"));
+        }
+    }
+    var descriptorSnapshot = input.renameInputBefore.descriptors;
+    return {
+        before: input.renameInputBefore.buffers,
+        after: renameBufferAfter,
+        changedBuffers: changedRenameBuffers,
+        unexpectedBuffers: unexpectedRenameBuffers,
+        descriptors: descriptorSnapshot,
+        descriptorsOk: Boolean(descriptorSnapshot?.allMatch),
+        buffersUnchanged: changedRenameBuffers.length === 0,
+        buffersMatchExpected: unexpectedRenameBuffers.length === 0
+    };
+}
+
+// Worker start/finish spans for the wave, the trigger's span, and the overlap
+// qualification derived from them.
+function analyzeWaveOverlap(waveData, sendIndices, config) {
+    var spans = collectSpans(waveData.frames, sendIndices, config.roleLabels);
+    var trigSpan = null;
+    for (var si = 0; si < spans.length; si++) {
+        if (spans[si].name === "trigger") {
+            trigSpan = spans[si];
+        }
+    }
+    var overlap = qualifyOverlap(spans, trigSpan, config.overlapRoles,
+                                 config.throughRoles, config.heldRoles);
+    return { spans: spans, trigSpan: trigSpan, overlap: overlap };
+}
+
+// The three guard gate samples the trigger left behind, whether any of them
+// aborted the trigger, and how many protected roles reported done.
+function readGateSamples(gates, config) {
+    var scv = Number(read32(gates.sampledCompleted)) >>> 0;
+    var sev = Number(read32(gates.sampledEarlyHole)) >>> 0;
+    var ssv = Number(read32(gates.spacingDecision)) >>> 0;
+    var triggerAborted = scv !== 0 || sev !== 0 || ssv !== 0;
+    var protectedDone = config.protectedRoles.filter(function(role) {
+        return Number(read8(gates.roleDoneFlags + BigInt(role))) !== 0;
+    }).length;
+    return {
+        scv: scv, sev: sev, ssv: ssv,
+        triggerAborted: triggerAborted, protectedDone: protectedDone
+    };
+}
+
+// Per-role CMIF reply results for the wave, addressed by name through ROLE.
+// resultAt returns a role's result code (or the 0xFFFFFFFF not-sent sentinel);
+// typeAt returns the entry type a successful reply carries, or -1.
+function gatherRoleResults(waveData, sendIndices, REQ, config) {
+    var ROLE = config.ROLE;
+    var sendCodes = [];
+    for (var ci = 0; ci < sendIndices.length; ci++) {
+        sendCodes.push(roleSendCode(waveData.frames, ci, sendIndices[ci]));
+    }
+    var transportOk = sendCodes.filter(function(c) {
+        return c === 0;
+    }).length;
+    var resultAt = function(index) {
+        if (sendCodes[index] !== 0) {
+            return 0xFFFFFFFF;
+        }
+
+        return Number(cmifReply(REQ[index]).result) >>> 0;
+    };
+    var typeAt = function(index, result) {
+        if (result !== 0 || sendCodes[index] !== 0) {
+            return -1;
+        }
+
+        var reply = cmifReply(REQ[index]);
+        return Number(read32(REQ[index] + BigInt(reply.data))) >>> 0;
+    };
+
+    var commitResult = resultAt(ROLE.COMMIT);
+    var readResult = resultAt(ROLE.BOTTLENECK);
+    var tailResults = [ROLE.FRAG0, ROLE.FRAG1, ROLE.FRAG2, ROLE.FRAG3].map(resultAt);
+    var canaryResult = resultAt(ROLE.CANARY);
+    var canaryType = typeAt(ROLE.CANARY, canaryResult);
+    var triggerResult = resultAt(ROLE.TRIGGER);
+    var triggerType = typeAt(ROLE.TRIGGER, triggerResult);
+    var fillerRoles = [ROLE.FILLER0, ROLE.FILLER1].filter(function(role) {
+        return config.workerRoles.indexOf(role) >= 0;
+    });
+    var fillerResults = fillerRoles.map(resultAt);
+    var guardResults = [ROLE.GUARD0, ROLE.GUARD1].map(resultAt);
+    return {
+        sendCodes: sendCodes,
+        transportOk: transportOk,
+        commitResult: commitResult,
+        readResult: readResult,
+        tailResults: tailResults,
+        canaryResult: canaryResult,
+        canaryType: canaryType,
+        triggerResult: triggerResult,
+        triggerType: triggerType,
+        fillerRoles: fillerRoles,
+        fillerResults: fillerResults,
+        guardResults: guardResults
+    };
+}
+
+// The paths whose reply drifted from the benign baseline (canary not a healthy
+// file, or a filler/guard whose code is not the expected 0x202).
+function collectChangedPaths(roles, config) {
+    var changedPaths = [];
+
+    if (roles.canaryResult !== 0 || roles.canaryType !== 1) {
+        changedPaths.push("canary");
+    }
+
+    for (var fi = 0; fi < roles.fillerResults.length; fi++) {
+        if (canonicalResultCode(roles.fillerResults[fi]) !== 0x202) {
+            changedPaths.push(config.roleLabels[roles.fillerRoles[fi]]);
+        }
+    }
+    for (var gi = 0; gi < roles.guardResults.length; gi++) {
+        if (canonicalResultCode(roles.guardResults[gi]) !== 0x202) {
+            changedPaths.push("guard" + gi);
+        }
+    }
+    return changedPaths;
+}
+
 export function analyzeWave(profile, wave, waveData, group, createPinThisWave, input) {
     const config = input.config;
     const REQ = input.REQ;
@@ -490,70 +653,19 @@ export function analyzeWave(profile, wave, waveData, group, createPinThisWave, i
     const savedHandle = input.savedHandle;
     const setupPath = input.setupPath;
     const setupPkt = input.setupPkt;
-    var renameInputDiagnostics = null;
+    var renameInputDiagnostics = diffRenameInputBuffers(input);
 
-    if (input.renamePathBuffers && input.renameInputBefore) {
-        var renameBufferAfter = snapshotRenamePathBuffers(input.renamePathBuffers);
-        var renameBufferNames = ["fillerSource", "fillerDestination",
-            "guardSource", "guardDestination"];
-        var changedRenameBuffers = [];
-        var unexpectedRenameBuffers = [];
-        for (var rbi = 0; rbi < renameBufferNames.length; rbi++) {
-            var bufferName = renameBufferNames[rbi];
-            var beforeBuffer = input.renameInputBefore.buffers?.[bufferName];
-            var afterBuffer = renameBufferAfter?.[bufferName];
+    var waveOverlap = analyzeWaveOverlap(waveData, sendIndices, config);
+    var spans = waveOverlap.spans;
+    var trigSpan = waveOverlap.trigSpan;
+    var overlap = waveOverlap.overlap;
 
-            if (!beforeBuffer?.available || !afterBuffer?.available) {
-                unexpectedRenameBuffers.push(bufferName + ":unavailable");
-                continue;
-            }
-
-            if (beforeBuffer.hash !== afterBuffer.hash) {
-                changedRenameBuffers.push(bufferName);
-            }
-
-            if (!beforeBuffer.matchesExpected || !afterBuffer.matchesExpected) {
-                var mismatch = !afterBuffer.matchesExpected
-                    ? afterBuffer.firstDiff : beforeBuffer.firstDiff;
-                unexpectedRenameBuffers.push(bufferName + "@" +
-                    (mismatch ? mismatch.offset : "unknown"));
-            }
-        }
-        var descriptorSnapshot = input.renameInputBefore.descriptors;
-        renameInputDiagnostics = {
-            before: input.renameInputBefore.buffers,
-            after: renameBufferAfter,
-            changedBuffers: changedRenameBuffers,
-            unexpectedBuffers: unexpectedRenameBuffers,
-            descriptors: descriptorSnapshot,
-            descriptorsOk: Boolean(descriptorSnapshot?.allMatch),
-            buffersUnchanged: changedRenameBuffers.length === 0,
-            buffersMatchExpected: unexpectedRenameBuffers.length === 0
-        };
-    }
-
-    var canonicalResultCode = function(result) {
-        var raw = Number(result) >>> 0;
-        return raw === 0xFFFFFFFF ? raw : raw & 0x3FFFFF;
-    };
-    var spans = collectSpans(waveData.frames, sendIndices, config.roleLabels);
-    var trigSpan = null;
-    for (var si = 0; si < spans.length; si++) {
-        if (spans[si].name === "trigger") {
-            trigSpan = spans[si];
-        }
-    }
-    var overlap = qualifyOverlap(spans, trigSpan, config.overlapRoles,
-                                 config.throughRoles, config.heldRoles);
-
-    var scv = Number(read32(gates.sampledCompleted)) >>> 0;
-    var sev = Number(read32(gates.sampledEarlyHole)) >>> 0;
-    var ssv = Number(read32(gates.spacingDecision)) >>> 0;
-    var triggerAborted = scv !== 0 || sev !== 0 || ssv !== 0;
-
-    var protectedDone = config.protectedRoles.filter(function(role) {
-        return Number(read8(gates.roleDoneFlags + BigInt(role))) !== 0;
-    }).length;
+    var gateSamples = readGateSamples(gates, config);
+    var scv = gateSamples.scv;
+    var sev = gateSamples.sev;
+    var ssv = gateSamples.ssv;
+    var triggerAborted = gateSamples.triggerAborted;
+    var protectedDone = gateSamples.protectedDone;
 
     var pinSent = roleSendCode(waveData.frames, 9, pinSendIndex) === 0;
     var pinReply;
@@ -651,41 +763,18 @@ export function analyzeWave(profile, wave, waveData, group, createPinThisWave, i
             (createPinThisWave ? config.PINNING_ALLOCATION_BYTES : 0) -
             group.before[5]) <= config.HEAP_JITTER_BYTES);
 
-    var sendCodes = [];
-    for (var ci = 0; ci < sendIndices.length; ci++) {
-        sendCodes.push(roleSendCode(waveData.frames, ci, sendIndices[ci]));
-    }
-    var transportOk = sendCodes.filter(function(c) {
-        return c === 0;
-    }).length;
-    var resultAt = function(index) {
-        if (sendCodes[index] !== 0) {
-            return 0xFFFFFFFF;
-        }
-
-        return Number(cmifReply(REQ[index]).result) >>> 0;
-    };
-    var typeAt = function(index, result) {
-        if (result !== 0 || sendCodes[index] !== 0) {
-            return -1;
-        }
-
-        var reply = cmifReply(REQ[index]);
-        return Number(read32(REQ[index] + BigInt(reply.data))) >>> 0;
-    };
-
-    var commitResult = resultAt(0);
-    var readResult = resultAt(1);
-    var tailResults = [2, 3, 4, 5].map(resultAt);
-    var canaryResult = resultAt(6);
-    var canaryType = typeAt(6, canaryResult);
-    var triggerResult = resultAt(12);
-    var triggerType = typeAt(12, triggerResult);
-    var fillerRoles = [7, 8].filter(function(role) {
-        return config.workerRoles.indexOf(role) >= 0;
-    });
-    var fillerResults = fillerRoles.map(resultAt);
-    var guardResults = [10, 11].map(resultAt);
+    var roles = gatherRoleResults(waveData, sendIndices, REQ, config);
+    var sendCodes = roles.sendCodes;
+    var transportOk = roles.transportOk;
+    var commitResult = roles.commitResult;
+    var readResult = roles.readResult;
+    var tailResults = roles.tailResults;
+    var canaryResult = roles.canaryResult;
+    var canaryType = roles.canaryType;
+    var triggerResult = roles.triggerResult;
+    var triggerType = roles.triggerType;
+    var fillerResults = roles.fillerResults;
+    var guardResults = roles.guardResults;
     var health = queryCanaryHealth({canaryPath, savedHandle, setupPath, setupPkt});
 
     var canaryStart = readFrameResult(waveData.frames[6].frame, sendIndices[6] - 1);
@@ -706,22 +795,7 @@ export function analyzeWave(profile, wave, waveData, group, createPinThisWave, i
         pinFirstWaveQualified = pinShapeOk && pinWindowOk && pinCostOk && restored;
     }
 
-    var changedPaths = [];
-
-    if (canaryResult !== 0 || canaryType !== 1) {
-        changedPaths.push("canary");
-    }
-
-    for (var fi = 0; fi < fillerResults.length; fi++) {
-        if (canonicalResultCode(fillerResults[fi]) !== 0x202) {
-            changedPaths.push(config.roleLabels[fillerRoles[fi]]);
-        }
-    }
-    for (var gi = 0; gi < guardResults.length; gi++) {
-        if (canonicalResultCode(guardResults[gi]) !== 0x202) {
-            changedPaths.push("guard" + gi);
-        }
-    }
+    var changedPaths = collectChangedPaths(roles, config);
 
     var selectedMarker = triggerResult === 0 && triggerType === 1;
     var observedCanaryRedirect = canaryResult === 0 && canaryType === 0 &&
