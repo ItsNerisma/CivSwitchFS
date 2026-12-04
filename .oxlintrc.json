@@ -77,7 +77,6 @@
         "createGateBlock": "writable",
         "createRawWorker": "writable",
         "createScratchTree": "writable",
-        "createWaveDiag": "writable",
         "endAllocationTracking": "writable",
         "executeWave": "writable",
         "extractRoleTimings": "writable",
