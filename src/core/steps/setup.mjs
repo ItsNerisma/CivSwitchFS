@@ -671,19 +671,18 @@ export function applyCmifContexts({
  * copy to restore from before the next wave.
  */
 export async function prepareWaveInfrastructure({
-    helpers,
-    REQ,
-    clearPkt,
-    pinPkt,
-    prePkt,
-    rootClones,
-    saveClones,
-    storageHandle,
-    triggerBuf,
-    triggerHandle,
     config,
-    rootSession
+    helpers,
+    packets,
+    handles,
+    buffers
 }) {
+    // Caller passes its cohesive bundles; unpack the fields used below.
+    const {REQ, clearPkt, pinPkt, prePkt} = packets;
+    const {rootClones, saveClones, storageHandle, triggerHandle,
+        rootSession} = handles;
+    const {triggerBuf} = buffers;
+
     const roleHandles = [
         saveClones[0], storageHandle, rootClones[0], rootClones[1],
         rootClones[2], rootClones[3], saveClones[1], saveClones[2],

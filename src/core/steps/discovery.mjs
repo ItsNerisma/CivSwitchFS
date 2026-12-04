@@ -300,16 +300,14 @@ export async function qualifyAddressPlan({
     helpers,
     addressCopy,
     aliasInstalled,
-    candidateHandle,
     collectTimingProfile = false,
     reportProgress = null,
     shouldStop = null,
     pointerCandidates,
     primeHex,
-    rootSession,
-    savedHandle,
-    storageHandle,
+    handles
 }) {
+    const {candidateHandle, rootSession, savedHandle, storageHandle} = handles;
     let addressPlan = null;
     let addressReadVerified = false;
     let metadataAnchorChecks = 0;
