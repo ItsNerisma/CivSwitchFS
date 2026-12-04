@@ -1,5 +1,17 @@
 // HIPC transport helpers: packet construction, descriptors and dispatch.
 
+/*
+ * CMIF framing magics. Every cmif request body opens with the tag "SFCI"
+ * (Switch Framework Command Input) and every reply with "SFCO" (...Output),
+ * stored as a little-endian u32. Three forms because the call sites differ:
+ * SFCI_MAGIC is the BigInt passed to write32; SFCI_MAGIC_WORD is the same tag
+ * as a plain number, for prepPacket's extra-word list; SFCO_MAGIC is the number
+ * a reply's magic word is compared against.
+ */
+var SFCI_MAGIC = 0x49434653n;
+var SFCI_MAGIC_WORD = 0x49434653;
+var SFCO_MAGIC = 0x4F434653;
+
 // ----- Low-level IPC -----
 
 /*
@@ -50,6 +62,32 @@ function writeXDesc(buf, descOffset, dataAddr, dataSize, descriptorIndex) {
         (descriptorIndex & 0x3F);
     write32(buf + BigInt(descOffset), BigInt(word0 >>> 0));
     write32(buf + BigInt(descOffset + 4), BigInt(addrLow >>> 0));
+}
+
+/*
+ * Write an A (send) or B (receive) map-alias buffer descriptor: three u32 words
+ * at descOffset giving the buffer size, its low address word, and a packed word
+ * holding the descriptor mode plus the high bits of the address and size.
+ *
+ *   word0 = size[31:0]
+ *   word1 = address[31:0]
+ *   word2 = mode | address[38:36]<<2 | size[35:32]<<24 | address[35:32]<<28
+ *
+ * A and B descriptors share this layout; they differ only in which count the
+ * HIPC header declares (the 1<<20 send / 1<<24 receive bit in prepPacket's tag0).
+ * mode is the low transfer flag (1 = map-alias non-secure, 0 = secure).
+ */
+function writeMapAliasDesc(buf, descOffset, address, size, mode) {
+    const addr = BigInt(address);
+    const length = BigInt(size);
+    const base = buf + BigInt(descOffset);
+    const word2 = (BigInt(mode >>> 0) |
+        (((addr >> 36n) & 0x7n) << 2n) |
+        (((length >> 32n) & 0xFn) << 24n) |
+        (((addr >> 32n) & 0xFn) << 28n)) & 0xFFFFFFFFn;
+    write32(base, length & 0xFFFFFFFFn);
+    write32(base + 4n, addr & 0xFFFFFFFFn);
+    write32(base + 8n, word2);
 }
 
 /*

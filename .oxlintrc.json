@@ -34,6 +34,9 @@
         "RootLayout": "writable",
         "SEND": "writable",
         "SETB": "writable",
+        "SFCI_MAGIC": "writable",
+        "SFCI_MAGIC_WORD": "writable",
+        "SFCO_MAGIC": "writable",
         "SIGNAL": "writable",
         "SLEEP": "writable",
         "SM_Finalize": "writable",
@@ -77,7 +80,6 @@
         "createGateBlock": "writable",
         "createRawWorker": "writable",
         "createScratchTree": "writable",
-        "createWaveDiag": "writable",
         "endAllocationTracking": "writable",
         "executeWave": "writable",
         "extractRoleTimings": "writable",
@@ -147,6 +149,7 @@
         "write8": "writable",
         "writeDirtyData": "writable",
         "writeDomainRequestHeader": "writable",
+        "writeMapAliasDesc": "writable",
         "writeStr": "writable",
         "writeXDesc": "writable",
         "write_bytes": "writable"
@@ -158,6 +161,7 @@
         "logs/**",
         "node_modules/**",
         "persist/**",
+        "test/**",
         "test-payloads/**"
     ],
     "overrides": [

@@ -632,14 +632,7 @@ async function openStorageAndWorkers(ctx) {
     }
 
     const waveInfrastructure = await prepareWaveInfrastructure({
-        config, helpers, REQ: packets.REQ,
-        clearPkt: packets.clearPkt, pinPkt: packets.pinPkt,
-        prePkt: packets.prePkt, rootClones: handles.rootClones,
-        saveClones: handles.saveClones,
-        rootSession: handles.rootSession,
-        storageHandle: handles.storageHandle,
-        triggerBuf: buffers.triggerBuf,
-        triggerHandle: handles.triggerHandle
+        config, helpers, packets, handles, buffers
     });
 
     if (!waveInfrastructure?.ok) {
@@ -922,15 +915,12 @@ async function qualifyAddressPhase(ctx) {
     const address = await qualifyAddressPlan({
         config, helpers, addressCopy: ctx.addressCopy,
         aliasInstalled: ctx.alias.aliasInstalled,
-        candidateHandle: handles.candidateHandle,
         collectTimingProfile: true,
         reportProgress: reportAddressProgress,
         shouldStop: () => ctx.runControl?.stopRequested === true,
         pointerCandidates: ctx.release.pointerCandidates,
         primeHex: ctx.candidate.primeHex,
-        rootSession: handles.rootSession,
-        savedHandle: handles.savedHandle,
-        storageHandle: handles.storageHandle
+        handles
     });
 
     const addressElapsedMs = Date.now() - addressStartedAt;

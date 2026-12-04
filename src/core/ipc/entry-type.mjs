@@ -1,6 +1,7 @@
 import coreRuntime from "../runtime.mjs";
 
 const {
+    SFCI_MAGIC,
     allocPage,
     cmifReply,
     prepPacket,
@@ -11,7 +12,6 @@ const {
     writeXDesc
 } = coreRuntime;
 
-const SFCI_MAGIC = 0x49434653n;
 const GET_ENTRY_TYPE_COMMAND = 7n;
 
 /**

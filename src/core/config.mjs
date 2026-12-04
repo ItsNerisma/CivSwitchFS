@@ -1,6 +1,20 @@
 // Start with the detailed wave summaries off. Controller Y toggles them at runtime.
 export const VERBOSE_LOGGING = false;
 
+/*
+ * Named worker-role slot indices. These are the positional indices the groom
+ * uses throughout (frame building, result parsing, the protectedRoles sweep) in
+ * place of bare integers like 1, 9 or 12. roleLabels[ROLE.X] is always "x"; the
+ * role-indices test pins that correspondence so the map and the labels cannot
+ * drift apart.
+ */
+export const ROLE = {
+    COMMIT: 0, BOTTLENECK: 1,
+    FRAG0: 2, FRAG1: 3, FRAG2: 4, FRAG3: 5,
+    CANARY: 6, FILLER0: 7, FILLER1: 8,
+    RELEASE: 9, GUARD0: 10, GUARD1: 11, TRIGGER: 12
+};
+
 /**
  * Build the config object a single attempt runs with. Every value below was
  * measured on firmware 23.0.1 with Civ 7 1.0.0, so another build needs its own
@@ -87,12 +101,13 @@ export function createFspIdentityConfig() {
     var OVERLAP_COUNT = overlapRoles.length;
 
     /*
-     * Every active role except bottleneck (1), release (9) and trigger (12).
-     * Those three carry their own lifecycle, so a sweep that answers for every
-     * worker must leave them alone.
+     * Every active role except bottleneck, release and trigger. Those three
+     * carry their own lifecycle, so a sweep that answers for every worker must
+     * leave them alone.
      */
     var protectedRoles = workerRoles.filter(function(role) {
-        return role !== 1 && role !== 9 && role !== 12;
+        return role !== ROLE.BOTTLENECK && role !== ROLE.RELEASE &&
+            role !== ROLE.TRIGGER;
     });
     return {
         SLOT_SIZE,
@@ -137,6 +152,7 @@ export function createFspIdentityConfig() {
         heldRoles,
         overlapRoles,
         OVERLAP_COUNT,
-        protectedRoles
+        protectedRoles,
+        ROLE
     };
 }

@@ -3,6 +3,8 @@ import coreRuntime from "../runtime.mjs";
 const {
     F_Tick,
     GADGET_MEMCPY,
+    SFCI_MAGIC,
+    SFCI_MAGIC_WORD,
     allocPage,
     allocWorkerResources,
     applyCmifContext,
@@ -295,7 +297,7 @@ function sendAbortControl(savedHandle) {
     write8(setupPath, 0n);
     prepPacket(setupPkt, (4 | (1 << 16)) >>> 0, 8, []);
     writeXDesc(setupPkt, 8, setupPath, 1);
-    write32(setupPkt + 0x10n, 0x49434653n);
+    write32(setupPkt + 0x10n, SFCI_MAGIC);
     write32(setupPkt + 0x18n, 7n);
 
     const abortTransport = Number(sendIPC(savedHandle, setupPkt)) >>> 0;
@@ -494,7 +496,7 @@ export function buildIpcRequests({
     }
 
     // Role 0: Commit (cmd 10)
-    prepPacket(REQ[0], 4, 8, [[16, 0x49434653], [24, 10]]);
+    prepPacket(REQ[0], 4, 8, [[16, SFCI_MAGIC_WORD], [24, 10]]);
 
     // W1's IStorage::Read receives WAVE_READ_SIZE bytes through this B descriptor.
     const bottleneckRecv = allocPage(config.WAVE_READ_SIZE + 0x2000);
@@ -503,7 +505,7 @@ export function buildIpcRequests({
     write32(REQ[1] + 12n, BigInt(Number(bottleneckRecv & 0xFFFFFFFFn)));
     write32(REQ[1] + 16n, BigInt(((1 | (Number((bottleneckRecv >> 36n) & 7n) << 2) |
         (Number((bottleneckRecv >> 32n) & 15n) << 28)) >>> 0)));
-    write32(REQ[1] + 0x20n, 0x49434653n);
+    write32(REQ[1] + 0x20n, SFCI_MAGIC);
     write32(REQ[1] + 0x28n, 0n);
     write64(REQ[1] + 0x30n, 0n);
     write64(REQ[1] + 0x38n, BigInt(config.WAVE_READ_SIZE));
@@ -511,18 +513,18 @@ export function buildIpcRequests({
     // Roles 2-5: fragment cmd 1002
     for (let i = 0; i < 4; i++) {
         prepPacket(REQ[2 + i], (4 | (1 << 16)) >>> 0, 8,
-                   [[16, 0x49434653], [24, 1002]]);
+                   [[16, SFCI_MAGIC_WORD], [24, 1002]]);
         writeXDesc(REQ[2 + i], 8, fragmentBufs[i], config.SLOT_SIZE);
     }
 
     // Role 6: canary GetEntryType (cmd 7)
-    prepPacket(REQ[6], (4 | (1 << 16)) >>> 0, 8, [[16, 0x49434653], [24, 7]]);
+    prepPacket(REQ[6], (4 | (1 << 16)) >>> 0, 8, [[16, SFCI_MAGIC_WORD], [24, 7]]);
     writeXDesc(REQ[6], 8, canaryBufMem, canaryPath.length + 1);
 
     // Roles 7-8: filler RenameFile (cmd 5)
     for (let idx = 7; idx <= 8; idx++) {
         prepPacket(REQ[idx], (4 | (2 << 16)) >>> 0, 8,
-                   [[32, 0x49434653], [40, 5]]);
+                   [[32, SFCI_MAGIC_WORD], [40, 5]]);
         writeXDesc(REQ[idx], 8, fillerBuf0, 16);
         writeXDesc(REQ[idx], 16, fillerBuf1, 0x7F0, 1);
     }
@@ -531,11 +533,11 @@ export function buildIpcRequests({
     const pinPkt = allocPage(0x2000);
     const clearPkt = allocPage(0x2000);
     const prePkt = allocPage(0x2000);
-    prepPacket(pinPkt, 4, 8, [[16, 0x49434653], [24, 200]]);
+    prepPacket(pinPkt, 4, 8, [[16, SFCI_MAGIC_WORD], [24, 200]]);
     write32(pinPkt, 6n); write32(pinPkt + 20n, 1n); write32(pinPkt + 28n, 9n);
-    prepPacket(clearPkt, 4, 8, [[16, 0x49434653], [24, 1009]]);
+    prepPacket(clearPkt, 4, 8, [[16, SFCI_MAGIC_WORD], [24, 1009]]);
     write32(clearPkt, 6n); write32(clearPkt + 20n, 1n); write32(clearPkt + 28n, 9n);
-    prepPacket(prePkt, 4, 8, [[16, 0x49434653], [24, 1009]]);
+    prepPacket(prePkt, 4, 8, [[16, SFCI_MAGIC_WORD], [24, 1009]]);
     write32(prePkt, 6n); write32(prePkt + 20n, 1n); write32(prePkt + 28n, 9n);
 
     // Role 9: CloseObject
@@ -546,17 +548,17 @@ export function buildIpcRequests({
 
     // Roles 10-11: guard RenameFile (cmd 5)
     prepPacket(REQ[10], (4 | (2 << 16)) >>> 0, 8,
-               [[32, 0x49434653], [40, 5]]);
+               [[32, SFCI_MAGIC_WORD], [40, 5]]);
     writeXDesc(REQ[10], 8, guardBuf0, 0x301);
     writeXDesc(REQ[10], 16, guardBuf1, 0x301, 1);
     prepPacket(REQ[11], (4 | (2 << 16)) >>> 0, 8,
-               [[32, 0x49434653], [40, 5]]);
+               [[32, SFCI_MAGIC_WORD], [40, 5]]);
     writeXDesc(REQ[11], 8, guardBuf0, 0x301);
     writeXDesc(REQ[11], 16, guardBuf1, 0x301, 1);
 
     // Role 12: trigger GetEntryType (cmd 7)
     prepPacket(REQ[12], (4 | (1 << 16)) >>> 0, 8,
-               [[16, 0x49434653], [24, 7]]);
+               [[16, SFCI_MAGIC_WORD], [24, 7]]);
     writeXDesc(REQ[12], 8, triggerBuf, config.SLOT_SIZE);
 
     return {ok: true, REQ, clearPkt, pinPkt, prePkt};
@@ -669,19 +671,18 @@ export function applyCmifContexts({
  * copy to restore from before the next wave.
  */
 export async function prepareWaveInfrastructure({
-    helpers,
-    REQ,
-    clearPkt,
-    pinPkt,
-    prePkt,
-    rootClones,
-    saveClones,
-    storageHandle,
-    triggerBuf,
-    triggerHandle,
     config,
-    rootSession
+    helpers,
+    packets,
+    handles,
+    buffers
 }) {
+    // Caller passes its cohesive bundles; unpack the fields used below.
+    const {REQ, clearPkt, pinPkt, prePkt} = packets;
+    const {rootClones, saveClones, storageHandle, triggerHandle,
+        rootSession} = handles;
+    const {triggerBuf} = buffers;
+
     const roleHandles = [
         saveClones[0], storageHandle, rootClones[0], rootClones[1],
         rootClones[2], rootClones[3], saveClones[1], saveClones[2],

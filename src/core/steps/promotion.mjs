@@ -690,13 +690,7 @@ export async function runPromotionAndUserStorageProbe(input) {
     let downstreamSafeToRestore = true;
     let promotedSessionRetained = false;
 
-    try {
-        if (isInvalidPromotionProbePrerequisites(domainSession,
-                                                 verifiedIdentityTargets, candidateHandle, addressPlan)) {
-            throw new Error("the verified root, candidate IStorage, or address plan is unavailable");
-        }
-
-        // ----- Phase 1: Validate identity snapshots before writing -----
+    async function validatePreWriteFreshness() {
         for (let i = 0; i < fields.length; i++) {
             const field = fields[i];
 
@@ -723,8 +717,9 @@ export async function runPromotionAndUserStorageProbe(input) {
             AnalysisBytes.writeU64LE(field.expectedPromotedBytes,
                                      field.pidOffset, 1n);
         }
+    }
 
-        // ----- Phase 2: Install the retained memory endpoint -----
+    async function installRetainedEndpointAndRecheck() {
         await installRetainedEndpoint(verifiedIdentityTargets.retainedCache);
         for (let ei = 0; ei < fields.length; ei++) {
             const endpointField = fields[ei];
@@ -736,8 +731,9 @@ export async function runPromotionAndUserStorageProbe(input) {
                 throw new Error(endpointField.name + " object changed during retained endpoint installation");
             }
         }
+    }
 
-        // ----- Phase 3: Write the promoted PID values -----
+    async function writePidPromotions() {
         for (let wi = 0; wi < fields.length; wi++) {
             const target = fields[wi];
 
@@ -765,8 +761,9 @@ export async function runPromotionAndUserStorageProbe(input) {
                 throw new Error(target.name + " write did not produce the exact expected object");
             }
         }
+    }
 
-        // ----- Phase 4: Verify the promoted identity objects -----
+    async function verifyPromotedObjects() {
         for (let vi = 0; vi < fields.length; vi++) {
             const verifiedField = fields[vi];
             const promotedRead = await readObject(verifiedField,
@@ -780,7 +777,9 @@ export async function runPromotionAndUserStorageProbe(input) {
             }
         }
         outcome.promoted = true;
-        // ----- Phase 5: Prove access to User content storage -----
+    }
+
+    async function openUserStorageAndListRoot() {
         const openPacket = allocPage(0x2000);
         const openReply = sendDomainCmd(domainSession.handle,
                                         domainSession.rootObj, 110, openPacket,
@@ -833,8 +832,9 @@ export async function runPromotionAndUserStorageProbe(input) {
         globalThis.fspSrv = domainSession;
         promotedSessionRetained = true;
         outcome.promotionRetained = true;
+    }
 
-        // ----- Phase 6: Run dependent stages while elevated -----
+    async function runDependentStages() {
         if (typeof input.onElevated === "function") {
             outcome.downstreamStarted = true;
             downstreamSafeToRestore = false;
@@ -866,10 +866,9 @@ export async function runPromotionAndUserStorageProbe(input) {
                 throw new Error("dependent stages did not prove a safe handoff for PID restoration");
             }
         }
-    } catch (error) {
-        outcome.error = error.message;
-    } finally {
-        // ----- Cleanup: close the User filesystem handle -----
+    }
+
+    function closeContentFsHandles() {
         if (contentFsHandle) {
             try {
                 const fsClose = Number(closeHandle(contentFsHandle)) >>> 0;
@@ -899,7 +898,9 @@ export async function runPromotionAndUserStorageProbe(input) {
             }
         }
         contentFsObjectIds = [];
+    }
 
+    async function settleOrRestorePids() {
         if (promotedSessionRetained) {
             addressCopy = {...addressCopy,
                 retainedEndpointActive: retainedEndpointReady};
@@ -1058,6 +1059,25 @@ export async function runPromotionAndUserStorageProbe(input) {
             outcome.restoreFailureDetails = restoreFailureDetails;
             outcome.retainedEndpointActive = retainedEndpointReady;
         }
+    }
+
+    try {
+        if (isInvalidPromotionProbePrerequisites(domainSession,
+                                                 verifiedIdentityTargets, candidateHandle, addressPlan)) {
+            throw new Error("the verified root, candidate IStorage, or address plan is unavailable");
+        }
+
+        await validatePreWriteFreshness();
+        await installRetainedEndpointAndRecheck();
+        await writePidPromotions();
+        await verifyPromotedObjects();
+        await openUserStorageAndListRoot();
+        await runDependentStages();
+    } catch (error) {
+        outcome.error = error.message;
+    } finally {
+        closeContentFsHandles();
+        await settleOrRestorePids();
     }
 
     outcome.addressCopy = addressCopy;
