@@ -26,7 +26,7 @@ function sendDomainCmd(handle, targetObj, cmdId, buf, inputFn, inputBytes) {
     write32(buf + 4n, BigInt(12 + Math.ceil(inputBytes / 4)));
     write32(buf + 0x10n, BigInt(1 | (sfciPayload << 16)));
     write32(buf + 0x14n, BigInt(targetObj));
-    write32(buf + 0x20n, 0x49434653n);
+    write32(buf + 0x20n, SFCI_MAGIC);
     write32(buf + 0x28n, BigInt(cmdId));
 
     if (inputFn) {
@@ -37,7 +37,7 @@ function sendDomainCmd(handle, targetObj, cmdId, buf, inputFn, inputBytes) {
     var transport = Number(trc) >>> 0;
     var rspMagic = Number(read32(buf + 0x20n)) >>> 0;
 
-    if (rspMagic !== 0x4F434653) {
+    if (rspMagic !== SFCO_MAGIC) {
         return { ok: false, result: -1, transport: transport, objCount: 0 };
     }
 

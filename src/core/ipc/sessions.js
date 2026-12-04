@@ -32,7 +32,7 @@ function openFspSession() {
     prepPacket(buf, 4, (10 | 0x80000000) >>> 0, []);
     write32(buf + 0x08n, 1n);
     write64(buf + 0x0Cn, 0n);
-    write32(buf + 0x20n, 0x49434653n);
+    write32(buf + 0x20n, SFCI_MAGIC);
     write32(buf + 0x28n, 1n);
     sendIPC(handle, buf);
     var reply = cmifReply(buf);
@@ -54,7 +54,7 @@ function openFspSession() {
 function cloneObject(sessionHandle, domainObjId) {
     const buf = allocPage(0x2000);
     prepPacket(buf, 5, 9, [
-        [16, 0x49434653],    // SFCI magic
+        [16, SFCI_MAGIC_WORD],
         [24, 1],             // cmd = CopyFromCurrentDomain
         [32, domainObjId]    // which domain object to clone
     ]);
@@ -84,12 +84,12 @@ function openDomainSession() {
 
     var buf = allocPage(0x2000);
     prepPacket(buf, 5, 8, []);             // Control type=5, 8 raw words
-    write32(buf + 0x10n, 0x49434653n);     // SFCI magic
+    write32(buf + 0x10n, SFCI_MAGIC);
     write32(buf + 0x18n, 0n);              // cmd 0 = ConvertCurrentObjectToDomain
     sendIPC(h, buf);
     var magic = Number(read32(buf + 0x10n)) >>> 0;
 
-    if (magic !== 0x4F434653) {
+    if (magic !== SFCO_MAGIC) {
         closeHandle(h);
         return null;
     }

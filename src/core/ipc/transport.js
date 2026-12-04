@@ -1,5 +1,17 @@
 // HIPC transport helpers: packet construction, descriptors and dispatch.
 
+/*
+ * CMIF framing magics. Every cmif request body opens with the tag "SFCI"
+ * (Switch Framework Command Input) and every reply with "SFCO" (...Output),
+ * stored as a little-endian u32. Three forms because the call sites differ:
+ * SFCI_MAGIC is the BigInt passed to write32; SFCI_MAGIC_WORD is the same tag
+ * as a plain number, for prepPacket's extra-word list; SFCO_MAGIC is the number
+ * a reply's magic word is compared against.
+ */
+var SFCI_MAGIC = 0x49434653n;
+var SFCI_MAGIC_WORD = 0x49434653;
+var SFCO_MAGIC = 0x4F434653;
+
 // ----- Low-level IPC -----
 
 /*

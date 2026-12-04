@@ -129,7 +129,7 @@ function writeDirtyData(handle, dirtyFilePath, dirtyFileSize, writeBuf, writePkt
     write32(writePkt + 16n, BigInt(((1 |
         (Number((writeBuf >> 36n) & 7n) << 2) |
         (Number((writeBuf >> 32n) & 15n) << 28)) >>> 0)));
-    write32(writePkt + 0x20n, 0x49434653n);
+    write32(writePkt + 0x20n, SFCI_MAGIC);
     write32(writePkt + 0x28n, 1n);
     write32(writePkt + 0x30n, 0n);
     write64(writePkt + 0x38n, 0n);

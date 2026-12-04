@@ -10,7 +10,7 @@ function ipcFreeSpace(handle, path) {
     const buf = allocPage(0x2000);
     prepPacket(buf, (4 | (1 << 16)) >>> 0, 8, []);
     writeXDesc(buf, 8, pathBuf, path.length + 1);
-    write32(buf + 0x10n, 0x49434653n);
+    write32(buf + 0x10n, SFCI_MAGIC);
     write32(buf + 0x18n, 11n);
     sendIPC(handle, buf);
     const reply = cmifReply(buf);
@@ -31,7 +31,7 @@ function ipcGetEntryType(handle, path) {
     const buf = allocPage(0x2000);
     prepPacket(buf, (4 | (1 << 16)) >>> 0, 8, []);
     writeXDesc(buf, 8, pathBuf, path.length + 1);
-    write32(buf + 0x10n, 0x49434653n);
+    write32(buf + 0x10n, SFCI_MAGIC);
     write32(buf + 0x18n, 7n);
     sendIPC(handle, buf);
     const reply = cmifReply(buf);
@@ -67,7 +67,7 @@ function ipcListDirectory(handle, path, mode, onDirectoryClose) {
     const buf = allocPage(0x2000);
     prepPacket(buf, (4 | (1 << 16)) >>> 0, 0x0C, []);
     writeXDesc(buf, 8, pathBuf, 0x301);
-    write32(buf + 0x10n, 0x49434653n);  // SFCI magic
+    write32(buf + 0x10n, SFCI_MAGIC);
     write32(buf + 0x18n, BigInt(IFS_CMD_OPEN_DIRECTORY));
 
     /*
@@ -136,7 +136,7 @@ function ipcListDirectory(handle, path, mode, onDirectoryClose) {
          * Raw data: the SFCI block sits at the first 16-byte aligned offset after
          * the B descriptor. The descriptor ends at +0x14, so SFCI starts at +0x20.
          */
-        write32(readBuf + 0x20n, 0x49434653n);  // SFCI magic
+        write32(readBuf + 0x20n, SFCI_MAGIC);
 
         /*
          * cmd 0 is Read here because the packet targets IDirectory. On IFileSystem
@@ -152,7 +152,7 @@ function ipcListDirectory(handle, path, mode, onDirectoryClose) {
             readReply = cmifReply(readBuf);
             var sfcoMagic = Number(read32(readBuf + BigInt(readReply.at))) >>> 0;
 
-            if (sfcoMagic !== 0x4F434653) {
+            if (sfcoMagic !== SFCO_MAGIC) {
                 readProtocolError = "response did not contain SFCO";
             }
         }
@@ -244,7 +244,7 @@ function ipcCreateDirectory(handle, path) {
     writeStr(pathBuf, path);
     prepPacket(pkt, (4 | (1 << 16)) >>> 0, 8, []);
     writeXDesc(pkt, 8, pathBuf, path.length + 1);
-    write32(pkt + 0x10n, 0x49434653n);
+    write32(pkt + 0x10n, SFCI_MAGIC);
     write32(pkt + 0x18n, 2n);
     sendIPC(handle, pkt);
     return cmifReply(pkt).result;
@@ -257,7 +257,7 @@ function ipcCreateFile(handle, path, size) {
     writeStr(pathBuf, path);
     prepPacket(pkt, (4 | (1 << 16)) >>> 0, 0x0C, []);
     writeXDesc(pkt, 8, pathBuf, path.length + 1);
-    write32(pkt + 0x10n, 0x49434653n);
+    write32(pkt + 0x10n, SFCI_MAGIC);
     write32(pkt + 0x18n, 0n);
     write32(pkt + 0x20n, 0n);
     write32(pkt + 0x24n, 0n);
@@ -277,7 +277,7 @@ function ipcOpenFile(handle, path, mode) {
     writeStr(pathBuf, path);
     prepPacket(pkt, (4 | (1 << 16)) >>> 0, 9, []);
     writeXDesc(pkt, 8, pathBuf, path.length + 1);
-    write32(pkt + 0x10n, 0x49434653n);
+    write32(pkt + 0x10n, SFCI_MAGIC);
     write32(pkt + 0x18n, 8n);
     write32(pkt + 0x20n, BigInt(mode));
     sendIPC(handle, pkt);
@@ -305,7 +305,7 @@ function ipcFileInvalidate(fsHandle, path, size) {
      * that 24-byte CMIF input needs 14 HIPC raw words.
      */
     prepPacket(pkt, 4, 0x0E, []);
-    write32(pkt + 0x10n, 0x49434653n);
+    write32(pkt + 0x10n, SFCI_MAGIC);
     write32(pkt + 0x18n, 5n);                    // cmd 5 = OperateRange
     write32(pkt + 0x20n, 2n);                    // operation = 2 (invalidate)
     write64(pkt + 0x28n, 0n);                    // offset = 0
@@ -322,7 +322,7 @@ function ipcCreateDirectoryChecked(handle, path) {
     writeStr(pathBuf, path);
     prepPacket(pkt, (4 | (1 << 16)) >>> 0, 8, []);
     writeXDesc(pkt, 8, pathBuf, path.length + 1);
-    write32(pkt + 0x10n, 0x49434653n);
+    write32(pkt + 0x10n, SFCI_MAGIC);
     write32(pkt + 0x18n, 2n);
     var transport = Number(sendIPC(handle, pkt)) >>> 0;
     return {transport, result: transport === 0 ? cmifReply(pkt).result : null};
@@ -334,7 +334,7 @@ function ipcCreateFileChecked(handle, path, size) {
     writeStr(pathBuf, path);
     prepPacket(pkt, (4 | (1 << 16)) >>> 0, 0x0C, []);
     writeXDesc(pkt, 8, pathBuf, path.length + 1);
-    write32(pkt + 0x10n, 0x49434653n);
+    write32(pkt + 0x10n, SFCI_MAGIC);
     write32(pkt + 0x18n, 0n);
     write32(pkt + 0x20n, 0n);
     write32(pkt + 0x24n, 0n);
@@ -349,7 +349,7 @@ function ipcDeleteFileChecked(handle, path) {
     writeStr(pathBuf, path);
     prepPacket(pkt, (4 | (1 << 16)) >>> 0, 8, []);
     writeXDesc(pkt, 8, pathBuf, path.length + 1);
-    write32(pkt + 0x10n, 0x49434653n);
+    write32(pkt + 0x10n, SFCI_MAGIC);
     write32(pkt + 0x18n, 1n);
     var transport = Number(sendIPC(handle, pkt)) >>> 0;
     return {transport, result: transport === 0 ? cmifReply(pkt).result : null};
@@ -364,7 +364,7 @@ function ipcRenameFileChecked(handle, oldPath, newPath) {
     prepPacket(pkt, (4 | (2 << 16)) >>> 0, 8, []);
     writeXDesc(pkt, 8, oldPathBuf, oldPath.length + 1, 0);
     writeXDesc(pkt, 16, newPathBuf, newPath.length + 1, 1);
-    write32(pkt + 0x20n, 0x49434653n);
+    write32(pkt + 0x20n, SFCI_MAGIC);
     write32(pkt + 0x28n, 5n);
     var transport = Number(sendIPC(handle, pkt)) >>> 0;
     return {transport, result: transport === 0 ? cmifReply(pkt).result : null};
@@ -372,7 +372,7 @@ function ipcRenameFileChecked(handle, oldPath, newPath) {
 
 function ipcGetFileSizeChecked(fileHandle) {
     var pkt = allocPage(0x2000);
-    prepPacket(pkt, 4, 8, [[0x10, 0x49434653], [0x18, 4]]);
+    prepPacket(pkt, 4, 8, [[0x10, SFCI_MAGIC_WORD], [0x18, 4]]);
     var transport = Number(sendIPC(fileHandle, pkt)) >>> 0;
 
     if (transport !== 0) {
@@ -426,7 +426,7 @@ function ipcReadFileChecked(handle, path, maxBytes) {
         write32(pkt + 0x08n, BigInt(size));
         write32(pkt + 0x0Cn, BigInt(addrLow >>> 0));
         write32(pkt + 0x10n, BigInt(bWord2 >>> 0));
-        write32(pkt + 0x20n, 0x49434653n);
+        write32(pkt + 0x20n, SFCI_MAGIC);
         write32(pkt + 0x28n, 0n);
         write32(pkt + 0x30n, 0n); // ReadOption::None.
         write64(pkt + 0x38n, 0n);
@@ -487,7 +487,7 @@ function ipcWriteFileChecked(handle, path, bytes) {
         write32(pkt + 0x08n, BigInt(bytes.length));
         write32(pkt + 0x0Cn, BigInt(addrLow >>> 0));
         write32(pkt + 0x10n, BigInt(bWord2 >>> 0));
-        write32(pkt + 0x20n, 0x49434653n);
+        write32(pkt + 0x20n, SFCI_MAGIC);
         write32(pkt + 0x28n, 1n);
         write32(pkt + 0x30n, 1n); // WriteOption::Flush.
         write64(pkt + 0x38n, 0n);
@@ -513,7 +513,7 @@ function ipcDeleteDirectoryRecursivelyChecked(handle, path) {
     writeStr(pathBuf, path);
     prepPacket(pkt, (4 | (1 << 16)) >>> 0, 8, []);
     writeXDesc(pkt, 8, pathBuf, path.length + 1);
-    write32(pkt + 0x10n, 0x49434653n);
+    write32(pkt + 0x10n, SFCI_MAGIC);
     write32(pkt + 0x18n, 4n);
     var transport = Number(sendIPC(handle, pkt)) >>> 0;
 
@@ -532,7 +532,7 @@ function ipcDeleteDirectoryRecursively(handle, path) {
 // Commit (cmd 10) flushes the pending writes.
 function ipcCommitChecked(handle) {
     var pkt = allocPage(0x2000);
-    prepPacket(pkt, 4, 8, [[0x10, 0x49434653], [0x18, 10]]);
+    prepPacket(pkt, 4, 8, [[0x10, SFCI_MAGIC_WORD], [0x18, 10]]);
     var transport = Number(sendIPC(handle, pkt)) >>> 0;
 
     if (transport !== 0) {

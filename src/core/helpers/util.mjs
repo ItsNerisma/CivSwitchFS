@@ -3,6 +3,8 @@ import coreRuntime from "../runtime.mjs";
 const {
     AnalysisBytes,
     GADGET_MEMSET,
+    SFCI_MAGIC,
+    SFCO_MAGIC,
     allocPage,
     call_rop,
     closeHandle,
@@ -246,13 +248,13 @@ export function ipcGetEntryTypeRawBytes(handle, bytes) {
     var pkt = allocPage(0x2000);
     prepPacket(pkt, (4 | (1 << 16)) >>> 0, 8, []);
     writeXDesc(pkt, 8, pathBuf, bytes.length);
-    write32(pkt + 0x10n, 0x49434653n);
+    write32(pkt + 0x10n, SFCI_MAGIC);
     write32(pkt + 0x18n, 7n);
     var transport = Number(sendIPC(handle, pkt)) >>> 0;
     var type = Number(read32(pkt)) & 0xFFFF;
     var magic = Number(read32(pkt + 0x10n)) >>> 0;
 
-    if (transport !== 0 || type !== 0 || magic !== 0x4F434653) {
+    if (transport !== 0 || type !== 0 || magic !== SFCO_MAGIC) {
         return {ok: false, transport: transport, type: type, magic: magic,
             result: 0xFFFFFFFF, canonical: 0xFFFFFFFF,
             inputMatches: inputMatches};

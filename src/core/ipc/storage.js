@@ -7,7 +7,7 @@
  */
 function openContentStorage(rootSession) {
     var pkt = allocPage(0x2000);
-    prepPacket(pkt, 4, 8, [[16, 0x49434653], [24, 200]]);
+    prepPacket(pkt, 4, 8, [[16, SFCI_MAGIC_WORD], [24, 200]]);
     sendIPC(rootSession, pkt);
     var reply = cmifReply(pkt);
 
@@ -40,7 +40,7 @@ function ipcStorageInvalidate(storageHandle, offset, size) {
      * reference ports.
      */
     prepPacket(pkt, 4, 0x0E, []);
-    write32(pkt + 0x10n, 0x49434653n);
+    write32(pkt + 0x10n, SFCI_MAGIC);
     write32(pkt + 0x18n, 5n);                    // cmd 5 = OperateRange
     write32(pkt + 0x20n, 2n);                    // operation = 2 (invalidate)
     write64(pkt + 0x28n, BigInt(offset));         // offset
@@ -58,7 +58,7 @@ function ipcStorageInvalidate(storageHandle, offset, size) {
 // IStorage::GetSize (cmd 4). Returns { error, size }, with size as a Number.
 function ipcStorageGetSize(storageHandle) {
     var pkt = allocPage(0x2000);
-    prepPacket(pkt, 4, 8, [[16, 0x49434653], [24, 4]]);
+    prepPacket(pkt, 4, 8, [[16, SFCI_MAGIC_WORD], [24, 4]]);
     sendIPC(storageHandle, pkt);
     var reply = cmifReply(pkt);
 
@@ -88,7 +88,7 @@ function ipcStorageRead(storageHandle, offset, size, outputBuf) {
         (Number((outputBuf >> 36n) & 7n) << 2) |
         (Number((outputBuf >> 32n) & 15n) << 28)) >>> 0)));
     // SFCI at 0x20: 5 header and descriptor words, padded to 16 bytes.
-    write32(pkt + 0x20n, 0x49434653n);
+    write32(pkt + 0x20n, SFCI_MAGIC);
     write32(pkt + 0x28n, 0n);                    // cmd 0 = Read
     write64(pkt + 0x30n, BigInt(offset));         // offset
     write64(pkt + 0x38n, BigInt(size));           // size
@@ -141,7 +141,7 @@ function ipcStorageWrite(storageHandle, offset, inputBuf, size) {
     write32(pkt + 0x08n, writeSize & 0xFFFFFFFFn);
     write32(pkt + 0x0Cn, inputAddress & 0xFFFFFFFFn);
     write32(pkt + 0x10n, descriptorFlags & 0xFFFFFFFFn);
-    write32(pkt + 0x20n, 0x49434653n);
+    write32(pkt + 0x20n, SFCI_MAGIC);
     write32(pkt + 0x28n, 1n);                       // cmd 1 = Write
     write64(pkt + 0x30n, writeOffset);              // offset
     write64(pkt + 0x38n, writeSize);                // size
@@ -160,7 +160,7 @@ function ipcStorageWrite(storageHandle, offset, inputBuf, size) {
 function cloneFsSession(sourceHandle) {
     var pkt = allocPage(0x2000);
     prepPacket(pkt, 5, 8, [
-        [16, 0x49434653], [24, 2], [32, 0]
+        [16, SFCI_MAGIC_WORD], [24, 2], [32, 0]
     ]);
     sendIPC(sourceHandle, pkt);
     var reply = cmifReply(pkt);

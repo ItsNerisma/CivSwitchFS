@@ -5,6 +5,8 @@ const {
     MCPY,
     SEND,
     SETB,
+    SFCI_MAGIC,
+    SFCI_MAGIC_WORD,
     SIGNAL,
     SLEEP,
     TICK,
@@ -247,7 +249,7 @@ export function checkPathPairQuiet(path0, size0, path1, size1, input) {
     writeStr(p0, path0);
     writeStr(p1, path1);
     prepPacket(controlPkt, (4 | (2 << 16)) >>> 0, 8,
-               [[32, 0x49434653], [40, 5]]);
+               [[32, SFCI_MAGIC_WORD], [40, 5]]);
     writeXDesc(controlPkt, 8, p0, size0, 0);
     writeXDesc(controlPkt, 16, p1, size1, 1);
     var transport = Number(sendIPC(savedHandle, controlPkt)) >>> 0;
@@ -409,7 +411,7 @@ export function queryCanaryHealth(input) {
     writeStr(setupPath, canaryPath);
     prepPacket(setupPkt, (4 | (1 << 16)) >>> 0, 8, []);
     writeXDesc(setupPkt, 8, setupPath, canaryPath.length + 1);
-    write32(setupPkt + 0x10n, 0x49434653n);
+    write32(setupPkt + 0x10n, SFCI_MAGIC);
     write32(setupPkt + 0x18n, 7n);
     var transport = Number(sendIPC(savedHandle, setupPkt)) >>> 0;
 

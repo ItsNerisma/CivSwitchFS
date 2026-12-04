@@ -13,7 +13,7 @@ const RELEASE_SLOT = 9;
 function readAllocationCounters(session, pktBuf) {
     var latest = null;
     for (var pass = 0; pass < 2; pass++) {
-        prepPacket(pktBuf, 4, 8, [[16, 0x49434653], [24, 1009]]);
+        prepPacket(pktBuf, 4, 8, [[16, SFCI_MAGIC_WORD], [24, 1009]]);
         sendIPC(session, pktBuf);
         var reply = cmifReply(pktBuf);
 
@@ -81,7 +81,7 @@ function openReservationGroup(readerSession, pktBuf, count) {
         }
 
         // Convert to domain.
-        prepPacket(pktBuf, 5, 8, [[16, 0x49434653], [24, 0], [32, 0]]);
+        prepPacket(pktBuf, 5, 8, [[16, SFCI_MAGIC_WORD], [24, 0], [32, 0]]);
         sendIPC(sessionHandle, pktBuf);
         var converted = cmifReply(pktBuf);
         var rootObj = converted.result === 0
@@ -93,7 +93,7 @@ function openReservationGroup(readerSession, pktBuf, count) {
         }
 
         // Keep a plain copy of the root object alive alongside it.
-        prepPacket(pktBuf, 5, 9, [[16, 0x49434653], [24, 1], [32, rootObj]]);
+        prepPacket(pktBuf, 5, 9, [[16, SFCI_MAGIC_WORD], [24, 1], [32, rootObj]]);
         sendIPC(sessionHandle, pktBuf);
         var copiedRoot = cmifReply(pktBuf);
         var rootCopy = copiedRoot.result === 0 && copiedRoot.moves.length
@@ -130,7 +130,7 @@ function openReservationGroup(readerSession, pktBuf, count) {
         for (var i = 0; i < count; i++) {
             prepPacket(pktBuf, 4, 12, [
                 [16, 1], [18, 0x10], [20, rootObj],
-                [32, 0x49434653], [40, 1200]
+                [32, SFCI_MAGIC_WORD], [40, 1200]
             ]);
             write16(pktBuf + 0x12n, 16n);
             var transport = Number(sendIPC(sessionHandle, pktBuf)) >>> 0;
@@ -215,7 +215,7 @@ function openReservationGroup(readerSession, pktBuf, count) {
         }
 
         // Wrap the group only once it has passed both validations unwrapped.
-        prepPacket(pktBuf, 5, 8, [[16, 0x49434653], [24, 0], [32, 0]]);
+        prepPacket(pktBuf, 5, 8, [[16, SFCI_MAGIC_WORD], [24, 0], [32, 0]]);
         sendIPC(sessionHandle, pktBuf);
         var wrapped = cmifReply(pktBuf);
         var outer = wrapped.result === 0
