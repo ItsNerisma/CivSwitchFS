@@ -149,6 +149,7 @@
         "write8": "writable",
         "writeDirtyData": "writable",
         "writeDomainRequestHeader": "writable",
+        "writeMapAliasDesc": "writable",
         "writeStr": "writable",
         "writeXDesc": "writable",
         "write_bytes": "writable"

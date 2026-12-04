@@ -117,20 +117,8 @@ function ipcListDirectory(handle, path, mode, onDirectoryClose) {
         write32(readBuf, BigInt((4 | (1 << 24)) >>> 0));  // type=4, 1 B desc
         write32(readBuf + 4n, 8n);                         // raw_words = 8
 
-        /*
-         * The B descriptor sits at +0x08 and is 12 bytes, the same layout the
-         * reference IPC encoder uses for a map-alias descriptor. IDirectory::Read
-         * takes mode 0. The high address fields land in bits 2..4 and 28..31.
-         */
-        var addrLow = Number(outBuf & 0xFFFFFFFFn);
-        var bDescriptorMode = 0;
-        var bWord2 = (bDescriptorMode |
-            (Number((outBuf >> 36n) & 0x7n) << 2) |
-            (Number((BigInt(outSize) >> 32n) & 0xFn) << 24) |
-            (Number((outBuf >> 32n) & 0xFn) << 28)) >>> 0;
-        write32(readBuf + 0x08n, BigInt(outSize));
-        write32(readBuf + 0x0Cn, BigInt(addrLow >>> 0));
-        write32(readBuf + 0x10n, BigInt(bWord2));
+        // B descriptor at +0x08: IDirectory::Read's map-alias output buffer, mode 0.
+        writeMapAliasDesc(readBuf, 0x08, outBuf, outSize, 0);
 
         /*
          * Raw data: the SFCI block sits at the first 16-byte aligned offset after
@@ -413,19 +401,11 @@ function ipcReadFileChecked(handle, path, maxBytes) {
         var outBuf = allocPage(size);
         var pkt = allocPage(0x2000);
         prepPacket(pkt, (4 | (1 << 24)) >>> 0, 0x0E, []);
-        var addrLow = Number(outBuf & 0xFFFFFFFFn);
-
         /*
-         * IFile::Read writes into a map-alias output buffer, which allows non-secure
-         * transfer. Bit 0 is that descriptor mode, the same as in ipcStorageRead.
+         * IFile::Read writes into a map-alias output buffer at +0x08, which
+         * allows non-secure transfer. Mode 1 is that transfer flag.
          */
-        var bWord2 = 1 |
-            (Number((outBuf >> 36n) & 0x7n) << 2) |
-            (Number((BigInt(size) >> 32n) & 0xFn) << 24) |
-            (Number((outBuf >> 32n) & 0xFn) << 28);
-        write32(pkt + 0x08n, BigInt(size));
-        write32(pkt + 0x0Cn, BigInt(addrLow >>> 0));
-        write32(pkt + 0x10n, BigInt(bWord2 >>> 0));
+        writeMapAliasDesc(pkt, 0x08, outBuf, size, 1);
         write32(pkt + 0x20n, SFCI_MAGIC);
         write32(pkt + 0x28n, 0n);
         write32(pkt + 0x30n, 0n); // ReadOption::None.
@@ -479,14 +459,8 @@ function ipcWriteFileChecked(handle, path, bytes) {
         write_bytes(inBuf, bytes);
         var pkt = allocPage(0x2000);
         prepPacket(pkt, (4 | (1 << 20)) >>> 0, 0x0E, []);
-        var addrLow = Number(inBuf & 0xFFFFFFFFn);
-        var bWord2 = 1 |
-            (Number((inBuf >> 36n) & 0x7n) << 2) |
-            (Number((BigInt(bytes.length) >> 32n) & 0xFn) << 24) |
-            (Number((inBuf >> 32n) & 0xFn) << 28);
-        write32(pkt + 0x08n, BigInt(bytes.length));
-        write32(pkt + 0x0Cn, BigInt(addrLow >>> 0));
-        write32(pkt + 0x10n, BigInt(bWord2 >>> 0));
+        // A descriptor at +0x08: IFile::Write's map-alias input buffer, mode 1.
+        writeMapAliasDesc(pkt, 0x08, inBuf, bytes.length, 1);
         write32(pkt + 0x20n, SFCI_MAGIC);
         write32(pkt + 0x28n, 1n);
         write32(pkt + 0x30n, 1n); // WriteOption::Flush.

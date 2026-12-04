@@ -124,11 +124,8 @@ function writeDirtyData(handle, dirtyFilePath, dirtyFileSize, writeBuf, writePkt
      * the same shape packet() produces in both reference ports.
      */
     prepPacket(writePkt, (4 | (1 << 20)) >>> 0, 0x0E, []);
-    write32(writePkt + 8n, BigInt(dirtyFileSize));
-    write32(writePkt + 12n, BigInt(Number(writeBuf & 0xFFFFFFFFn)));
-    write32(writePkt + 16n, BigInt(((1 |
-        (Number((writeBuf >> 36n) & 7n) << 2) |
-        (Number((writeBuf >> 32n) & 15n) << 28)) >>> 0)));
+    // A descriptor at +8: a map-alias send buffer for the dirty write.
+    writeMapAliasDesc(writePkt, 8, writeBuf, dirtyFileSize, 1);
     write32(writePkt + 0x20n, SFCI_MAGIC);
     write32(writePkt + 0x28n, 1n);
     write32(writePkt + 0x30n, 0n);

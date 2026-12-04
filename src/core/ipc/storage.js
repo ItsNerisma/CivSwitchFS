@@ -81,12 +81,8 @@ function ipcStorageRead(storageHandle, offset, size, outputBuf) {
     var pkt = allocPage(0x2000);
     // HIPC: type 4 with 1 B descriptor, and 0x0C raw words like the reference packet.
     prepPacket(pkt, (4 | (1 << 24)) >>> 0, 0x0C, []);
-    // B descriptor, 3 words at offset 8: size, addr_low, flags|addr_high.
-    write32(pkt + 8n, BigInt(size));
-    write32(pkt + 12n, BigInt(Number(outputBuf & 0xFFFFFFFFn)));
-    write32(pkt + 16n, BigInt(((1 |
-        (Number((outputBuf >> 36n) & 7n) << 2) |
-        (Number((outputBuf >> 32n) & 15n) << 28)) >>> 0)));
+    // B descriptor at +8: a map-alias receive buffer for the storage read.
+    writeMapAliasDesc(pkt, 8, outputBuf, size, 1);
     // SFCI at 0x20: 5 header and descriptor words, padded to 16 bytes.
     write32(pkt + 0x20n, SFCI_MAGIC);
     write32(pkt + 0x28n, 0n);                    // cmd 0 = Read
@@ -134,13 +130,8 @@ function ipcStorageWrite(storageHandle, offset, inputBuf, size) {
      * CMIF inputs (offset and size) just like Read, so raw_words is 0x0C.
      */
     prepPacket(pkt, (4 | (1 << 20)) >>> 0, 0x0C, []);
-    var descriptorFlags = 1n |
-        ((inputAddress >> 36n) << 2n) |
-        ((writeSize >> 32n) << 24n) |
-        (((inputAddress >> 32n) & 0xFn) << 28n);
-    write32(pkt + 0x08n, writeSize & 0xFFFFFFFFn);
-    write32(pkt + 0x0Cn, inputAddress & 0xFFFFFFFFn);
-    write32(pkt + 0x10n, descriptorFlags & 0xFFFFFFFFn);
+    // A descriptor at +8: a map-alias send buffer for the storage write.
+    writeMapAliasDesc(pkt, 0x08, inputAddress, writeSize, 1);
     write32(pkt + 0x20n, SFCI_MAGIC);
     write32(pkt + 0x28n, 1n);                       // cmd 1 = Write
     write64(pkt + 0x30n, writeOffset);              // offset
