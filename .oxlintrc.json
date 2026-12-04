@@ -158,6 +158,7 @@
         "logs/**",
         "node_modules/**",
         "persist/**",
+        "test/**",
         "test-payloads/**"
     ],
     "overrides": [
