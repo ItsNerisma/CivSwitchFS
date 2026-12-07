@@ -703,14 +703,14 @@ const WAVE_TRIGGER_DELAY_NS = 200000n;
 const RUN_COMMIT = true;
 const COMMIT_CMD = 10;
 /*
- * Dirtied data is what makes Commit hold, and the volume is what decides whether it holds at
- * all. Production writes 7 MiB in one IFile::Write (src/core/ipc/scratch.js, config
- * DIRTY_FILE_SIZE) and measures a 3 ms commit, with the dirty write proven required by the
- * `no-dirty` ablation (llm/BENCH-SEQUENTIAL-PIN.md, E2). The mount caps outstanding dirty data
- * near 8 MiB, so 7 MiB cannot be flushed inside the write and cmd 10 has ~6 MiB left to write.
- * One MiB is flushed within the write and the commit measured 235 us with nothing to do.
+ * The charge is one IFile::Write, sent from a worker so it is still on the medium when the
+ * guards queue. Production writes 7 MiB that way (src/core/ipc/scratch.js, config
+ * DIRTY_FILE_SIZE) because its commit is what holds the save; here the write itself is what
+ * holds it, and 7 MiB measured 58 ms against a window of about five. One MiB measures 11 ms,
+ * which still covers the release lead, the guard renames and the trigger, and it leaves 6 MiB
+ * of heap and most of the mount's ~8 MiB dirty cap free.
  */
-const COMMIT_FILE_BYTES = 0x700000;
+const COMMIT_FILE_BYTES = 0x100000;
 const COMMIT_PATH = WAVE_DIR + "/commit";
 const GATE_COMMIT_RELEASE = 0x420;
 const GATE_COMMIT_LAUNCHED = 0x428;
