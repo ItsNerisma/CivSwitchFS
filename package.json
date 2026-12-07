@@ -19,6 +19,8 @@
     "example:heap-sampler": "node tools/send.mjs --entry examples/heap-sampler.mjs",
     "example:heap-manipulation": "node tools/send.mjs --entry examples/heap-manipulation.mjs",
     "example:heap-poisoner": "node tools/send.mjs --entry examples/heap-poisoner.mjs",
+    "example:probe-solver": "node tools/send.mjs --entry examples/probe-solver.mjs",
+    "example:probe-solver:logs": "node tools/send.mjs --save-logs --entry examples/probe-solver.mjs",
     "lint": "node tools/lint-globals.mjs --check && oxlint --deny-warnings && node tools/lint-predicates.mjs",
     "lint:fix": "oxlint --fix && npm run format",
     "lint:globals": "node tools/lint-globals.mjs",
