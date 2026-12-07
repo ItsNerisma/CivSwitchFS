@@ -14,6 +14,8 @@
     "example:fs-memory-read": "node tools/send.mjs --entry examples/fs-memory-read.mjs",
     "example:heap-oracle": "node tools/send.mjs --entry examples/heap-oracle.mjs",
     "example:heap-oracle:logs": "node tools/send.mjs --save-logs --entry examples/heap-oracle.mjs",
+    "example:shot-artifact": "node tools/send.mjs --entry examples/probe-shot-artifact.mjs",
+    "example:shot-artifact:logs": "node tools/send.mjs --save-logs --entry examples/probe-shot-artifact.mjs",
     "example:heap-sampler": "node tools/send.mjs --entry examples/heap-sampler.mjs",
     "example:heap-manipulation": "node tools/send.mjs --entry examples/heap-manipulation.mjs",
     "example:heap-poisoner": "node tools/send.mjs --entry examples/heap-poisoner.mjs",
