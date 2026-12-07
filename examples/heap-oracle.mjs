@@ -198,8 +198,7 @@ async function runOpenSteps(fsMemory) {
     let session = 0;
     let sessionOpens = 0;
     let previous = await describeSlab({read: readFsMemory, chunkAddress: fsMemory.array});
-    let reached = 0;
-    let measured = null;
+    const trace = {firstPop: 0, poppedHere: 0, upstream: 0, full: false};
 
     try {
         for (let step = 1; step <= DRAIN_OPENS; step++) {
@@ -229,19 +228,26 @@ async function runOpenSteps(fsMemory) {
             const after = await describeSlab({read: readFsMemory, chunkAddress: fsMemory.array});
             const diff = diffSlabs(previous, after);
 
-            await log(formatSlabDelta(diff, "step open " + step));
-
             if (diff?.changes.length) {
-                reached = step;
-                measured = measureOpen(previous, diff);
-                await log(measured.line);
-                break;
+                const popped = countPopped(diff);
+
+                if (!trace.firstPop) {
+                    trace.firstPop = step;
+                    trace.upstream = step - 1;
+                }
+
+                trace.poppedHere += popped;
+                await log(formatSlabDelta(diff, "step open " + step) + " · popped " + popped);
             }
 
             previous = after;
-        }
 
-        return {summary: drainVerdict(reached, measured)};
+            if (after.chain.length === 0) {
+                trace.full = true;
+                await log("ORACLE slab is full after " + step + " held opens: every chunk is out of the free list.");
+                break;
+            }
+        }
     } finally {
         while (handles.length > 0) {
             closeHandle(handles.pop());
@@ -251,41 +257,41 @@ async function runOpenSteps(fsMemory) {
             closeHandle(sessions.pop());
         }
     }
+
+    return {summary: drainVerdict(trace, previous)};
 }
 
 /*
- * What the open that reached the watched slab took. A chunk leaves the free list when its
- * kind stops being a list node or a fingerprinted array: the allocator pops the head, hands
- * the chunk out and clears its descriptor, so `free-node -> free` is an allocation, not a
- * release. Counting those transitions is what `s` means for this slab.
+ * How many chunks left the free list in one open. The chain length is the count that matters:
+ * a chunk can leave without its kind changing for the better, which is what the two filler
+ * chunks did (`other -> free`). Counting kind transitions misses them; counting the chain
+ * shrinking does not.
  */
-function measureOpen(before, diff) {
-    const popped = diff.changes.filter(change => isListedKind(change.from) && !isListedKind(change.to));
-    /* The chain length is the free-list size the log prints, so the two agree. */
-    const freeBefore = diff.chain.before.length;
-    const kinds = popped.map(change => change.index + " " + change.from + "->" + change.to).join(", ");
+function countPopped(diff) {
+    if (!diff) {
+        return 0;
+    }
 
-    return {took: popped.length, freeBefore,
-        line: "ORACLE measured · popped=" + popped.length + " chunk(s) from this slab (" + kinds +
-            ") · free list " + freeBefore + " -> " + diff.chain.after.length +
-            " · s is the pop count of one open"};
+    return Math.max(0, diff.chain.before.length - diff.chain.after.length);
 }
 
-/* Kinds that mean "this chunk is on the class free list right now". */
-function isListedKind(kind) {
-    return kind === "free-node" || kind === "freed-array";
-}
+/*
+ * The number M1 needs. With one chunk per open, the opens that drain every free class-51
+ * chunk ahead of the candidate are the same number as that chunk count: `upstream` for the
+ * slabs served before ours, `poppedHere` for the chunks ours gave. One more open then starts
+ * a board that is empty, so the candidate's array lands on its first chunk, `k = 0`.
+ */
+function drainVerdict(trace, last) {
+    const f = trace.upstream + trace.poppedHere;
 
-function drainVerdict(reached, measured) {
-    if (!reached) {
+    if (!trace.firstPop) {
         return "ORACLE drain: no change in " + DRAIN_OPENS + " held opens; the class-51 head is further upstream than this slab.";
     }
 
-    const upstream = reached - 1;
-
-    return "ORACLE drain: reached at open " + reached + " (so " + upstream +
-        " open(s) were served by slabs above this one) · popped=" + measured.took +
-        " chunk(s) here · " + measured.freeBefore + " were free before it.";
+    return "ORACLE drain: first pop at open " + trace.firstPop + " · upstream=" + trace.upstream +
+        " · poppedHere=" + trace.poppedHere + " · f_51=" + f + " chunks · slabFull=" +
+        trace.full + " · free list left " + last.chain.length +
+        " · M1 needs " + f + " auxiliaries, then the candidate carves a fresh slab at k=0.";
 }
 
 /*
