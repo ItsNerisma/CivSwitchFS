@@ -331,7 +331,11 @@ function executeWave(frames, scheduling, resources, gates, sendIndices,
                                 gates.masterGate, 1n, 0n, 0x7FFFFFFFn);
     var waveT0 = call_rop(F_Tick);
 
-    // Poll until every active worker has finished its last SEND.
+    /*
+     * Poll until every active worker has finished its last SEND, giving up after 15.36 s of
+     * wall time. The bound is expressed in microseconds, not in raw ticks: 480000000 ticks was
+     * that duration at 31.25 MHz and a different one wherever the counter runs at another rate.
+     */
     var done = 0;
     for (var iter = 0; iter < 30000; iter++) {
         done = 0;
@@ -349,7 +353,7 @@ function executeWave(frames, scheduling, resources, gates, sendIndices,
             break;
         }
 
-        if (call_rop(F_Tick) - waveT0 > 480000000n) {
+        if (ticksToUs(call_rop(F_Tick) - waveT0) > 15360000) {
             break;
         }
 

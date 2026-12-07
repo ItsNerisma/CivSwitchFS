@@ -7,11 +7,11 @@ const {
     allocPage,
     call_rop,
     closeHandle,
+    closeReservationGroup,
     GADGET_MEMSET,
     hex32,
     ipcCommitChecked,
     ipcDeleteDirectoryRecursivelyChecked,
-    ipcFileInvalidate,
     ipcStorageInvalidate,
     ipcStorageGetSize,
     ipcStorageRead,
@@ -106,6 +106,20 @@ export async function retireCandidateCacheAndClose({
     }
 
     /*
+     * The signed address header marks its cache entry dirty (+0x11) and points the block
+     * at a RAM target. Invalidating a dirty entry flushes it instead of dropping it, so
+     * that state can only be retired through the retained endpoint. Without one, stop and
+     * ask for a reboot instead of flushing a bogus key. This path is reached when the
+     * address stage fails after installing its header, or when promotion fails before the
+     * endpoint exists.
+     */
+    if (candidateHandle && candidateCacheNeedsRetirement && candidateCloseSafe &&
+        addressCopy?.addressHeaderDirty === true) {
+        await log(formatUnsafeState("Dirty address header left in the candidate cache"));
+        return failRetirement("dirty-address-header-without-endpoint");
+    }
+
+    /*
      * State A: the alias exists but nothing was written through it. Invalidate the
      * clean entry, then prove the original bytes through a fresh storage handle.
      */
@@ -179,8 +193,8 @@ export async function retireCandidateCacheAndClose({
 }
 
 /**
- * S22: delete save:/hole, invalidate the dirty file, then close every handle the
- * attempt still owns. A skipped or failed cleanup reports unsafe to retry.
+ * S22: delete save:/hole, then close every handle the attempt still owns. A
+ * skipped or failed cleanup reports unsafe to retry.
  *
  * The legacy `ok` field is always true; `cleanupVerified` carries the real verdict.
  */
@@ -191,9 +205,12 @@ export async function cleanupScratchAndHandles({
     candidateCacheRetired,
     retainedEndpointActive,
     domainSession,
+    drainStorages = [],
     extentTriggerHandle,
     extraStorages,
+    prePinGroups = [],
     pinHandle,
+    pktBuf,
     rootClones,
     rootSession,
     saveClones,
@@ -202,9 +219,7 @@ export async function cleanupScratchAndHandles({
     temporaryHandle,
     triggerHandle,
     workerStateSafe,
-    keepDomainSessionOpen = false,
-    dirtyFileSize = 0,
-    dirtyFilePath = ""
+    keepDomainSessionOpen = false
 }) {
     let cleanupAttempted = false;
     let cleanupDeleteTransport = null;
@@ -247,6 +262,11 @@ export async function cleanupScratchAndHandles({
         addCloseTarget(extentTriggerHandle, "extent-trigger");
         addCloseTarget(savedHandle, "save-fs");
         addCloseTarget(temporaryHandle, "temporary-fs");
+
+        for (let storageIndex = 0; storageIndex < drainStorages.length; storageIndex++) {
+            addCloseTarget(drainStorages[storageIndex], "drain-storage-" + storageIndex);
+        }
+
         addCloseTarget(storageHandle, "storage");
         addCloseTarget(auxiliaryStorageHandle, "aux-storage");
         addCloseTarget(pinHandle, "pin");
@@ -262,24 +282,6 @@ export async function cleanupScratchAndHandles({
         addCloseTarget(rootSession, "fsp-session");
         cleanupExpectedHandles = closeTargets.length;
         cleanupAttempted = true;
-
-        if (dirtyFileSize > 0 && dirtyFilePath) {
-            let cacheInvalidateResult = null;
-
-            try {
-                cacheInvalidateResult = ipcFileInvalidate(savedHandle, dirtyFilePath, dirtyFileSize);
-            } catch (error) {
-                cacheInvalidateResult = "throw:" + String(error);
-            }
-            let resultText = cacheInvalidateResult;
-
-            if (typeof cacheInvalidateResult === "number") {
-                resultText = hex32(cacheInvalidateResult);
-            }
-
-            await verboseLog("CLEANUP: cache invalidate " + dirtyFilePath +
-                " result=" + resultText);
-        }
 
         try {
             const deleteStatus = ipcDeleteDirectoryRecursivelyChecked(savedHandle, SCRATCH_DIR);
@@ -317,6 +319,10 @@ export async function cleanupScratchAndHandles({
         if (!keepDomainSessionOpen) {
             domainSession = null;
         }
+    }
+
+    for (const group of prePinGroups) {
+        closeReservationGroup(group, true, pktBuf);
     }
 
     const cleanupOk = cleanupAttempted && cleanupDeleteTransport === 0 &&
@@ -673,7 +679,13 @@ async function verifyInvalidatedCandidateCache({
         const freshPrefix = readStorageHex(freshHandle, 0, helpers);
         let freshAlias = null;
         try {
-            freshAlias = helpers.inspectCandidateCacheAlias(freshHandle, addressCopy);
+            /*
+             * One descriptor is enough here: the fresh handle never received the copy, so
+             * the check only proves the invalidation restored the original bytes. Scanning
+             * nine more slots would allocate nine blocks on a handle the next attempt inherits.
+             */
+            freshAlias = helpers.inspectCandidateCacheAlias(freshHandle,
+                                                            {...addressCopy, readbackSlots: 1});
         } catch (error) {
             freshAlias = {state: "unavailable",
                 detail: String(error?.message || error)};

@@ -286,8 +286,14 @@ function ipcOpenFile(handle, path, mode) {
 }
 
 /*
- * IFile::OperateRange (cmd 5) with operation=2, which invalidates the cache. It
- * opens the file, invalidates [0, size), then closes it.
+ * IFile::OperateRange (cmd 5) with operation=2, which asks for cache removal. It
+ * opens the file, sends the request for [0, size), then closes it.
+ *
+ * Reference only, not called by the payload. The save IFile rejects the request
+ * with FS UnsupportedOperation (module 2, description 6398), so it never removes
+ * a cache entry; cleanup deletes /hole and commits instead. Keeping the helper
+ * documents the exact packet shape and the fact that this interface does not
+ * implement the operation.
  *
  * Returns the SFCO result, or -1 when the file could not be opened.
  */
@@ -310,6 +316,8 @@ function ipcFileInvalidate(fsHandle, path, size) {
     write32(pkt + 0x20n, 2n);                    // operation = 2 (invalidate)
     write64(pkt + 0x28n, 0n);                    // offset = 0
     write64(pkt + 0x30n, BigInt(size));           // size
+    /* The server returns UnsupportedOperation; the transport is intentionally
+     * unchecked because this helper is a reference, not a cleanup step. */
     sendIPC(fileHandle, pkt);
     var result = cmifReply(pkt).result;
     closeHandle(fileHandle);

@@ -55,8 +55,8 @@ const availableBindings = new Set([...coreBindingNames(), ...CORE_GLOBALS]);
 const payloadFiles = [
     path.join(SRC_DIR, "core.js"),
     path.join(SRC_DIR, "core", "steps", "setup.mjs"),
-    path.join(SRC_DIR, "core", "steps", "canary.mjs"),
     path.join(SRC_DIR, "core", "steps", "alias.mjs"),
+    path.join(SRC_DIR, "core", "steps", "drain.mjs"),
     path.join(SRC_DIR, "core", "steps", "discovery.mjs"),
     path.join(SRC_DIR, "core", "steps", "cleanup.mjs"),
     path.join(SRC_DIR, "core", "ipc", "entry-type.mjs"),
@@ -315,10 +315,6 @@ function stringElements(node) {
     return (node?.elements || []).map(element => element.value);
 }
 
-function setMembers(ast, name) {
-    return stringElements(declaredInit(ast, name)?.arguments?.[0]);
-}
-
 function checkWindowGateKeys(ast) {
     let keys = [];
     walkAst(ast, node => {
@@ -330,48 +326,51 @@ function checkWindowGateKeys(ast) {
     return keys;
 }
 
-function coverageProblems(vocabulary, known, vocabularyName) {
-    const problems = [];
-
-    if (vocabulary.length === 0) {
-        problems.push(`could not read the ${vocabularyName} vocabulary`);
-        return problems;
+function hasWaveLogCoverage(gateKeys, hasRawGateOutput, roleLabels) {
+    if (gateKeys.length === 0) {
+        return false;
     }
 
-    for (const key of vocabulary) {
-        if (!known.includes(key)) {
-            problems.push(`no label for "${key}"`);
-        }
+    if (!hasRawGateOutput) {
+        return false;
     }
 
-    for (const key of known) {
-        if (!vocabulary.includes(key)) {
-            problems.push(`label for unknown "${key}"`);
-        }
+    if (roleLabels.length !== 13) {
+        return false;
     }
 
-    return problems;
+    if (new Set(roleLabels).size !== roleLabels.length) {
+        return false;
+    }
+
+    return !roleLabels.some(role => typeof role !== "string" || !role);
 }
 
-function assertVocabularyCoverage() {
+function assertWaveLogCoverage() {
+    const formatPath = path.join(ROOT, "src/core/log-format.mjs");
+    const formatSource = fs.readFileSync(formatPath, "utf8");
     const format = parseModule("src/core/log-format.mjs");
     const wave = parseModule("src/core/helpers/wave.mjs");
     const config = parseModule("src/core/config.mjs");
     const gateKeys = checkWindowGateKeys(wave);
-    const labels = [
-        ...objectKeyNames(declaredInit(format, "GATE_LABELS")),
-        ...setMembers(format, "GATE_SPECIALIZED"),
-        ...setMembers(format, "GATE_DEDICATED")
-    ];
-    const roleNames = objectKeyNames(declaredInit(format, "ROLE_NAMES"));
-    const roles = stringElements(declaredInit(config, "roleLabels"));
-    const problems = [
-        ...coverageProblems(gateKeys, labels, "gate"),
-        ...coverageProblems(roles, roleNames, "role")
-    ];
+    const roleLabels = stringElements(declaredInit(config, "roleLabels"));
+    let waveStateFormatter = null;
 
-    if (problems.length) {
-        throw new Error("vocabulary coverage violations: " + problems.join(", "));
+    walkAst(format, node => {
+        if (node.type === "FunctionDeclaration" &&
+            node.id?.name === "formatWaveStateLine") {
+            waveStateFormatter = node;
+        }
+    });
+
+    const formatterSource = waveStateFormatter
+        ? formatSource.slice(waveStateFormatter.start, waveStateFormatter.end)
+        : "";
+    const hasRawGateOutput = formatterSource.includes("keys = (rejections || []).slice") &&
+        formatterSource.includes("keys.join(\",\")");
+
+    if (!hasWaveLogCoverage(gateKeys, hasRawGateOutput, roleLabels)) {
+        throw new Error("wave log coverage is missing gate output or role labels");
     }
 }
 
@@ -404,7 +403,7 @@ if (built.bytes > MAX_PAYLOAD_BYTES) {
 
 assertStyle(ownedFiles);
 assertConditionalLayout(ownedFiles);
-assertVocabularyCoverage();
+assertWaveLogCoverage();
 
 console.log(`OK: ${sourceFiles.length} source files; payload ${built.bytes} bytes` +
     (built.identifiersMinified ? " (ESM identifiers minified)" : "") +

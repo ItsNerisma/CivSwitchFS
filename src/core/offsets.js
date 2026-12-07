@@ -17,10 +17,21 @@ const SM_Finalize = sdk_base + 0x14c990n; // FinalizeHipcServiceResolution
 // ----- Handle management -----
 const F_CloseHandle = sdk_base + 0x168be4n; // svc #0x16 wrapper
 
+// ----- nn::socket (UDP log relay) -----
+const F_Socket     = sdk_base + 0x14d4c0n; // nn::socket::Socket(int, int, int)
+const F_Connect    = sdk_base + 0x14d3c0n; // nn::socket::Connect(int, const sockaddr*, uint)
+const F_Send       = sdk_base + 0x14d340n; // nn::socket::Send(int, const void*, size_t, int)
+const F_SockClose  = sdk_base + 0x14d510n; // nn::socket::Close(int)
+
 // ----- Threading (nn::os::*), confirmed against the reference port on the same SDK -----
 const F_Sleep = sdk_base + 0x137100n; // nn::os::SleepThread(nanoseconds)
 const F_Tick = sdk_base + 0x137240n; // nn::os::GetSystemTick -> returns u64 counter
-const SYSTEM_TICK_FREQUENCY_HZ = 31250000; // native counter; legacy SDK frequency reports 19.2 MHz
+/*
+ * Native counter: 31.25 MHz here, while a legacy SDK reports 19.2 MHz. Every microsecond
+ * figure the wave gates compare comes from this number, so `calibrateSystemTickFrequency`
+ * (time.js) measures it against a known sleep at startup and rewrites this binding.
+ */
+let SYSTEM_TICK_FREQUENCY_HZ = 31250000;
 
 // ----- ROP frame gadgets (for worker thread execution chains) -----
 const GADGET_LOAD_TABLE = sdk_base + 0x4e094n; // loads function table, dispatches call

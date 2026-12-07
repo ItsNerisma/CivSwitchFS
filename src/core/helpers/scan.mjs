@@ -1,5 +1,6 @@
 import coreRuntime from "../runtime.mjs";
-import {hasByteDifferentFast, isSafeCacheTail, readFsAddressBytes} from "./util.mjs";
+import {verboseLog} from "../logger.mjs";
+import {hasByteDifferentFast, isSafeCacheTailOrCleanEntries, readFsAddressBytes} from "./util.mjs";
 
 const {
     AnalysisBytes,
@@ -41,17 +42,23 @@ export async function inspectFspIdentityTargetsReadOnly(input) {
     let retainedCacheLayout = null;
     var retainedArrays = [];
     var retainedOwners = [];
+    var retainedArrayRejects = [];
     var retainedArraySeen = Object.create(null);
     var retainedOwnerSeen = Object.create(null);
     var retainedHeader0 = AnalysisBytes.readU64LE(addressPlan.bytes, 0);
     var retainedHeader1 = AnalysisBytes.readU64LE(addressPlan.bytes, 8);
     var rootTiming = {startedAt: collectRootScanTiming ? Date.now() : 0,
         clearMs: 0, readMs: 0,
-        scanMs: 0, chunksRead: 0};
+        scanMs: 0, chunksRead: 0, wordReads: 0};
 
 
     function rememberRetainedArray(address, bytes, offset) {
         if (isRetainedArrayRecord(bytes, offset)) {
+            if (retainedArrayRejects.length < 2) {
+                retainedArrayRejects.push({address: address,
+                    tail: bytes.slice(offset + 0x30, offset + 0x30 + 0x60)});
+            }
+
             return;
         }
 
@@ -86,6 +93,58 @@ export async function inspectFspIdentityTargetsReadOnly(input) {
         retainedOwnerSeen[key] = true;
         retainedOwners.push({address, array: Number(array),
             bytes: bytes.slice(offset, offset + 0x78)});
+    }
+
+    /*
+     * The array scan pre-filters on the plan header, before any other guard, so an array
+     * that fails that test never reaches the tail check and leaves no trace in the log.
+     * Name the fields that deviate: `+0x20` and `+0x28` carry the block pointer and its
+     * capacity, which is exactly what a primed descriptor sets and what the pre-filter
+     * demands to be zero.
+     */
+    function formatRetainedArrayHeaderFaults(bytes) {
+        var faults = [];
+
+        if (AnalysisBytes.readU64LE(bytes, 0) !== retainedHeader0) {
+            faults.push("+0x00=" + AnalysisBytes.readU64LE(bytes, 0).toString(16));
+        }
+
+        if (AnalysisBytes.readU64LE(bytes, 8) !== retainedHeader1) {
+            faults.push("+0x08=" + AnalysisBytes.readU64LE(bytes, 8).toString(16));
+        }
+
+        if (bytes[0x10] !== 0) {
+            faults.push("+0x10=" + bytes[0x10]);
+        }
+
+        if (AnalysisBytes.readU64LE(bytes, 0x18) !== 0n) {
+            faults.push("+0x18=" + AnalysisBytes.readU64LE(bytes, 0x18).toString(16));
+        }
+
+        if (AnalysisBytes.readU64LE(bytes, 0x20) !== 0n) {
+            faults.push("+0x20=" + AnalysisBytes.readU64LE(bytes, 0x20).toString(16));
+        }
+
+        if (AnalysisBytes.readU64LE(bytes, 0x28) !== 0n) {
+            faults.push("+0x28=" + AnalysisBytes.readU64LE(bytes, 0x28).toString(16));
+        }
+
+        return faults.length ? faults.join(",") : "accepts";
+    }
+
+    function hasPairedRetainedArray() {
+        for (var pairOwnerIndex = 0; pairOwnerIndex < retainedOwners.length;
+            pairOwnerIndex++) {
+            for (var pairArrayIndex = 0; pairArrayIndex < retainedArrays.length;
+                pairArrayIndex++) {
+                if (retainedOwners[pairOwnerIndex].array ===
+                    retainedArrays[pairArrayIndex].address) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     function copyNativeBytes(pointer, length) {
@@ -129,7 +188,8 @@ export async function inspectFspIdentityTargetsReadOnly(input) {
                     candidate[0x30 + ti] = tail[ti];
                 }
 
-                if (!isSafeCacheTail(candidate, 0x30)) {
+                if (!isSafeCacheTailOrCleanEntries(candidate, 0x30,
+                                                   Number(addressPlan.storageSize))) {
                     continue;
                 }
 
@@ -178,7 +238,8 @@ export async function inspectFspIdentityTargetsReadOnly(input) {
             scanMs: rootTiming.scanMs,
             lookupMs: Math.max(0, Date.now() - rootTiming.startedAt -
                 rootTiming.clearMs - rootTiming.readMs - rootTiming.scanMs),
-            chunksRead: rootTiming.chunksRead
+            chunksRead: rootTiming.chunksRead,
+            wordReads: rootTiming.wordReads
         } : null});
     rootCandidateRetryable = false;
     var opened = openDomainSession();
@@ -297,6 +358,11 @@ export async function inspectFspIdentityTargetsReadOnly(input) {
                 : scanRootDomainChunk(scanInput);
             domainCandidates = scannedChunk.candidates;
             domainCandidateSeen = scannedChunk.seen;
+
+            if (collectRootScanTiming) {
+                rootTiming.wordReads += scannedChunk.reads || 0;
+            }
+
             carry = captureDomainTail({buffer: captureBuf, chunkAddress,
                 config, copyNativeBytes});
             captureChunksDone++;
@@ -313,6 +379,57 @@ export async function inspectFspIdentityTargetsReadOnly(input) {
                     captureChunksDone + "/" + config.ROOT_CAPTURE_CHUNKS + " chunks; wrappers=" + domainCandidates.length +
                     "; cache arrays/owners=" + retainedArrays.length + "/" +
                     retainedOwners.length + ".");
+            }
+        }
+
+        /*
+         * The pattern scan above only accepts an array whose slot 0 still matches the plan,
+         * and the copy rewrites exactly that key, so an alias can land while no candidate
+         * array is found at all. Owners carry their array address at `+0x48`, so when the
+         * pattern scan produced nothing that pairs, read the owners' arrays directly.
+         *
+         * The recovery stays a fallback on purpose: a healthy run already finds exactly one
+         * pair, and adding candidates could turn that pair into two and lose it. Every
+         * rejection is named, because whether the tail guard accepts a written slot is the
+         * open question this loop exists to answer.
+         */
+        if (!hasPairedRetainedArray()) {
+            for (var ownerArrayIndex = 0; ownerArrayIndex < retainedOwners.length;
+                ownerArrayIndex++) {
+                var ownerArrayAddress = retainedOwners[ownerArrayIndex].array;
+                var ownerArrayKey = ownerArrayAddress.toString(16);
+                var ownerArrayState = "tail-accepted";
+
+                if (retainedArraySeen[ownerArrayKey]) {
+                    continue;
+                }
+
+                if (!RootLayout.rangeContains(captureStart, config.ROOT_CAPTURE_SIZE,
+                                              ownerArrayAddress, 0x5A0)) {
+                    ownerArrayState = "outside-capture";
+                } else {
+                    var ownerArrayRead = await readFsAddressBytes({...addressReadInput,
+                        address: ownerArrayAddress, length: 0x5A0, outputBuf: captureBuf});
+
+                    /*
+                     * The guard reads the tail after the 0x30-byte descriptor, same as
+                     * isRetainedArrayRecord. Passing 0 would test the alias prefix's flags
+                     * byte as a path and reject the only array this fallback targets.
+                     */
+                    if (!ownerArrayRead.ok) {
+                        ownerArrayState = "read-failed";
+                    } else if (!isSafeCacheTailOrCleanEntries(ownerArrayRead.bytes, 0x30,
+                                                              Number(addressPlan.storageSize))) {
+                        ownerArrayState = "tail-rejected";
+                    } else {
+                        retainedArraySeen[ownerArrayKey] = true;
+                        retainedArrays.push({address: ownerArrayAddress,
+                            bytes: ownerArrayRead.bytes});
+                    }
+                }
+
+                await verboseLog("Root scan: owner-array[0x" + ownerArrayKey +
+                    "] " + ownerArrayState + ".");
             }
         }
 
@@ -347,6 +464,65 @@ export async function inspectFspIdentityTargetsReadOnly(input) {
         if (retainedPairKeys.length === 1) {
             retainedCacheLayout = {...retainedPairMap[retainedPairKeys[0]],
                 captureStart, captureEnd};
+        }
+
+        await verboseLog("Root scan: cache arrays=" + retainedArrays.length +
+            " owners=" + retainedOwners.length + " pairs=" + retainedPairKeys.length +
+            " · capture=0x" + captureStart.toString(16) + "..0x" +
+            captureEnd.toString(16) + " · anchor=0x" + anchor.toString(16) + ".");
+
+        if (retainedArrays.length) {
+            await verboseLog("Root scan: array[0]=0x" +
+                retainedArrays[0].address.toString(16) + ".");
+        }
+
+        for (var rejectIndex = 0; rejectIndex < retainedArrayRejects.length;
+            rejectIndex++) {
+            var reject = retainedArrayRejects[rejectIndex];
+
+            await verboseLog("Root scan: array at 0x" + reject.address.toString(16) +
+                " matched the plan header but its tail guard refused it · tail=" +
+                AnalysisBytes.toHex(reject.tail, 0, reject.tail.length) + ".");
+        }
+
+        await verboseLog("Root scan: plan key=" +
+            AnalysisBytes.toHex(addressPlan.bytes, 0, 0x28) + ".");
+
+        if (!retainedCacheLayout && retainedOwners.length) {
+            for (var probeIndex = 0;
+                probeIndex < retainedOwners.length && probeIndex < 5;
+                probeIndex++) {
+                var ownerArray = retainedOwners[probeIndex].array;
+                var arrayProbe = await readFsAddressBytes({...addressReadInput,
+                    address: ownerArray, length: 0x120, outputBuf: captureBuf});
+
+                if (arrayProbe.ok) {
+                    var slotSummary = [];
+
+                    for (var probeSlot = 1; probeSlot < 10; probeSlot++) {
+                        var probeOffset = probeSlot * 0x90;
+                        var probeEntry = AnalysisBytes.readU64LE(arrayProbe.bytes, probeOffset);
+                        var probeSize = AnalysisBytes.readU64LE(arrayProbe.bytes, probeOffset + 8);
+
+                        slotSummary.push(probeSlot + ":" + probeEntry.toString(16) + "/" +
+                            probeSize.toString(16) + "/d" +
+                            arrayProbe.bytes[probeOffset + 0x11]);
+                    }
+
+                    await verboseLog("Root scan: owner[" + probeIndex +
+                        "]=0x" + retainedOwners[probeIndex].address.toString(16) +
+                        " array=0x" + ownerArray.toString(16) + " · header=" +
+                        AnalysisBytes.toHex(arrayProbe.bytes, 0, 0x30) +
+                        " · tail0=" + AnalysisBytes.toHex(arrayProbe.bytes, 0x30, 0x90) +
+                        " · slots=" + slotSummary.join(" ") +
+                        " · plan-header=" +
+                        formatRetainedArrayHeaderFaults(arrayProbe.bytes) + ".");
+                } else {
+                    await verboseLog("Root scan: owner[" + probeIndex +
+                        "] array read failed at 0x" + ownerArray.toString(16) +
+                        " (" + (arrayProbe.error || "unknown") + ").");
+                }
+            }
         }
 
         var groups = RootLayout.groupDomainCandidates(domainCandidates);
@@ -603,6 +779,8 @@ export async function inspectFspIdentityTargetsReadOnly(input) {
             verifiedIdentityTargets = {
                 domainId: domainId,
                 retainedCache: retainedCacheLayout,
+                retainedCounts: {arrays: retainedArrays.length,
+                    owners: retainedOwners.length, pairs: retainedPairKeys.length},
                 domainLayout: {
                     domainId: located.domainId,
                     entry: located.entry,
@@ -676,7 +854,8 @@ export async function inspectFspIdentityTargetsReadOnly(input) {
             AnalysisBytes.readU64LE(bytes, offset + 0x18) !== 0n ||
             AnalysisBytes.readU64LE(bytes, offset + 0x20) !== 0n ||
             AnalysisBytes.readU64LE(bytes, offset + 0x28) !== 0n ||
-            !isSafeCacheTail(bytes, offset + 0x30);
+            !isSafeCacheTailOrCleanEntries(bytes, offset + 0x30,
+                                           Number(addressPlan.storageSize));
     }
 
     function isRetainedOwnerRecord(bytes, offset) {
@@ -836,23 +1015,51 @@ export function scanRootDomainChunkPrefiltered(input) {
     const carry = input.carry;
     const candidates = input.candidates.slice();
     const seen = {...input.seen};
+    const chunkLength = config.ROOT_CAPTURE_CHUNK;
+    /*
+     * The owner check reads the word at +0x20 and the domain filter reads the word at
+     * +0x00. Four iterations apart, the first read is the second: a four-slot ring
+     * keeps the last four owner words so every qword is read once instead of twice.
+     * The reuse holds only where the owner bound allowed that read, hence the two
+     * edges. Below +0x20 no owner word exists yet; past chunkLength - 0x58 the +0x20
+     * read fell out of the chunk and never happened, so the slot was left stale.
+     */
+    const ringStart = 0x20;
+    const ringEnd = chunkLength - 0x58;
+    var ring = [0n, 0n, 0n, 0n];
+    var reads = 0;
     var offsetAddress = 0n;
-    for (var offset = 0; offset + 0x20 <= config.ROOT_CAPTURE_CHUNK;
+
+    for (var offset = 0; offset + 0x20 <= chunkLength;
         offset += 8, offsetAddress += 8n) {
         var candidateAddress = chunkAddress + offset;
         var candidatePointer = buffer + offsetAddress;
+        var ringSlot = (offset >>> 3) & 3;
+        var candidateFirst;
+
+        if (offset >= ringStart && offset <= ringEnd) {
+            candidateFirst = ring[ringSlot];
+        } else {
+            candidateFirst = read64(candidatePointer);
+            reads++;
+        }
 
         /*
          * The owner layout guards more strictly than a plain domain wrapper, so its
          * scan folds into this aligned pass instead of walking every word twice.
          * Owner starts are a subset of the wrapper scan range.
          */
-        if (isRetainedOwnerAtPointer(offset, config, candidatePointer, input)) {
-            input.rememberRetainedOwner(candidateAddress,
-                                        input.copyNativeBytes(candidatePointer, 0x78), 0);
+        if (offset + 0x78 <= chunkLength) {
+            var ownerWord = read64(candidatePointer + 0x20n);
+            reads++;
+            ring[ringSlot] = ownerWord;
+
+            if (isRetainedOwnerAtPointer(candidatePointer, input, ownerWord)) {
+                input.rememberRetainedOwner(candidateAddress,
+                                            input.copyNativeBytes(candidatePointer, 0x78), 0);
+            }
         }
 
-        var candidateFirst = read64(candidatePointer);
         var candidateSecond = undefined; // Fresh value for this slot.
 
         /*
@@ -950,7 +1157,7 @@ export function scanRootDomainChunkPrefiltered(input) {
         }
     }
 
-    return {candidates, seen};
+    return {candidates, seen, reads};
 }
 
 /** Copy the last 0x18 bytes of a capture chunk, which carry the domain tail. */
@@ -1033,9 +1240,9 @@ export async function inspectRootBackend(name, raw, control, pidOffset, rootPid,
         bytes: backendRead.bytes.slice()};
 }
 
-function isRetainedOwnerAtPointer(offset, config, candidatePointer, input) {
-    return offset + 0x78 <= config.ROOT_CAPTURE_CHUNK &&
-        read64(candidatePointer + 0x20n) === input.retainedOwnerSize &&
+/* The caller guards the chunk bound, so the word at +0x20 arrives already read. */
+function isRetainedOwnerAtPointer(candidatePointer, input, ownerWord) {
+    return ownerWord === input.retainedOwnerSize &&
         read64(candidatePointer + 0x28n) === 0x4000n &&
         read64(candidatePointer + 0x50n) === 0x5A0n &&
         Number(read32(candidatePointer + 0x58n)) === 10 &&

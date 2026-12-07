@@ -1,5 +1,5 @@
 import coreRuntime from "../runtime.mjs";
-import {isSafeCacheTail} from "../helpers/util.mjs";
+import {isSafeCacheTailOrCleanEntries} from "../helpers/util.mjs";
 
 const {
     AnalysisBytes,
@@ -26,9 +26,8 @@ const {
 // ----- PID promotion (S20) -----
 
 /**
- * Promote a verified identity once every prerequisite address check and the root
- * stage have passed. The result carries the promotion status, the updated
- * cache-retirement state, and the callback that retires the retained session.
+ * Run the configured promotion transaction after prerequisite checks. Diagnostic
+ * mode can stop before PID writes; the result also carries cache-retirement state.
  */
 export async function runPromotionStep(input) {
     const {config, addressPlan, addressReadVerified, candidateHandle,
@@ -46,7 +45,6 @@ export async function runPromotionStep(input) {
      */
     if (hasPromotionPrerequisites(addressReadVerified, rootStageVerified,
                                   verifiedIdentityTargets, domainSession, candidateHandle, addressPlan)) {
-        promotionAttempted = true;
         promotionOutcome = await runPromotionAndUserStorageProbe({
             config, addressPlan, addressCopy, domainSession, candidateHandle,
             helpers, verifiedIdentityTargets,
@@ -55,6 +53,7 @@ export async function runPromotionStep(input) {
             readFsAddressBytes: helpers.readFsAddressBytes
         });
         addressCopy = promotionOutcome.addressCopy || addressCopy;
+        promotionAttempted = config.BENCH_STOP_AFTER !== "pre-promotion";
 
         if (addressCopy && addressCopy.workerStateSafe === false) {
             workerStateSafe = false;
@@ -81,13 +80,10 @@ export async function runPromotionStep(input) {
  * S20: write PID 1 into the verified identity objects, then prove the new rights
  * by opening and listing User content storage.
  *
- * The transaction moves forward in one order:
- *   1. re-validate every identity snapshot, so a stale read aborts before any write;
- *   2. install the retained memory endpoint the writes go through;
- *   3. write the PID field of each identity object, then compare the whole object;
- *   4. verify each promoted object again through the retained endpoint;
- *   5. open and list User content storage, which is the actual proof of rights;
- *   6. run the dependent stages when the caller passed an `onElevated` callback.
+ * The transaction re-validates identity snapshots, installs the retained endpoint,
+ * writes and verifies PID 1, proves User storage access, then runs dependent stages.
+ * Pre-promotion diagnostic mode returns after endpoint freshness; its `finally`
+ * still verifies the original snapshots and provides the endpoint retirement callback.
  *
  * A throw anywhere above lands in the cleanup. That cleanup closes the User
  * filesystem, then either restores the original PID values or records that the
@@ -112,6 +108,7 @@ export async function runPromotionAndUserStorageProbe(input) {
     let retainedEndpointReady = false;
     const outcome = {promoted: false, openedUserFs: false,
         listedUserRoot: false, restored: false, listCount: 0,
+        prePromotionMode: config.BENCH_STOP_AFTER === "pre-promotion",
         downstreamStarted: false, downstreamCompleted: false,
         promotionRetained: false, contentFsHandleClosed: true,
         contentFsDomainObjectClosed: true};
@@ -501,7 +498,15 @@ export async function runPromotionAndUserStorageProbe(input) {
 
     async function installRetainedEndpoint(layout) {
         if (isInvalidRetainedEndpointLayout(layout)) {
-            throw new Error("no unique qualified retained cache array/owner pair");
+            const counts = verifiedIdentityTargets?.retainedCounts;
+            let detail = "";
+
+            if (counts) {
+                detail = " (arrays=" + counts.arrays + " owners=" + counts.owners +
+                    " pairs=" + counts.pairs + ")";
+            }
+
+            throw new Error("no unique qualified retained cache array/owner pair" + detail);
         }
 
         const array = layout.array;
@@ -737,6 +742,12 @@ export async function runPromotionAndUserStorageProbe(input) {
             }
         }
 
+        if (config.BENCH_STOP_AFTER === "pre-promotion") {
+            /* Returning runs the finalizer, but skips every phase that follows endpoint freshness. */
+            outcome.prePromotionEndpointVerified = true;
+            return outcome;
+        }
+
         // ----- Phase 3: Write the promoted PID values -----
         for (let wi = 0; wi < fields.length; wi++) {
             const target = fields[wi];
@@ -829,6 +840,23 @@ export async function runPromotionAndUserStorageProbe(input) {
         }
 
         outcome.userStorageTestPassed = true;
+        /* Follow-up payloads use the retained handle and the whole verified
+           layout to re-arm the memory view and bound their reads: the capture
+           bounds and the table anchors are what let a chain check a pointer
+           before it dereferences it. */
+        globalThis.fsMemory = {
+            candidateHandle,
+            storageSize: addressPlan.storageSize,
+            endpoint: {
+                array: retainedEndpoint.array,
+                owner: retainedEndpoint.owner,
+                arrayLength: retainedEndpoint.arrayLength,
+                dataOffset: retainedEndpoint.dataOffset,
+                dataEntryOffset: retainedEndpoint.dataEntryOffset,
+                scratchOffset: retainedEndpoint.scratchOffset
+            },
+            domainLayout: verifiedIdentityTargets.domainLayout
+        };
         /* Public handoff: this verified elevated session is what follow-up payloads get. */
         globalThis.fspSrv = domainSession;
         promotedSessionRetained = true;
@@ -1058,6 +1086,16 @@ export async function runPromotionAndUserStorageProbe(input) {
             outcome.restoreFailureDetails = restoreFailureDetails;
             outcome.retainedEndpointActive = retainedEndpointReady;
         }
+
+        if (outcome.prePromotionMode) {
+            outcome.prePromotionVerified = outcome.prePromotionEndpointVerified === true &&
+                outcome.restored;
+            outcome.addressCopy = addressCopy;
+
+            if (retainedEndpointReady && outcome.restored) {
+                outcome.retireRetainedEndpoint = retireRetainedEndpoint;
+            }
+        }
     }
 
     outcome.addressCopy = addressCopy;
@@ -1076,7 +1114,8 @@ export async function runPromotionAndUserStorageProbe(input) {
             AnalysisBytes.readU64LE(before, 0x18) !== 0n ||
             AnalysisBytes.readU64LE(before, 0x20) !== 0n ||
             AnalysisBytes.readU64LE(before, 0x28) !== 0n ||
-            !isSafeCacheTail(before, 0x30);
+            !isSafeCacheTailOrCleanEntries(before, 0x30,
+                                           Number(arrayPlan.storageSize));
     }
 
     return outcome;

@@ -55,7 +55,7 @@ Recovery is retirement waves: they overwrite the entry header with `0x42` bytes,
 - Let the run finish. A failed attempt is not dangerous by itself. The last log line tells you where you stand.
 - Never reboot or close the game while the exploit is running.
 - Any log line starting with **`STATE IS UNSAFE`** means: do not close the game or reboot normally. Hard reboot now, hold the power button for 15 seconds.
-- **`STATE IS SAFE TO RESTART`** means no dirty retained cache endpoint remains. Relaunch the game normally.
+- **`STATE IS SAFE TO RESTART`** means no dirty cache entry remains. No known hazard forces the hard reboot before shutting down, but the hard reboot stays the lowest-risk exit, and the next run needs it anyway for a fresh heap.
 - `You just Civ Sevened your machine, congrats` means it worked. The write endpoint stays active on purpose, for follow-up payloads. `/hole` is gone and the temporary handles are closed.
 - `STATE IS UNKNOWN`, a crash, or anything else: assume the worst and hard reboot.
 

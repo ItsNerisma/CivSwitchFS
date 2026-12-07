@@ -6,6 +6,7 @@ import {readFile} from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
+import {normalizeRelayHost, normalizeRelayPort} from "./bundle.mjs";
 import {buildPersistentImage} from "./persist-build.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -179,7 +180,10 @@ function parseArgs(args) {
         rebuild: true,
         debugPayload: false,
         minifyPayload: false,
-        payloadModeSpecified: false
+        payloadModeSpecified: false,
+        relayHost: "",
+        relayPort: 0,
+        relaySpecified: false
     };
     for (let index = 0; index < args.length; index++) {
         const arg = args[index];
@@ -198,6 +202,30 @@ function parseArgs(args) {
         if (arg === "--minify-payload") {
             options.minifyPayload = true;
             options.payloadModeSpecified = true;
+            continue;
+        }
+
+        if (arg === "--relay") {
+            const value = args[++index];
+
+            if (!value) {
+                throw new Error("Missing value for --relay: the IPv4 address of this machine");
+            }
+
+            options.relayHost = normalizeRelayHost(value);
+            options.relaySpecified = true;
+            continue;
+        }
+
+        if (arg === "--relay-port") {
+            const value = args[++index];
+
+            if (!value) {
+                throw new Error("Missing value for --relay-port");
+            }
+
+            options.relayPort = normalizeRelayPort(value);
+            options.relaySpecified = true;
             continue;
         }
 
@@ -223,8 +251,8 @@ function parseArgs(args) {
     }
 
     if (positional.length !== 1) {
-        throw new Error("Usage: npm run persist -- <SWITCH_IP> [--port 9026] [--no-build] [--minify-payload | --debug-payload] " +
-            "[--bootstrap path] [--template path]");
+        throw new Error("Usage: npm run persist -- <SWITCH_IP> [--port 9026] [--no-build] [--relay <pc-ip>] [--relay-port <port>] " +
+            "[--minify-payload | --debug-payload] [--bootstrap path] [--template path]");
     }
 
     if (!Number.isInteger(options.port) || options.port < 1 ||
@@ -241,6 +269,14 @@ function parseArgs(args) {
             "Payload mode options require a rebuild; remove --no-build");
     }
 
+    /*
+     * The relay address is baked into the image. With --no-build the flag would be accepted and
+     * silently ignored, installing an image that logs nowhere.
+     */
+    if (options.relaySpecified && !options.rebuild) {
+        throw new Error("Relay options require a rebuild; remove --no-build");
+    }
+
     return {host: positional[0], ...options};
 }
 
@@ -251,9 +287,22 @@ if (process.argv[1] &&
 
         if (options.rebuild) {
             console.log("Building persistent image...");
+
+            if (options.relayHost) {
+                let relayTarget = options.relayHost;
+
+                if (options.relayPort) {
+                    relayTarget += ":" + options.relayPort;
+                }
+
+                console.log("Log relay target: " + relayTarget);
+            }
+
             await buildPersistentImage({
                 debugPayload: options.debugPayload,
-                minifyPayload: options.minifyPayload
+                minifyPayload: options.minifyPayload,
+                relayHost: options.relayHost,
+                relayPort: options.relayPort
             });
         }
 

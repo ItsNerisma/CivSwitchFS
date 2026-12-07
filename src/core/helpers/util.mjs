@@ -229,6 +229,127 @@ export function isSafeCacheTail(bytes, start) {
     return true;
 }
 
+/*
+ * The primed alias readback gives slots 1 to 9 a real block each, so their descriptors
+ * are no longer zeros and the tail is no longer one contiguous pathname. Those entries
+ * only ever served reads, so `dirty` is zero and dropping them loses no data: the array
+ * is still identified by entry 0. Accept that shape next to the original one.
+ */
+function isPathAlphabet(value) {
+    return value === 0 || value === 0x41 || value === 0x2F;
+}
+
+function isAlphabetRegion(bytes, start, length) {
+    for (let i = 0; i < length; i++) {
+        if (!isPathAlphabet(bytes[start + i])) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/**
+ * Entry 0 keeps its own 0x60-byte tail; the priming never writes there, so the known
+ * pathname shapes still apply. The path may continue past this window, so no terminator
+ * is required here.
+ */
+function isKnownPathHead(bytes, start, length) {
+    if (isAlphabetRegion(bytes, start, length)) {
+        return true;
+    }
+
+    const head = AnalysisBytes.toHex(bytes, start, start + Math.min(length, 8));
+
+    if (head.startsWith("0000400100000000")) {
+        return isAlphabetRegion(bytes, start + 8, length - 8);
+    }
+
+    if (head.startsWith("0000400100")) {
+        const skip = bytes[start + 5] === 0 ? 6 : 5;
+        return isAlphabetRegion(bytes, start + skip, length - skip);
+    }
+
+    return false;
+}
+
+/**
+ * A primed slot is acceptable when its descriptor names a block that was only ever read:
+ * one full block, a block-aligned offset inside the storage, and a clean dirty byte.
+ * Anything else could own unflushed data, so it is refused. The FS leaves +0x20 and +0x28
+ * at zero in this array; the entry tag lives at +0x18 and does not matter here.
+ */
+function isCleanCacheEntry(bytes, start, storageSize) {
+    const offset = AnalysisBytes.readU64LE(bytes, start);
+    const size = AnalysisBytes.readU64LE(bytes, start + 8);
+    const dirty = bytes[start + 0x11];
+
+    if (size !== 0x4000n || dirty !== 0) {
+        return false;
+    }
+
+    return offset % 0x4000n === 0n && offset + 0x4000n <= BigInt(storageSize);
+}
+
+/**
+ * Validate the 0x5A0 retained record's tail against both shapes: the original empty or
+ * path-filled tail, and the populated tail the primed readback produces.
+ *
+ * The priming writes only each descriptor's first 0x30 bytes, so every slot keeps a
+ * 0x60-byte tail fragment. Slot 0's head is untouched and keeps the known-prefix rule;
+ * the other fragments stay inside the path alphabet, which the reference guard already
+ * trusts.
+ */
+export function isSafeCacheTailOrCleanEntries(bytes, start, storageSize) {
+    if (isSafeCacheTail(bytes, start)) {
+        return true;
+    }
+
+    if (!Number.isSafeInteger(storageSize) || storageSize <= 0) {
+        return false;
+    }
+
+    if (!bytes || typeof bytes.length !== "number" || bytes.length < start + 0x570) {
+        return false;
+    }
+
+    if (!isKnownPathHead(bytes, start, 0x60)) {
+        return false;
+    }
+
+    for (let slot = 1; slot < 10; slot++) {
+        const descriptor = start + 0x90 * (slot - 1) + 0x60;
+        const tail = start + 0x90 * slot;
+
+        if (!isAlphabetRegion(bytes, descriptor, 0x30) &&
+            !isCleanCacheEntry(bytes, descriptor, storageSize)) {
+            return false;
+        }
+
+        if (!isAlphabetRegion(bytes, tail, 0x60)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/**
+ * A copy that landed on descriptor `slot` means the cache array sits `slot * 0x90` bytes
+ * before the copy position, so the next attempt moves the marker back by that much. The
+ * marker never drops below the payload's writable window.
+ */
+export function nextMarkerOffset(usedMarker, landingSlot, lowerBound) {
+    if (!Number.isSafeInteger(usedMarker) || !Number.isInteger(landingSlot) ||
+        landingSlot <= 0 || !Number.isSafeInteger(lowerBound)) {
+        return usedMarker;
+    }
+
+    const wanted = usedMarker - landingSlot * 0x90;
+
+    return wanted < lowerBound ? lowerBound : wanted;
+}
+
 /** Read an entry type from an already-built path buffer, without re-encoding it. */
 export function ipcGetEntryTypeRawBytes(handle, bytes) {
     var pathBuf = allocPage(0x1000);
@@ -386,6 +507,7 @@ export function cleanup(input) {
     const auxiliaryStorageHandle = input.auxiliaryStorageHandle;
     const candidateHandle = input.candidateHandle;
     let domainSession = input.domainSession;
+    const drainStorages = input.drainStorages || [];
     const extentTriggerHandle = input.extentTriggerHandle;
     const pinHandle = input.pinHandle;
     const rootClones = input.rootClones || [];
@@ -412,6 +534,12 @@ export function cleanup(input) {
 
     if (triggerHandle) {
         closeHandle(triggerHandle);
+    }
+
+    for (let storageIndex = 0; storageIndex < drainStorages.length; storageIndex++) {
+        if (drainStorages[storageIndex]) {
+            closeHandle(drainStorages[storageIndex]);
+        }
     }
 
     if (storageHandle) {

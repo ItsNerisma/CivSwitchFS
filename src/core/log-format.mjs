@@ -7,6 +7,557 @@
 
 // ----- Primitives -----
 
+/**
+ * Read one field out of a 16-field counter vector, or null when the vector or the field
+ * is missing. Every state log goes through here so a failed read prints `unavailable`
+ * rather than breaking a line.
+ */
+export function heapCounterAt(counters, index) {
+    if (!Array.isArray(counters) || counters.length <= index) {
+        return null;
+    }
+
+    const value = counters[index];
+
+    return Number.isFinite(value) ? value : null;
+}
+
+export function formatHeapCounter(counter) {
+    if (counter === null || counter === undefined) {
+        return "unavailable";
+    }
+
+    return "0x" + counter.toString(16);
+}
+
+/**
+ * `state=0x…` for a copy line: the content-cache buffer manager counter after the wave.
+ * A missing snapshot adds nothing, so old and failed lines keep their shape.
+ */
+export function formatStepState(counters) {
+    const state = heapCounterAt(counters, 3);
+
+    if (state === null) {
+        return "";
+    }
+
+    return " · state=0x" + state.toString(16);
+}
+
+/** `b0x8c000,h0x98000,p0x94000,a0x8c000` for one counter index, `-unavailable` when absent. */
+export function formatWaveCounters(counterVector, index) {
+    const snapshots = [["b", "before"], ["h", "held"], ["p", "pre"], ["a", "after"]];
+    const parts = [];
+
+    for (const [letter, key] of snapshots) {
+        const value = heapCounterAt(counterVector ? counterVector[key] : null, index);
+        const text = value === null ? "-unavailable" : "0x" + value.toString(16);
+
+        parts.push(letter + text);
+    }
+
+    return parts.join(",");
+}
+
+function counterDelta(before, after, index) {
+    const first = heapCounterAt(before, index);
+    const second = heapCounterAt(after, index);
+
+    return first === null || second === null ? null : second - first;
+}
+
+function signedHex(value) {
+    return value < 0 ? "-0x" + (-value).toString(16) : "+0x" + value.toString(16);
+}
+
+/**
+ * The page step between two counter snapshots. Counter 3 moves in whole pages, so a fresh
+ * slab shows up as a page-sized step: three pages for the 0x600 class of a cache array, one
+ * page for the 0x330 class of a path buffer. The sign is kept instead of guessing which
+ * direction means "carved", and a step that is not a whole number of pages is named `none`
+ * rather than rounded.
+ */
+function slabStep(before, after) {
+    const pages = counterDelta(before, after, 3);
+
+    if (pages === null || pages === 0 || pages % 0x1000 !== 0) {
+        return "none";
+    }
+
+    return (pages > 0 ? "+" : "-") + Math.abs(pages / 0x1000) + "p";
+}
+
+/**
+ * What one open cost the allocator, from the counters taken around it.
+ *
+ * Both deltas are `after - before`: counter 5 falls when an open consumes heap. A counter
+ * that is missing prints `?`, and a step that is not a whole number of pages prints
+ * `pages=none`. The absolute `state=` range closes the chain between traced spans: work
+ * that no `OPEN:` line brackets still moves the absolute value, so it stays measurable by
+ * difference. A snapshot without counter 3 adds no `state=` field rather than `unavailable`.
+ */
+export function isArrayClassSlabSignal(delta) {
+    return Number.isFinite(delta) && Math.abs(delta) === 0x3000;
+}
+
+/**
+ * Track depth and stop position from observed counter-3 deltas. Non-slab opens do not break
+ * the event sequence; depth is the number of opens before the first signal.
+ */
+export function getArrayClassDrainProgress(deltas) {
+    let depth = null;
+    let slabEvents = 0;
+
+    for (let index = 0; index < deltas.length; index++) {
+        if (!isArrayClassSlabSignal(deltas[index])) {
+            continue;
+        }
+
+        slabEvents++;
+
+        if (depth === null) {
+            depth = index;
+        }
+
+        if (slabEvents === 2) {
+            return {opens: index + 1, depth, slabEvents, complete: true, verdict: "complete",
+                candidateChunkIndex: 2};
+        }
+    }
+
+    const verdict = slabEvents === 0 ? "no-slab-signal" : "slab-signal-incomplete";
+
+    return {opens: deltas.length, depth, slabEvents, complete: false, verdict, candidateChunkIndex: null};
+}
+
+/** Resolve whether a drain failure blocks its caller under the selected mode. */
+export function resolveDrainOutcome(mode, progress, failure) {
+    if (progress?.complete) {
+        return {ok: true, verdict: "complete", opens: progress.opens};
+    }
+
+    const verdict = failure || progress?.verdict || "unavailable";
+    const toleratedFailures = [
+        "storage-open-failed",
+        "counter-unavailable",
+        "no-slab-signal",
+        "slab-signal-incomplete"
+    ];
+
+    const opens = Number.isInteger(progress?.opens) ? progress.opens : 0;
+
+    return {ok: (mode === "best-effort" || mode === "transient" || mode === "held") && toleratedFailures.includes(verdict), verdict, opens};
+}
+
+function formatDrainCode(value) {
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) {
+        return "unavailable";
+    }
+
+    return "0x" + (Number(value) >>> 0).toString(16);
+}
+
+/** Format the final diagnostic line for an exploratory array-class drain. */
+export function formatDrainSummary(result) {
+    const stateBefore = formatHeapCounter(result?.stateBefore);
+    const stateAfter = formatHeapCounter(result?.stateAfter);
+    const fields = [
+        "DRAIN: mode=" + (result?.mode || "unavailable"),
+        "opens=" + (Number.isFinite(result?.opens) ? result.opens : "unavailable"),
+        "depth=" + (Number.isFinite(result?.depth) ? result.depth : "unavailable"),
+        "slabs=" + (Number.isFinite(result?.slabEvents) ? result.slabEvents : "unavailable"),
+        "state=" + stateBefore + "→" + stateAfter,
+        "verdict=" + (result?.verdict || "unavailable"),
+        "candidate-chunk=" + (Number.isInteger(result?.candidateChunkIndex)
+            ? result.candidateChunkIndex : "-")
+    ];
+
+    if (Number.isInteger(result?.yielded) && result.yielded > 0) {
+        fields.push("yielded=" + result.yielded);
+    }
+
+    if (result?.openError) {
+        fields.push("open-error=transport " + formatDrainCode(result.openError.transport) +
+            " · cmif " + formatDrainCode(result.openError.result));
+    }
+
+    if (result?.ok !== true) {
+        const deltas = Array.isArray(result?.deltas) && result.deltas.length
+            ? result.deltas.join(",") : "-";
+        fields.push("deltas=" + deltas);
+    }
+
+    return fields.join(" · ");
+}
+
+export function formatOpenFootprint(before, after) {
+    const pages = counterDelta(before, after, 3);
+    const bytes = counterDelta(before, after, 5);
+    const stateBefore = heapCounterAt(before, 3);
+    const stateAfter = heapCounterAt(after, 3);
+
+    let line = " · c3=" + (pages === null ? "?" : signedHex(pages)) +
+        " · c5=" + (bytes === null ? "?" : signedHex(bytes)) +
+        " · pages=" + slabStep(before, after);
+
+    if (stateBefore !== null && stateAfter !== null) {
+        line += " · state=" + formatHeapCounter(stateBefore) + "→" + formatHeapCounter(stateAfter);
+    }
+
+    return line;
+}
+
+/**
+ * The warm-up span in absolute counters, plus the pages it moved. The absolute values say
+ * which state the copy phase inherits; the page step says whether the warm-up carved a
+ * fresh slab, which is the heap shaping the offset calibration depends on.
+ */
+export function formatWarmupLine(waves, before, after) {
+    return "WARMUP: waves=" + waves +
+        " · c3 " + formatHeapCounter(heapCounterAt(before, 3)) +
+        "→" + formatHeapCounter(heapCounterAt(after, 3)) +
+        " · c5 " + formatHeapCounter(heapCounterAt(before, 5)) +
+        "→" + formatHeapCounter(heapCounterAt(after, 5)) +
+        " · pages=" + slabStep(before, after);
+}
+
+/**
+ * The gate input and the collateral witnesses of one wave: the `pre-release` distance,
+ * the paths that moved, and the raw canary and trigger replies. Every field is already in
+ * the `analyzeWave` result, so this adds no request and changes no decision.
+ */
+export function formatWaveOutcome(result) {
+    const used = result?.preReleaseUsed;
+    const changed = Array.isArray(result?.changedPaths) ? result.changedPaths : null;
+    const canaryType = result?.canaryType;
+    const canaryResult = result?.canaryResult;
+    const trigger = result?.triggerCanonical;
+    let changedText = "unavailable";
+
+    if (changed) {
+        changedText = changed.length ? changed.join(",") : "-";
+    }
+
+    let canaryText = "unavailable";
+
+    if (Number.isFinite(canaryType)) {
+        const resultText = Number.isFinite(canaryResult) ? "0x" + Number(canaryResult).toString(16) : "?";
+
+        canaryText = Number(canaryType) + "/" + resultText;
+    }
+
+    return "pre=" + formatHeapCounter(Number.isFinite(used) ? used : null) +
+        " changed=" + changedText +
+        " canary=" + canaryText +
+        " trigger=" + (Number.isFinite(trigger) ? "0x" + Number(trigger).toString(16) : "unavailable") +
+        formatPinWaveWitness(result) +
+        formatDoseSuffix(result?.dose);
+}
+
+/**
+ * The dose the copy actually saw, as `live/total(chunks)`.
+ *
+ * A guard under-delivers its two 0x330 chunks when it queues after the trigger or finishes
+ * before it, and no other gate notices: the aim keeps its ten-chunk value while the heap holds
+ * eight. The suffix names the guard and when it missed, so a delay can be corrected without
+ * another run.
+ */
+function formatDoseSuffix(dose) {
+    if (!dose || !Number.isSafeInteger(dose.guardCount) || dose.guardCount <= 0) {
+        return "";
+    }
+
+    const describe = (list) => list.map(entry => entry.label + "@" + Math.round(entry.atUs) + "µs");
+    let text = " dose=" + dose.liveCount + "/" + dose.guardCount + "(" + dose.chunks + "ch)";
+
+    if (dose.late?.length) {
+        text += " late=" + describe(dose.late).join(",");
+    }
+
+    if (dose.gone?.length) {
+        text += " gone=" + describe(dose.gone).join(",");
+    }
+
+    if (dose.unknown?.length) {
+        text += " nospan=" + dose.unknown.map(entry => entry.label).join(",");
+    }
+
+    return text;
+}
+
+/**
+ * What a pin wave's own timing measured, printed on the wave that produced it.
+ *
+ * The `Pin:` summary reports the last pin wave only, so a run whose earlier waves were
+ * rejected lost their window and their round trips. Those figures are already computed: the
+ * window says whether the pin fit inside the canary span, and the three W9 probes give the
+ * pin's own IPC duration, which is the quantity a port has to compare with the reference.
+ *
+ * Pin waves only: a copy or warm-up wave creates nothing, so it has no window to report and
+ * its line stays as short as it was.
+ */
+function formatPinWaveWitness(result) {
+    const pin = result?.pinDiagnostics;
+
+    if (pin?.created !== true) {
+        return "";
+    }
+
+    let text = "";
+
+    if (pin.windowMeasured === true && Number.isFinite(pin.endMarginUs)) {
+        text += " · pin-window=" + (pin.windowOk ? "contained" : "missed") +
+            "(start+" + Math.round(pin.startOffsetUs) +
+            "µs, slack+" + Math.round(pin.endMarginUs) + "µs)";
+    } else {
+        text += " · pin-window=unmeasured";
+    }
+
+    const probes = result.w9Probes || {};
+    const durations = [probes.pinUs, probes.clearUs, probes.preUs].map(value =>
+        Number.isFinite(value) ? String(Math.round(value)) : "-");
+
+    /*
+     * The pin's own round trip is the figure to compare across consoles: the wave offsets are
+     * identical everywhere, so a port whose pin does not fit inside the canary span differs
+     * here, not in the schedule.
+     */
+    text += " · w9=" + durations.join("/") + "µs";
+
+    /*
+     * `shape` is a count of role spans, so its rejection names no culprit. The missing
+     * roles do, and they are the difference between "the canary ran too fast" and "the
+     * guard chain ran too late": both fail the same gate.
+     */
+    const missing = Array.isArray(result.shapeMissing) ? result.shapeMissing : [];
+
+    if (missing.length) {
+        text += " · span-missing=" + missing.join(",");
+    }
+
+    if (Number.isFinite(result.marginUsRaw)) {
+        text += " · margin=" + Math.round(result.marginUsRaw) + "µs";
+    }
+
+    return text;
+}
+
+/**
+ * One line per analysed wave, carrying the four counter snapshots the wave took anyway.
+ * `b -> h` isolates the 59-reservation group, `h -> p` the pin and the concurrent churn,
+ * `p -> a` the release: that chain is what a heap-grooming solver needs, and reading it
+ * costs nothing because `analyzeWave` already captured it.
+ */
+export function formatWaveStateLine(stepLabel, waveIndex, accepted, rejections, counterVector, outcome) {
+    let gate = "accepted";
+
+    if (!accepted) {
+        /*
+         * Print every gate that failed, not the first three. `pin-window` and `pin-1st` sit
+         * at the end of the `checkWindow` key order, so a truncated list hid exactly the two
+         * verdicts a pin wave turns on, and a wave rejected on four gates read like a wave
+         * rejected on three.
+         */
+        const keys = (rejections || []).slice(0, 12);
+        gate = keys.length ? keys.join(",") : "rejected";
+
+        if ((rejections || []).length > keys.length) {
+            gate += ",+" + ((rejections || []).length - keys.length);
+        }
+    }
+
+    const extra = outcome ? " " + outcome : "";
+
+    /*
+     * Counters 3, 4 and 9 all report the buffer manager, the heap that holds the 0x301 path
+     * buffers and therefore the 0x330 slabs; only 3 was printed, so a step visible in 4 or 9
+     * never reached the log. The four snapshots are already captured, so the extra fields cost
+     * no IPC and no heap, only bytes.
+     */
+    return "WAVE STATE: step=" + stepLabel + " wave=" + waveIndex + " gate=" + gate + extra +
+        " c3=" + formatWaveCounters(counterVector, 3) +
+        " c4=" + formatWaveCounters(counterVector, 4) +
+        " c5=" + formatWaveCounters(counterVector, 5) +
+        " c9=" + formatWaveCounters(counterVector, 9);
+}
+
+/**
+ * Progress marker inside one wave. A hang leaves the log at the last marker written, so
+ * the four phases separate a block before any worker exists (dirty write, the 59
+ * reservations) from one with eleven threads in flight, which is the dangerous case.
+ */
+export function formatWavePhaseLine(stepLabel, waveIndex, phase) {
+    return "WAVE PHASE: step=" + stepLabel + " wave=" + waveIndex + " phase=" + phase;
+}
+
+/**
+ * Canary flips over the copy waves of one attempt. The filler covers the whole span between the
+ * write base and the copy position, so this counts the waves whose span reached a CacheEntry
+ * type field: a span measurement, not a hazard.
+ */
+function formatCanaryFlipWaves(attemptState) {
+    const flips = attemptState.canaryFlipWaves;
+    const waves = attemptState.copyWaves;
+
+    if (!Number.isFinite(flips) || !Number.isFinite(waves)) {
+        return "-";
+    }
+
+    const text = flips + "/" + waves;
+    const typeFlips = attemptState.canaryTypeFlipWaves;
+    const readFails = attemptState.canaryReadFailWaves;
+
+    if (!Number.isFinite(typeFlips) && !Number.isFinite(readFails)) {
+        return text;
+    }
+
+    return text +
+        " type=" + (Number.isFinite(typeFlips) ? typeFlips : "-") +
+        " readfail=" + (Number.isFinite(readFails) ? readFails : "-");
+}
+
+/**
+ * One line per attempt: the heap state at three points, the measured geometry and the
+ * verdict. Collected over several launches it becomes the table that says which starting
+ * state can still install an alias, and which of the three size constants moved.
+ */
+export function formatAttemptStateLine(attemptState, attemptNumber) {
+    const aliasState = attemptState.aliasReadbackState || "none";
+    const pinCost = Number.isFinite(attemptState.pinCost) ? attemptState.pinCost : "-";
+    const groupDelta = Number.isFinite(attemptState.copyGroupDelta)
+        ? "0x" + attemptState.copyGroupDelta.toString(16) : "-";
+
+    return "ATTEMPT STATE: attempt=" + (attemptNumber || 0) +
+        " warmup=" + (attemptState.warmupWaves || 0) +
+        " marker=" + (Number.isSafeInteger(attemptState.markerOffset)
+        ? "0x" + attemptState.markerOffset.toString(16) : "-") +
+        " trigger=" + (Number.isSafeInteger(attemptState.triggerDelayUs)
+        ? attemptState.triggerDelayUs + "µs" : "-") +
+        " start=" + formatHeapCounter(heapCounterAt(attemptState.baselineVector, 3)) +
+        " before-alias=" + formatHeapCounter(heapCounterAt(attemptState.aliasEntryState, 3)) +
+        " end=" + formatHeapCounter(heapCounterAt(attemptState.copyEndState, 3)) +
+        " alias=" + aliasState +
+        " miss=" + (attemptState.aliasReadbackMiss || "-") +
+        " canary=" + formatCanaryFlipWaves(attemptState) +
+        " pinCost=" + pinCost +
+        " group=" + groupDelta +
+        " steps=" + (attemptState.aliasStepsCompleted || 0) +
+        " waves=" + (attemptState.attemptWaves || 0) +
+        formatShotRungSuffix(attemptState.shotRung);
+}
+
+/**
+ * The safe shot rung this attempt fired, when the plan is armed. One token so a whole
+ * campaign's aims stay greppable next to the verdict they produced.
+ */
+function formatShotRungSuffix(shotRung) {
+    if (!shotRung || !Number.isSafeInteger(shotRung.aim)) {
+        return "";
+    }
+
+    return " shot=run" + shotRung.runPages + "/" + shotRung.guardCount + "g/0x" +
+        shotRung.aim.toString(16);
+}
+
+/**
+ * The page step between two snapshots as a short token: `0p` when nothing moved, `?` when
+ * a vector is missing or the step is not a whole number of pages. `slabStep` folds those
+ * three cases into `none`, which is right for an open trace that already prints `c3=` and
+ * wrong here, where the page step is the whole point of the field.
+ */
+function formatPageStep(before, after) {
+    const step = slabStep(before, after);
+
+    if (step !== "none") {
+        return step;
+    }
+
+    return counterDelta(before, after, 3) === 0 ? "0p" : "?";
+}
+
+/**
+ * Name the shape of the two page steps taken before the copy phase. A run that has to
+ * carve fresh slabs for both opens is the one that misses; a run that reuses a block for
+ * at least one of them is the one that lands. `?` keeps a missing vector from reading as
+ * a reuse.
+ */
+function formatCarveShape(candidatePages, slotsPages) {
+    const carved = [candidatePages, slotsPages].map(token => {
+        if (token === "?") {
+            return null;
+        }
+
+        return token !== "0p";
+    });
+
+    if (carved.includes(null)) {
+        return "?";
+    }
+
+    const count = carved.filter(Boolean).length;
+
+    if (count === 2) {
+        return "both";
+    }
+
+    return count === 1 ? "one" : "none";
+}
+
+/**
+ * One line per attempt: the heap signature that separates an attempt which installs the
+ * alias from one that writes outside the array, on a single greppable row.
+ *
+ * The wave gates measure the reply timeline, and every one of them passes on attempts that
+ * then miss: the content cache's pool state is what moves, and no gate reads it. This line
+ * formats vectors that are already captured, so it adds no IPC, no `cmd 1009` read and no
+ * wave. It is emitted with the attempt state, after cleanup, never inside a wave window.
+ *
+ * @param {object} attemptState Attempt record; reads `baselineVector`, `aliasEntryState`,
+ *     `copyEndState`, `pinStateAfter`, `candidateOpenCounters`, `baselinesOpenCounters`,
+ *     `aliasReadbackState` and `aliasReadbackMiss`.
+ * @returns {string} The `REGIME:` line.
+ */
+export function formatRegimeLine(attemptState) {
+    const state = attemptState || {};
+    const candidate = state.candidateOpenCounters || null;
+    const slots = state.baselinesOpenCounters || null;
+    const candidatePages = candidate ? formatPageStep(candidate.before, candidate.after) : "?";
+    const slotsPages = slots ? formatPageStep(slots.before, slots.after) : "?";
+
+    return "REGIME: start=" + formatHeapCounter(heapCounterAt(state.baselineVector, 3)) +
+        " before=" + formatHeapCounter(heapCounterAt(state.aliasEntryState, 3)) +
+        " end=" + formatHeapCounter(heapCounterAt(state.copyEndState, 3)) +
+        " pin=" + formatHeapCounter(heapCounterAt(state.pinStateAfter, 3)) +
+        " · pages: candidate=" + candidatePages + " slots=" + slotsPages +
+        " · carve=" + formatCarveShape(candidatePages, slotsPages) +
+        " · alias=" + (state.aliasReadbackState || "none") +
+        " miss=" + (state.aliasReadbackMiss || "-");
+}
+
+/**
+ * One line per attempt: how many storage reads came back with an SFCO reply header.
+ * The check is observation only, so a non-zero `missing` names the last read without
+ * changing a decision.
+ */
+export function formatStorageReadProtocol(stats) {
+    const attempts = Number(stats?.attempts) || 0;
+    const replies = Number(stats?.replies) || 0;
+    const sfco = Number(stats?.sfco) || 0;
+    const missing = Number(stats?.missing) || 0;
+    const transport = Number(stats?.transport) || 0;
+    let line = "IPC PROTOCOL: attempts=" + attempts + " · replies=" + replies +
+        " · sfco=" + sfco + " · missing=" + missing + " · transport=" + transport;
+
+    if (missing > 0) {
+        line += " · last=handle=0x" + (Number(stats.lastHandle) >>> 0).toString(16) +
+            " offset=0x" + (Number(stats.lastOffset) >>> 0).toString(16) +
+            " size=0x" + (Number(stats.lastSize) >>> 0).toString(16) +
+            " magic=0x" + (Number(stats.lastMagic) >>> 0).toString(16);
+    }
+
+    return line;
+}
+
 export function formatCode(value) {
     if (value === null || value === undefined) {
         return "n/a";
@@ -15,99 +566,51 @@ export function formatCode(value) {
     return "0x" + (Number(value) >>> 0).toString(16).padStart(8, "0");
 }
 
-function seconds(ms) {
-    return (ms / 1000).toFixed(1) + "s";
-}
-
-function median(values) {
-    const sorted = values.filter(v => Number.isFinite(v))
-        .slice().sort((a, b) => a - b);
-
-    if (!sorted.length) {
+/**
+ * One line for a cache groom: the fill and invalidate deltas, or the first failure.
+ * A skipped groom returns null, so the caller can log unconditionally.
+ */
+export function formatGroomMessage(result) {
+    if (!result || result.skipped) {
         return null;
     }
 
-    const mid = Math.floor(sorted.length / 2);
-    return sorted.length % 2
-        ? sorted[mid]
-        : (sorted[mid - 1] + sorted[mid]) / 2;
+    if (!result.ok && result.error === "fill-failed") {
+        const total = result.requested ?? (result.plan ? result.plan.count : 0);
+
+        return "GROOM: fill failed at block " + (result.block + 1) + "/" + total +
+            " error=" + formatCode(result.result) +
+            " · handle-closed=1 · continuing without the groom";
+    }
+
+    if (!result.ok) {
+        return "GROOM: " + result.error +
+            " result=" + formatCode(result.result) +
+            " · handle-closed=1 · continuing without the groom";
+    }
+
+    const plan = result.plan;
+    const before = result.before;
+    const afterFill = result.afterFill;
+    const afterInvalidate = result.afterInvalidate;
+    const invalidation = result.invalidation || {};
+
+    return "GROOM: blocks=" + (result.requested ?? plan.count) + "/" + plan.count +
+        " · size=" + formatHeapCounter(plan.range.size) +
+        " · fill c3=" + formatHeapCounter(heapCounterAt(before, 3)) +
+        "→" + formatHeapCounter(heapCounterAt(afterFill, 3)) +
+        " c5=" + formatHeapCounter(heapCounterAt(before, 5)) +
+        "→" + formatHeapCounter(heapCounterAt(afterFill, 5)) +
+        " · invalidate c3=" + formatHeapCounter(heapCounterAt(afterFill, 3)) +
+        "→" + formatHeapCounter(heapCounterAt(afterInvalidate, 3)) +
+        " result=" + formatCode(invalidation.error) +
+        " transport=" + formatCode(invalidation.transport) +
+        " · handle-closed=1";
 }
 
-function displayUs(value) {
-    return "~" + Math.round(value) + "µs";
+function seconds(ms) {
+    return (ms / 1000).toFixed(1) + "s";
 }
-
-
-// ----- Labels -----
-
-const ROLE_NAMES = {
-    commit: "Commit worker",
-    bottleneck: "Bottleneck read worker",
-    frag0: "Fragment worker 0",
-    frag1: "Fragment worker 1",
-    frag2: "Fragment worker 2",
-    frag3: "Fragment worker 3",
-    canary: "Canary lookup worker",
-    filler0: "Filler worker 0",
-    filler1: "Filler worker 1",
-    release: "Release worker",
-    guard0: "Guard worker 0",
-    guard1: "Guard worker 1",
-    trigger: "Trigger worker"
-};
-
-function humanRoleName(role) {
-    return ROLE_NAMES[role] || role;
-}
-
-function humanStopReason(control) {
-    const reason = control.workflowStopReason;
-
-    if (!reason) {
-        return control.controlsQualified
-            ? "positive attempt limit reached"
-            : "control sequence incomplete";
-    }
-
-    let match = /^dirty-write-failed-at-wave-(\d+)$/.exec(reason);
-
-    if (match) {
-        return "dirty-file write failed at wave " + match[1];
-    }
-
-    match = /^reservation-failed-at-wave-(\d+)$/.exec(reason);
-
-    if (match) {
-        return "reservation setup failed at wave " + match[1];
-    }
-
-    match = /^worker-start-failed-at-wave-(\d+)$/.exec(reason);
-
-    if (match) {
-        return "workers failed to start at wave " + match[1];
-    }
-
-    match = /^worker-join-failed-at-wave-(\d+)$/.exec(reason);
-
-    if (match) {
-        return "workers failed to join at wave " + match[1];
-    }
-
-    match = /^profile-setup-failed-(.+)$/.exec(reason);
-
-    if (match) {
-        return "could not configure the " + match[1] + " profile";
-    }
-
-    match = /^worker-pinning-failed-at-wave-(\d+)$/.exec(reason);
-
-    if (match) {
-        return "could not pin all workers before wave " + match[1];
-    }
-
-    return reason.replace(/-/g, " ");
-}
-
 
 // ----- Simple formatters -----
 
@@ -126,8 +629,37 @@ export function formatAliasTiming(elapsedMs) {
     return " (elapsed " + seconds(elapsedMs) + ")";
 }
 
-
 // ----- Address qualification -----
+
+/** The root-stage split is complete only when the identity helper measured all of it. */
+function hasCompleteRootTiming(profile) {
+    return Number.isFinite(profile.rootClear) &&
+        Number.isFinite(profile.rootRead) &&
+        Number.isFinite(profile.rootScan) &&
+        Number.isFinite(profile.rootLookup) &&
+        Number.isFinite(profile.rootChunksRead) &&
+        Number.isFinite(profile.rootWordReads);
+}
+
+/**
+ * Root-stage split, measured by the identity helper and accumulated in the timing profile:
+ * the chunk-buffer clears, the aliased IStorage::Read calls, the in-buffer scans, and the
+ * domain-table lookup. The stage total alone cannot say whether a slow scan comes from the
+ * reads or from the scanning, and that split decides where any future speed-up belongs.
+ * Empty when the profile never collected the pieces.
+ */
+function formatRootTimingSplit(profile) {
+    if (!hasCompleteRootTiming(profile)) {
+        return "";
+    }
+
+    return " · split clear=" + seconds(profile.rootClear) +
+        " read=" + seconds(profile.rootRead) +
+        " scan=" + seconds(profile.rootScan) +
+        " lookup=" + seconds(profile.rootLookup) +
+        " · chunks=" + profile.rootChunksRead +
+        " · reads=" + profile.rootWordReads;
+}
 
 /** One verbose line per measured address-qualification stage. */
 export function formatAddressResults(address, elapsedMs) {
@@ -196,438 +728,28 @@ export function formatAddressResults(address, elapsedMs) {
             " · probes=" + address.metadataPageProbes + " · " + seconds(metadata + pages),
 
         "FSP root: " + rootStatus + " · candidates=" + address.rootCandidateScans +
-            " · PID=" + (address.rootPidRead ? "read" : "not read") + " · scan=" + seconds(root) + " · total=" + seconds(elapsedMs)
+            " · PID=" + (address.rootPidRead ? "read" : "not read") + " · scan=" + seconds(root) +
+            formatRootTimingSplit(p) + " · total=" + seconds(elapsedMs)
     ];
 }
-
-
-// ----- Timing analysis -----
-
-// Names the workers that timed badly in the positive waves a gate rejected.
-function collectTimingIssues(control, config) {
-    const records = control.positiveWindowRecords || [];
-    const rejected = records.filter(r => !r.window);
-    const issues = Object.create(null);
-    let triggerSpanMissing = 0;
-
-    const addIssue = (role, kind, delta, wave) => {
-        const key = role + ":" + kind;
-        const issue = issues[key] || (issues[key] = {
-            role, kind, count: 0, values: [], lastWave: null
-        });
-
-        if (issue.lastWave !== wave) {
-            issue.count++;
-            issue.lastWave = wave;
-        }
-
-        if (Number.isFinite(delta)) {
-            issue.values.push(delta);
-        }
-    };
-
-    for (const record of rejected) {
-        const timings = record.roleTimings || {};
-        const trigger = timings.trigger;
-
-        if (!trigger) {
-            triggerSpanMissing++;
-            continue;
-        }
-
-        for (const role of record.shapeMissing || []) {
-            const timing = timings[role];
-
-            if (!timing) {
-                addIssue(role, "unmeasured", null, record.wave);
-                continue;
-            }
-
-            if (timing.relStartUs >= 0) {
-                addIssue(role, "late-start", timing.relStartUs, record.wave);
-            }
-
-            if (config.throughRoles.indexOf(role) >= 0 &&
-                timing.relEndUs <= trigger.relEndUs) {
-                addIssue(role, "early-end-through",
-                         trigger.relEndUs - timing.relEndUs, record.wave);
-            } else if (config.heldRoles.indexOf(role) >= 0 &&
-                timing.relEndUs <= 0) {
-                addIssue(role, "early-end-held", -timing.relEndUs, record.wave);
-            }
-        }
-    }
-
-    // Sort by rejected-wave count, then by median timing deviation.
-    const ordered = Object.keys(issues).map(k => issues[k])
-        .sort((a, b) => b.count - a.count ||
-            (median(b.values) || 0) - (median(a.values) || 0));
-
-    const messages = ordered.slice(0, 6).map(issue => {
-        const count = issue.count + "/" + rejected.length + " rejected waves";
-
-        if (issue.kind === "unmeasured") {
-            return humanRoleName(issue.role) + " timing unavailable (" + count + ")";
-        }
-
-        const amount = median(issue.values);
-
-        if (issue.kind === "late-start") {
-            return amount === 0
-                ? humanRoleName(issue.role) + " started at trigger start; it must start earlier (" +
-                    count + ")"
-                : humanRoleName(issue.role) + " started " +
-                    displayUs(amount) + " after trigger start (" + count + ")";
-        }
-
-        const boundary = issue.kind === "early-end-through"
-            ? "trigger end" : "trigger start";
-        return amount === 0
-            ? humanRoleName(issue.role) + " ended at " + boundary + "; it must run longer (" + count + ")"
-            : humanRoleName(issue.role) + " ended " + displayUs(amount) + " before " + boundary + " (" + count + ")";
-    });
-
-    if (triggerSpanMissing) {
-        messages.unshift("Trigger timing unavailable (" + triggerSpanMissing + "/" + rejected.length + " rejected waves)");
-    }
-
-    if (ordered.length > 6) {
-        messages.push((ordered.length - 6) + " more worker timing issues");
-    }
-
-    return {rejected, messages};
-}
-
-function summarizePinQualification(control) {
-    if (control.pinFirstWaveQualified) {
-        return "";
-    }
-
-    const pin = control.pinQualificationDiagnostics;
-
-    if (!pin) {
-        const attempted = (control.profileCounts || {})["abort-control"] || 0;
-        return attempted
-            ? "Initial cache pin qualification failed; timing details unavailable."
-            : "";
-    }
-
-    const issues = [];
-
-    if (!pin.shapeOk) {
-        issues.push("pin IPC reply shape failed");
-    }
-
-    if (!pin.costOk) {
-        issues.push("pin allocation size did not match expected");
-    }
-
-    if (!pin.restored) {
-        issues.push("heap counters did not restore");
-    }
-
-    if (!pin.windowMeasured) {
-        issues.push("canary/pin timing spans were not measured");
-    } else {
-        if (pin.startOffsetUs <= 0) {
-            const gap = Math.abs(pin.startOffsetUs);
-            issues.push(gap === 0
-                ? "Cache pin worker started with Canary; it must start after it"
-                : "Cache pin worker started " + displayUs(gap) + " too early relative to Canary");
-        }
-
-        if (pin.endMarginUs <= 0) {
-            const gap = Math.abs(pin.endMarginUs);
-            issues.push(gap === 0
-                ? "Cache pin worker ended with Canary; it must finish first"
-                : "Cache pin worker ended " + displayUs(gap) + " too late relative to Canary");
-        }
-
-        if (!pin.windowOk && pin.startOffsetUs > 0 && pin.endMarginUs > 0) {
-            issues.push("Cache pin timing did not fit inside the Canary span");
-        }
-    }
-
-    return issues.length
-        ? "Initial pin: " + issues.join("; ") + "."
-        : "Initial cache pin qualification failed.";
-}
-
-
-// ----- Gate rejection summary -----
-
-const GATE_LABELS = {
-    reservation: "reservation group incomplete",
-    "workers-done": "not all workers completed",
-    transport: "an IPC send failed",
-    "workers-join": "not all workers joined",
-    "protected": "protected worker completion flags missing",
-    "release-sent": "release message was not sent",
-    signal: "wave completion signal failed",
-    tails: "fragment responses were unexpected",
-    commit: "Commit worker failed",
-    read: "Bottleneck read worker failed",
-    "pin-shape": "cache pin reply shape failed",
-    "clear-ok": "clear command failed",
-    "pre-ok": "pre-release query failed",
-    "heap-restore": "heap allocation counters did not restore",
-    "pin-cost": "cache pin allocation size mismatch"
-};
-
-/*
- * The gate keys that carry real content, where a plain label says nothing: each
- * one has its own summarizer fed by the timing records. summarizeRejectedGates
- * skips these keys and runs those summarizers instead.
- */
-const GATE_SPECIALIZED = new Set([
-    "shape", "margin>=300", "pre-release", "trig-span", "pin-window", "pin-1st"
-]);
-
-/*
- * The gate keys whose summary needs the rejection records rather than a count.
- * summarizeOrdinaryGate hands them to their own summarizer.
- */
-const GATE_DEDICATED = new Set(["no-abort", "paths"]);
-
-
-
-function summarizeNoAbortGate(count, total, timing) {
-    const samples = (timing.rejected || [])
-        .map(record => record.guardSamples).filter(Boolean);
-    const kinds = [];
-
-    if (samples.some(sample => sample.completed)) {
-        kinds.push("completion");
-    }
-
-    if (samples.some(sample => sample.earlyHole)) {
-        kinds.push("early-hole");
-    }
-
-    if (samples.some(sample => sample.spacing)) {
-        kinds.push("spacing");
-    }
-
-    return "worker abort guard fired" +
-        (kinds.length ? " (" + kinds.join(", ") + ")" : "") + " (" + count + "/" + total + ")";
-}
-
-function summarizePathGate(count, total, timing) {
-    const changed = new Set();
-    for (const record of timing.rejected || []) {
-        if ((record.rejections || []).indexOf("paths") < 0) {
-            continue;
-        }
-
-        for (const path of record.changedPaths || []) {
-            changed.add(path);
-        }
-    }
-    const names = Array.from(changed).map(humanRoleName);
-
-    return names.length
-        ? "unexpected result from " + names.join(", ") + " (" + count + "/" + total + ")"
-        : "canary/filler/guard result did not match expected status (" +
-            count + "/" + total + ")";
-}
-
-function summarizeOrdinaryGate(key, count, total, timing) {
-    if (!GATE_DEDICATED.has(key)) {
-        return (GATE_LABELS[key] || key.replace(/-/g, " ")) + " (" + count + "/" + total + ")";
-    }
-
-    if (key === "no-abort") {
-        return summarizeNoAbortGate(count, total, timing);
-    }
-
-    return summarizePathGate(count, total, timing);
-}
-
-function summarizeShapeGate(counts, timing) {
-    if (counts.shape && !timing.messages.length) {
-        return "required worker overlap pattern did not qualify";
-    }
-
-    return null;
-}
-
-function summarizeTriggerSpanGate(counts, timing) {
-    if (counts["trig-span"] && !timing.messages.some(message =>
-        message.startsWith("Trigger timing"))) {
-        return "Trigger worker span was not measured";
-    }
-
-    return null;
-}
-
-function summarizeMarginGate(counts, total, timing) {
-    if (!counts["margin>=300"]) {
-        return null;
-    }
-
-    const marginRecords = (timing.rejected || []).filter(record =>
-        (record.rejections || []).indexOf("margin>=300") >= 0);
-    const margins = marginRecords.map(record => record.marginUs);
-    const shortages = marginRecords.map(record => record.marginSlackUs)
-        .filter(Number.isFinite).map(value => Math.max(0, -value));
-    const typicalMargin = median(margins);
-    const typicalShortage = median(shortages);
-
-    if (typicalMargin === null) {
-        return "Bottleneck/Guard 1 overlap margin was not measured";
-    }
-
-    return "Bottleneck/Guard 1 overlap was " +
-        displayUs(typicalMargin) + " (needs 300µs" +
-        (typicalShortage === null ? ")"
-            : "; short by " + displayUs(typicalShortage) + ")") + " (" + counts["margin>=300"] + "/" + total + ")" +
-        "; extend Bottleneck or start Guard 1 earlier";
-}
-
-function summarizePreReleaseGate(counts, total, timing) {
-    if (!counts["pre-release"]) {
-        return null;
-    }
-
-    const shortages = (timing.rejected || []).filter(record =>
-        (record.rejections || []).indexOf("pre-release") >= 0)
-        .map(record => record.preReleaseSlackBytes)
-        .filter(Number.isFinite).map(value => Math.max(0, -value));
-    const typicalShortage = median(shortages);
-
-    if (typicalShortage === null) {
-        return "pre-release cache hold was not measured";
-    }
-
-    return "pre-release cache hold was ~" + Math.round(typicalShortage) +
-        "B below the 0x2600-byte minimum (" + counts["pre-release"] + "/" + total + ")";
-}
-
-function summarizeRejectedGates(control, timing) {
-    const counts = control.positiveGateFailures || {};
-    const total = (control.positiveWindowRecords || []).length;
-    const entries = [];
-
-    for (const [key, count] of Object.entries(counts)) {
-        // The dedicated summaries below own these keys.
-        if (isSpecialGateSummaryKey(key)) {
-            continue;
-        }
-
-        entries.push(summarizeOrdinaryGate(key, count, total, timing));
-    }
-
-    for (const summary of [
-        summarizeShapeGate(counts, timing),
-        summarizeTriggerSpanGate(counts, timing),
-        summarizeMarginGate(counts, total, timing),
-        summarizePreReleaseGate(counts, total, timing)
-    ]) {
-        if (summary) {
-            entries.push(summary);
-        }
-    }
-
-    const pinIssue = summarizePinQualification(control);
-
-    if (pinIssue) {
-        entries.push(pinIssue);
-    }
-
-    return entries;
-}
-
-
-// ----- Canary result -----
-
-const CANARY_STATE_LABELS = {
-    "controls-incomplete": "control sequence incomplete",
-    "no-qualified-positive-window": "no qualified positive window",
-    "window-valid-no-flip": "qualified window, no flip",
-    "raw-flip-outside-window": "flip outside qualified window",
-    "post-health-failure": "post-flip health check failed",
-    "worker-unsafe": "worker state unsafe",
-    "user-stopped": "stopped by user"
-};
-
-/** Full canary summary: control waves, the gates of each positive wave, and the timing verdict. */
-export function formatCanaryResult(control, config) {
-    if (!control) {
-        return "Canary run failed before returning a result.";
-    }
-
-    const counts = control.profileCounts || {};
-    const controls = [
-        ["pin", (counts["abort-control"] || 0) > 0,
-            control.pinFirstWaveQualified],
-        ["abort", (counts["abort-control"] || 0) > 0,
-            control.abortControlPassed],
-        ["hole", (counts["abort-hole-control"] || 0) > 0,
-            control.abortHoleControlPassed],
-        ["extent", (counts["extent-present"] || 0) > 0,
-            control.extentQualified],
-        ["negative", (counts.negative || 0) > 0,
-            control.negativeControlPassed]
-    ];
-    const failedControls = controls
-        .filter(([, attempted, passed]) => attempted && !passed)
-        .map(([name]) => name);
-
-    const timing = collectTimingIssues(control, config);
-    const otherIssues = summarizeRejectedGates(control, timing);
-
-    const label = CANARY_STATE_LABELS[control.campaignState] || control.campaignState;
-    const healthIssue = control.positiveHealthFailures
-        ? ["post-wave canary health failed " +
-            control.positiveHealthFailures + " time(s)"] : [];
-    const totalIssues = [...new Set([
-        ...timing.messages, ...healthIssue, ...otherIssues
-    ])];
-    const issueSummary = totalIssues.length
-        ? "; issue=" + totalIssues.slice(0, 2).join("; ") +
-            (totalIssues.length > 2 ? "; +" + (totalIssues.length - 2) + " more" : "")
-        : "";
-    const positiveSummary = control.positiveAttempts
-        ? "positive=" + control.positiveAttempts + " waves, windows=" + control.positiveWindows + "/" +
-            control.positiveAttempts + ", qualified flips=" +
-            control.positiveQualifiedFlips +
-            (control.positiveOutsideWindowFlips
-                ? ", outside-window flips=" + control.positiveOutsideWindowFlips
-                : "")
-        : "positive waves=not run";
-    const controlSummary = control.controlsQualified
-        ? "controls=passed"
-        : failedControls.length
-            ? "controls failed=" + failedControls.join(",")
-            : "controls incomplete";
-
-    if (control.canaryQualified) {
-        return "CANARY FLIPPED · " + positiveSummary;
-    }
-
-    const outcome = control.campaignState === "worker-unsafe"
-        ? "Canary aborted"
-        : control.campaignState === "user-stopped"
-            ? "Canary stopped"
-            : control.campaignState === "post-health-failure"
-                ? "Canary flip rejected"
-                : "Canary not qualified";
-    return outcome + " (" + label + ") · " + controlSummary + " · " + positiveSummary +
-        " · workers=" + (control.workerStateSafe ? "safe" : "unsafe") + " · stop=" + humanStopReason(control) +
-        issueSummary;
-}
-
 
 // ----- Alias result -----
 
 /** Full copy-wave summary for a single alias installation. */
 export function formatAliasResult(alias) {
+    const stepsExpected = alias.copyStepsExpected || 7;
+
     if (alias.aliasInstalled) {
-        return "Cache alias installed · " + alias.copyStepsCompleted + "/7 steps · " + alias.copyWavesTotal + " total copy waves.";
+        return "Cache alias installed · " + alias.copyStepsCompleted + "/" + stepsExpected +
+            " steps · " + alias.copyWavesTotal + " total copy waves.";
     }
 
-    const reasons = Object.entries(alias.copyFailureCounts || {})
-        .sort((a, b) => b[1] - a[1])
+    const failureEntries = Object.entries(alias.copyFailureCounts || {})
+        .sort((a, b) => b[1] - a[1]);
+    const dominantFailure = failureEntries.length
+        ? failureEntries[0][0]
+        : (alias.copyFailureReason || "unknown");
+    const reasons = failureEntries
         .slice(0, 2)
         .map(([reason, count]) => reason.replace(/-/g, " ") + " " + count)
         .join(", ") || "none";
@@ -636,9 +758,50 @@ export function formatAliasResult(alias) {
         step.step + " (" + step.reason.replace(/-/g, " ") + ", " + step.attempts + " tries)")
         .join(",") || "none";
 
-    return "Cache alias rejected · " + alias.copyStepsCompleted + "/7 steps · " + alias.copyWavesTotal + " total copy waves · workers=" +
-        (alias.workerStateSafe ? "safe" : "unsafe") + " · main cause=" + (alias.copyFailureReason || "unknown").replace(/-/g, " ") +
+    return "Cache alias rejected · " + alias.copyStepsCompleted + "/" + stepsExpected +
+        " steps · " + alias.copyWavesTotal + " total copy waves · workers=" +
+        (alias.workerStateSafe ? "safe" : "unsafe") + " · most frequent rejection=" + dominantFailure.replace(/-/g, " ") +
         " · frequent failures=" + reasons + " · failed steps=" + failedSteps + ".";
+}
+
+/**
+ * One line for the copy-header hunt, run only when the readback missed.
+ *
+ * A hit names the block and the byte inside it, plus the distance to the marker in bytes
+ * and in descriptor slots; that distance is the calibration the miss could not give. A miss
+ * names the window that was actually scanned, so an absent header reads as a measurement
+ * over ten blocks instead of a silence.
+ *
+ * The label names the handle the hunt ran through: the candidate keeps the default, and the
+ * held drains pass their own so one console log tells the pages apart.
+ */
+export function formatAliasPrefixProbe(result, label = "ALIAS PREFIX") {
+    if (!result) {
+        return label + ": probe did not run";
+    }
+
+    if (result.found) {
+        let descriptors;
+
+        if (Number.isInteger(result.descriptors)) {
+            descriptors = signedHex(result.descriptors);
+        } else {
+            descriptors = "unaligned";
+        }
+
+        return label + ": found · block=" + result.block +
+            " · offset=0x" + Number(result.offset).toString(16) +
+            " · delta=" + signedHex(result.delta) +
+            " · descriptors=" + descriptors +
+            " · bytes=" + result.bytes;
+    }
+
+    if (result.reason === "read-failed") {
+        return label + ": read-failed · block=" + result.block + "/" + result.blocks +
+            " · error=" + formatCode(result.error);
+    }
+
+    return label + ": absent · blocks=" + (result.scanned ?? 0) + "/" + (result.blocks ?? 0);
 }
 
 
@@ -718,12 +881,31 @@ function getPromotionRestoreStatus(promotion) {
         return "verified";
     }
 
+    /* A retained promotion keeps the elevated session on purpose; nothing was restored. */
+    if (promotion.promotionRetained) {
+        return "retained";
+    }
+
     return "failed";
 }
 
 /** Promotion report: PID state, User access, the directory listing and the restore state. */
 export function formatPromotionResult(promotion, address, handles) {
     const outcome = promotion.promotionOutcome;
+
+    if (outcome?.prePromotionMode) {
+        const checkStatus = outcome.prePromotionVerified ? "passed" : "incomplete";
+        const identityStatus = promotion.promotionRestored ? "verified" : "unverified";
+        let message = "Pre-promotion checks " + checkStatus +
+            "; PID writes=none; User access=untested; identity snapshot=" + identityStatus;
+
+        if (outcome.error) {
+            message += "; reason=" + outcome.error;
+        }
+
+        return message;
+    }
+
     const pidStatus = getPromotionPidStatus(promotion, outcome);
     const userFsStatus = getPromotionUserFsStatus(promotion, outcome);
     const listingStatus = getPromotionListingStatus(outcome);
@@ -826,8 +1008,4 @@ export function formatRetirementResult(retired) {
     }
 
     return "Endpoint retirement is incomplete; candidate storage remains open.";
-}
-
-function isSpecialGateSummaryKey(key) {
-    return GATE_SPECIALIZED.has(key);
 }

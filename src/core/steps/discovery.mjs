@@ -1,4 +1,5 @@
 import coreRuntime, {waitMs} from "../runtime.mjs";
+import {verboseLog} from "../logger.mjs";
 
 const {
     CachePlan,
@@ -172,6 +173,23 @@ export async function releaseNeighborsAndFindPointers({
         stopReason = null;
     }
 
+    if (baseline.snapshotOk) {
+        const scoreEnd = Math.min(baseline.prevEnd, config.WINDOW_SCORE_BYTES);
+        const score = scoreCaptureWindow(offset => read64(baseline.previousBuffer + BigInt(offset)),
+                                         config.CONTROL_SIZE, scoreEnd, config.WINDOW_SCORE_STRIDE);
+
+        /*
+         * Observation only. A window that landed in fsp-srv's caches carries 0x4000 block
+         * capacities, 0x5A0 bucket tables and aligned block pointers; one that landed in
+         * NCA bytes carries almost none. Comparing this score across runs is how the block
+         * placement stops being invisible.
+         */
+        await verboseLog("WINDOW SCORE: sampled=0x" + scoreEnd.toString(16) +
+            " of 0x" + baseline.prevEnd.toString(16) + " · words=" + score.words +
+            " · caps=" + score.caps + " · tables=" + score.tables +
+            " · ptrs=" + score.ptrs + " · blockPtrs=" + score.blockPtrs);
+    }
+
     let readError = null;
     let prevEnd = baseline.prevEnd;
     const snapshotOk = baseline.snapshotOk;
@@ -217,6 +235,17 @@ export async function releaseNeighborsAndFindPointers({
             totalChangedLinks += scan.clCount;
             releaseRounds++;
 
+            /*
+             * Observation only: which neighbour release moved bytes in the aliased read,
+             * and by how much. The yield is what decides whether the discovery finds a
+             * pointer at all (0, 1, 6 and 15 changed links across the first runs), and
+             * nothing logged it per round. No decision reads this line.
+             */
+            await verboseLog("DISCOVERY ROUND: release=" + releaseIndex + "/" +
+                neighbors.length + " neighbor=" + neighbor.name +
+                " delivered=0x" + scan.curEnd.toString(16) +
+                " changed=" + scan.clCount + " candidates=" + scan.candidates.length);
+
             const tmp = bufPrev;
             bufPrev = bufCur;
             bufCur = tmp;
@@ -257,6 +286,10 @@ export async function releaseNeighborsAndFindPointers({
 
             totalChangedLinks += mscan.clCount;
             monitoringRounds++;
+
+            await verboseLog("DISCOVERY ROUND: monitor=" + monitorIndex +
+                " delivered=0x" + mscan.curEnd.toString(16) +
+                " changed=" + mscan.clCount + " candidates=" + mscan.candidates.length);
 
             const mtmp = bufPrev;
             bufPrev = bufCur;
@@ -611,6 +644,7 @@ export async function qualifyAddressPlan({
                                         addTimingValue(timingProfile, "rootScan", rootTiming.scanMs);
                                         addTimingValue(timingProfile, "rootLookup", rootTiming.lookupMs);
                                         addTimingValue(timingProfile, "rootChunksRead", rootTiming.chunksRead);
+                                        addTimingValue(timingProfile, "rootWordReads", rootTiming.wordReads);
                                     }
                                 } catch (rootError) {
                                     addressFailureReason = "root-inspection-failed";
@@ -802,6 +836,44 @@ function decideSeedVerdict({
  * Rank the cache-block heads that changed, using pointer shape and stable-tail
  * evidence. The pointer scan stops at the shorter valid span of the two snapshots.
  */
+/**
+ * Count structure-like values in the captured window, to tell a window that landed in
+ * fsp-srv's caches from one that landed in a barren region. The geometry comes from the
+ * cache entry model: a descriptor carries 0x4000 at +0x28, the owner carries 0x5A0 at
+ * +0x50, and block pointers are 8-byte values in [2^32, 2^39) aligned on 0x4000.
+ *
+ * Observation only: nothing decides from this score. `readWord` is a caller-supplied
+ * reader so the host test can drive it over a synthetic buffer.
+ */
+export function scoreCaptureWindow(readWord, startOffset, endOffset, stride) {
+    const score = {words: 0, caps: 0, tables: 0, ptrs: 0, blockPtrs: 0};
+    let offset = startOffset;
+
+    while (offset + 8 <= endOffset) {
+        const value = readWord(offset);
+
+        score.words++;
+
+        if (value === 0x4000n) {
+            score.caps++;
+        } else if (value === 0x5A0n) {
+            score.tables++;
+        }
+
+        if (value >= 0x100000000n && value < (1n << 39n)) {
+            score.ptrs++;
+
+            if (value % 0x4000n === 0n) {
+                score.blockPtrs++;
+            }
+        }
+
+        offset += stride;
+    }
+
+    return score;
+}
+
 function scanSnapshotChanges(bufPrev, bufCur, prevEnd, config, primeHex, helpers, roundInfo) {
     const prefixN = helpers.readHexBytes(bufCur, 16);
     const prefixNOk = prefixN === primeHex;

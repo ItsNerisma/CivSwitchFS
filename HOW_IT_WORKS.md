@@ -1,409 +1,818 @@
-# How the exploit promotes an `fsp-srv` session
+# How the exploit works
 
-This document starts after the CivSwitch userland exploit launches its payload. It follows the payload from its initial `fsp-srv` session to verified User content-storage access.
+From path normalization bug to PID 1, one wave at a time. All values are
+for firmware 23.0.1, Civ VII 1.0.0, and the production wave (11 workers).
 
-When the exploit opens an `fsp-srv` session, `SetCurrentProcess` gives the service the game process ID from Horizon's IPC special header. Promotion does not change the game's identity. **It changes the PID fields that `fsp-srv` checks when granting filesystem access.**
+---
 
-## Contents
+### What the exploit achieves
 
-- [Why it works, in brief](#why-it-works-in-brief)
-- [Overview](#overview)
-- [1. Prepare and qualify the race](#1-prepare-and-qualify-the-race)
-  - [Sessions and save tree](#sessions-and-save-tree)
-  - [What happens in a wave](#what-happens-in-a-wave)
-  - [Worker roles](#worker-roles)
-  - [Reservations and persistent pin](#reservations-and-persistent-pin)
-  - [Timing within a wave](#timing-within-a-wave)
-  - [Canary profiles and retry logic](#canary-profiles-and-retry-logic)
-- [2. Create the cache alias](#2-create-the-cache-alias)
-  - [Prime candidate storage](#prime-candidate-storage)
-  - [Copy the cache prefix](#copy-the-cache-prefix)
-- [3. Find and verify the target objects](#3-find-and-verify-the-target-objects)
-  - [Find pointers by releasing cache entries](#find-pointers-by-releasing-cache-entries)
-  - [Qualify the address and metadata](#qualify-the-address-and-metadata)
-  - [Map the root object and its backends](#map-the-root-object-and-its-backends)
-- [4. Build a retained memory endpoint](#4-build-a-retained-memory-endpoint)
-  - [Use separate control and data entries](#use-separate-control-and-data-entries)
-  - [Stop the cache owner loop](#stop-the-cache-owner-loop)
-- [5. Write the PID fields and prove access](#5-write-the-pid-fields-and-prove-access)
-  - [Write and verify each object](#write-and-verify-each-object)
-  - [Test User access and expose the session](#test-user-access-and-expose-the-session)
+The exploit rewrites one entry in `fsp-srv`'s content-storage cache so that a
+read at offset `0x1400000` returns the bytes from offset `0` plus the 2 MiB of
+heap that follow. Through that rewritten entry, the exploit finds the root
+filesystem object, the NCA, and the save backend, then promotes their stored
+PIDs to `1`.
 
-## Why it works, in brief
-
-The exploit times a long-path `GetEntryType` lookup while a save commit and path-fragment requests are still in flight, just after the 59 reserved objects are released. A temporary file-to-directory change in the canary confirms that the race reached its intended state.
-
-**The cache entry's offset no longer matches the bytes it holds.** The exploit tags a primed content-storage entry for offset `0x1400000` while keeping the bytes read from offset `0`. A widened `IStorage::Read` returns those known bytes, then reaches adjacent `fsp-srv` heap. This alias gives discovery a memory view to find the root filesystem object, the NCA (Nintendo Content Archive), and the save backend.
-
-Each of those three objects stores a PID that `fsp-srv` checks for filesystem permissions. The retained endpoint writes PID `1` into each field. Opening User content storage and listing `/` then prove that `fsp-srv` accepts the promoted identity.
-
-## Overview
-
-The exploit first qualifies the filesystem race. It then creates a cache alias, finds the root filesystem object and its content and save backends, and sets the stored PID in all three objects to `1`.
-
-Requests through the promoted session use those PID fields for filesystem permission checks. The exploit exposes the session as `globalThis.fspSrv` only after the User-content check passes.
-
-```mermaid
-flowchart TD
-    A[Start complete attempt] --> B[Prepare save tree and handles]
-    B --> C[Run canary campaign]
-    C -->|qualified canary flip| D[Prime candidate storage]
-    C -->|no flip or campaign stops| R[Clean up and check retry safety]
-    D -->|baseline passes| E[Install cache alias]
-    D -->|baseline fails| R
-    E -->|all seven pieces pass| F[Find target objects]
-    E -->|copy fails or limit reached| R
-    F -->|root and both backends verified| G[Build memory endpoint]
-    F -->|address or object checks fail| R
-    G -->|scratch checks pass| H[Write and verify PID fields]
-    G -->|endpoint check fails| R
-    H -->|PID verification fails| R
-    H --> I{User open and root listing pass?}
-    I -->|yes| J[Expose session as globalThis.fspSrv]
-    I -->|no| K[Stop without exposing session]
-    J --> Z[Continue with elevated session]
-    R --> S{Is another attempt safe?}
-    S -->|no| X[Stop]
-    S -->|yes| T[Retry with the next attempt schedule]
-    T --> A
+```
+  rewrite cache ──► aliased read ──► find FS objects ──► write PID = 1
+  entry                returns heap   (root, NCA, save)   verify User access
+                       memory                             expose fspSrv
 ```
 
-The retry loop allows up to 10 attempts and can add one final attempt to test opening the reservation group before candidate storage. The first attempt uses the built-in schedule in [src/core/config.mjs](src/core/config.mjs). Later safe attempts may use a bounded adjustment from the previous canary campaign.
+---
 
-> [!NOTE]
-> A retry starts only after cleanup confirms that workers have stopped, tracked allocations are freed, the candidate cache is safe or retired, `/hole` is gone, all PID writes are restored, and no retained endpoint is active. If any check is uncertain, the exploit stops instead of starting another race.
+### Overview
 
-## 1. Prepare and qualify the race
+The payload runs five phases. Each depends on the previous one.
 
-**The exploit creates the race by overlapping `fsp-srv` requests around a heap change.** One worker frees the reservation group while other requests are still in flight. Another sends the long-path `GetEntryType` lookup before they finish, and a third checks whether the canary briefly changes from a file to a directory. **One timed run of this arrangement is a wave.**
-
-### Sessions and save tree
-
-The loader has already mounted the save filesystem. `CopyFromCurrentDomain` gives the exploit an ordinary handle to its root object.
-
-`CloneCurrentObject` creates more handles to that same filesystem. Each concurrent worker gets its own handle, so requests can run **independently** while changes to the shared files remain visible to every worker.
-
-The first handle creates the scratch tree and canary. A second creates the marker path for the extent checks.
-
-Wave workers use their own clones. W12 uses the marker handle for the extent profiles.
-
-The scratch tree makes each profile's effect visible and repeatable:
-
-- `commit_data` is a 7 MiB file. Before every wave, the exploit rewrites it with nonzero bytes so W0's save `Commit` has work to do.
-- `canary` is a one-byte file at the end of a 1,440-character path (`0x5A0`). W6 checks its type around the trigger.
-- `selected` is the directory in the positive trigger path.
-- `SPAN_MARKER` sits at the end of a nested path. The extent profiles compare that path with the marker absent and present.
-
-An empty-path request gives the abort checks a known error result to compare. Setup also requires `/hole` to be absent and enough free space for the scratch files.
-
-Most requests use an ordinary `fsp-srv` session. Reservations use a domain session because `cmd 1200` returns object IDs that only that session can address. Each wave gets a fresh domain session so its reservation IDs stay scoped to that wave.
-
-The final session also stays in domain form so later payloads can use its handle and root object ID to send commands and clone objects.
-
-> [!NOTE]
-> Domain mode lets `fsp-srv` address objects by ID. The PID fields control which filesystem permission checks pass. The final session needs both.
-
-### What happens in a wave
-
-Role IDs keep 13 stable slots for packet and frame indexing. Each wave starts 11 threads: W0-W6 and W9-W12. W7 and W8 remain inactive. When the gate opens, each active worker waits its assigned delay and runs its IPC work. The campaign repeats waves to see whether the schedule produces the required timing pattern and filesystem result.
-
-The trigger is W12's `GetEntryType` request with a very long path. W2 through W5 carry the path fragments used by that lookup. W1 sends a 64 KiB content-storage read through an `IStorage` handle.
-
-The exploit measures when each request starts and returns. These client-side spans show how requests overlap from the game's point of view, not the order in which `fsp-srv` executes them.
-
-### Worker roles
-
-The table lists active workers with short role names. W7 and W8 are omitted because they are inactive.
-
-| Worker | Request | Role in the race |
-|---|---|---|
-| W0 (commit) | Save `Commit` | Holds the 7 MiB save commit open across the trigger, adding save work to the overlap. |
-| W1 (bottleneck) | 64 KiB `IStorage::Read` | Keeps W12 waiting and sets the measured completion boundary. |
-| W2-W5 (fragments) | Four fragment requests (`cmd 1002`) | Carry the rest of the long path used by W12. |
-| W6 (canary check) | `GetEntryType` for the canary | Samples the canary during the trigger. A temporary directory result is the race signal. |
-| W9 (pin and release) | Pin, allocation probes, reservation close | Keeps the cache allocation alive, measures heap use, frees the reservation group, then signals the guards and trigger. |
-| W10-W11 (guards) | Guard `RenameFile` requests | Run after release. W11 samples W1's completion flag and signals W12. |
-| W12 (trigger) | Long-path `GetEntryType` | Waits for the gates, checks the abort flags, then performs the lookup. |
-
-All 11 active workers use the same selected core. The core argument to `svcCreateThread` sets an ideal core, which still allows the scheduler to run a thread elsewhere when its affinity mask permits it. Before starting any worker, the exploit calls `svcSetThreadCoreMask` with a mask containing only that core. If any call fails, it closes the unstarted workers and abandons the wave.
-
-Priority values start from a value borrowed from a live game thread, then increase by each active worker's position in `workerRoles`. Horizon gives smaller numbers higher priority, so W0 has the highest priority and W12 the lowest. W7 and W8 are absent from that list. On the pinned core, priorities order runnable workers; they do not dictate `fsp-srv`'s request-processing order.
-
-**The requests have different overlap requirements:**
-
-- W0 and W2-W5 must remain in flight for W12's entire lookup. This keeps the save commit and all path fragments active while the trigger runs.
-- W6 and W10-W11 must already be in flight when W12 starts. W6 samples the canary during the lookup, and W11's guard signal lets W12 continue.
-- W9 has a separate release check because freeing the reservation group is the heap change the race is trying to line up with those requests.
-
-W1 is the **bottleneck** because W12 waits for its read to complete before sending the trigger. For the wave to qualify, W11's request must start while W1 is still running. **The 300 microsecond floor is a pass threshold, not a wait required by `GetEntryType`.** W1 must remain pending for at least that long after W11 starts. A shorter overlap is too narrow to count as a receive window. When retuning, the campaign aims for 500 microseconds to leave extra slack.
-
-### Reservations and persistent pin
-
-Before each wave, `cmd 1200` creates **59 service-domain objects**. They are separate from the 11 active workers.
-
-The 59 objects **create a known heap shape**. W9 frees them while the other requests are still running, so the heap change happens during the filesystem race.
-
-Each object should account for 208 bytes, or 12,272 bytes total. Allocation counters verify the group before the wave. **If the total differs, later heap comparisons would use the wrong starting point,** so the exploit discards the group.
-
-The exploit closes a bad group and retries with a fresh domain session, up to three times. After validation, it wraps the 59 IDs in one outer domain object. W9 can release the whole group by closing that object.
-
-On the first wave, W9 opens the persistent pin with `cmd 200` and keeps the returned storage handle open. The handle keeps its cache allocation alive across later waves, so freeing the reservations does not also remove the allocation the race is measuring.
-
-For the Civ VII target profile, the pin must account for exactly 6,960 bytes and its measured lifetime must fit inside the canary request. Heap checks use that exact allocation as their reference. Later waves reuse the same handle and allow 192 bytes of counter jitter.
-
-> [!NOTE]
-> The race needs two things at once: W9 must free the 59-object group, while the pin keeps the target cache allocation alive. A qualified flip means W6 saw a directory during W12, then the post-wave check saw the canary file again.
-
-### Timing within a wave
-
-Each worker starts after its configured delay. The delays and priorities serve different purposes: the delay controls when a role becomes eligible, while priority helps order workers that are ready on the shared core.
-
-- W0 through W6: `0, 300, 350, 450, 550, 650, 1000` microseconds after the shared gate, in worker order. W7 and W8 are inactive. W9 starts after `1700` microseconds.
-- W10 and W11: 150 and 300 microseconds after W9 signals that the reservation group has been freed.
-- W12: waits for the release and guard signals without an initial delay. After another 400 microseconds, it checks whether W1 has finished. If W1 is still running, W12 waits on its completion gate. It snapshots the abort flags before sending the trigger.
-
-These are the built-in delays in [src/core/config.mjs](src/core/config.mjs). One schedule stays in effect for each attempt. After the control profiles pass, the next safe attempt can adjust one role's delay if at least two positive waves each fail the same single timing gate and no post-wave health check fails. Each change is limited to 150 microseconds, and the delay stays within 1 millisecond of its built-in value. The adjusted schedule stays in memory and is not saved to the game save.
-
-```mermaid
-sequenceDiagram
-    participant M as Shared gate
-    participant W1 as W1 storage read
-    participant W9 as W9 release
-    participant W10 as W10 guard
-    participant W11 as W11 guard
-    participant W12 as W12 trigger
-    participant FS as fsp-srv
-
-    M-->>W1: Start after 0.30 ms
-    W1->>FS: IStorage Read 64 KiB
-    M-->>W12: Start waiting for release and guard gates
-    M-->>W9: Start probes after 1.70 ms
-    W9->>FS: Create or reuse pin and read counters
-    W9->>FS: Release the 59-object group
-    W9-->>W10: Signal groupReleased
-    W9-->>W11: Signal groupReleased
-    W9-->>W12: Signal groupReleased
-    W10->>FS: RenameFile after 0.15 ms
-    W11-->>W12: Signal guardLaunched after 0.30 ms
-    W11->>FS: Guard RenameFile
-    W12->>W12: Wait for gates, then sleep 0.40 ms
-    W12->>W12: Check W1 completion
-    FS-->>W1: Storage read returns
-    W1-->>W12: Signal bottleneckDone
-    W12->>W12: Snapshot abort flags
-    W12->>FS: Long-path GetEntryType trigger
+```
+  ┌───────────────┐  ┌──────────────────┐  ┌──────────────────┐
+  │   1. PREPARE  │  │   2. CACHE ALIAS │  │   3. DISCOVERY   │
+  │               │  │                  │  │                  │
+  │  sessions     │  │  7 copy waves    │  │  find root,      │
+  │  scratch tree ├─►│  18 bytes into   ├─►│  NCA, and save   │
+  │  pin wave     │  │  descriptor      │  │  backend in      │
+  │  candidate    │  │  array           │  │  the heap view   │
+  │  storage      │  │                  │  │                  │
+  └───────────────┘  └──────────────────┘  └────────┬─────────┘
+                                                    │
+                     ┌──────────────────┐  ┌────────▼─────────┐
+                     │   5. PROMOTE     │  │   4. ENDPOINT    │
+                     │                  │  │                  │
+                     │  write PID = 1   │  │  build retained  │
+                     │  in all three  ◄─┼──┤  read/write to   │
+                     │  verify User     │  │  any heap addr   │
+                     │  expose fspSrv   │  │                  │
+                     └──────────────────┘  └──────────────────┘
 ```
 
-The arrows show order, not scale. After its 400 microsecond sleep, W12 waits for W1 only if the read is still running. Otherwise, the completion gate is already signaled and W12 continues.
+1. **Prepare**: open sessions, create the scratch tree, qualify the cache pin
+   in a wave, then open the candidate storage. The pin holds pages open below
+   the candidate's cache array for every later wave.
+2. **Cache alias**: run 7 copy waves to overwrite one descriptor-array entry
+   with an 18-byte header. Each wave races the heap to land a path buffer at
+   the right address.
+3. **Discovery**: read 2 MiB through the alias. Release cache entries one at
+   a time and diff the view to find pointer candidates. Walk the heap to
+   locate the root filesystem object and its NCA and save backends.
+4. **Endpoint**: build a retained read/write path through two cache entries.
+   One entry holds the descriptor (the pointer), the other carries the data.
+   Retarget the pointer to reach any address in `fsp-srv` memory.
+5. **Promote**: write PID `1` into all three objects, verify every byte, test
+   with `OpenContentStorageFileSystem(User)`, list `/`, then expose the
+   session as `globalThis.fspSrv`.
 
-### Canary profiles and retry logic
+---
 
-One canary campaign has a shared budget of 13 waves. It runs control profiles first, so the exploit can check the abort gates and long-path requests before treating a canary change as success.
+### The target: the descriptor array
 
-| Profile | What it checks | Expected result |
-|---|---|---|
-| `abort-control` | Starts with the completion flag set, testing W12's abort gate. | Saved abort result, canary remains a file. |
-| `abort-hole-control` | Pre-sets W1's finished flag to simulate an early completion and test W12's abort checks. | Saved abort result, canary remains a file. |
-| `extent-absent` | Sends the long path ending in the missing name `SPAN_ABSENT`. | Reference for a path whose final component is absent. |
-| `extent-present` | Sends the same path shape ending in the existing `SPAN_MARKER` file. | W12 finds the marker, canary remains a file. |
-| `negative` | Uses a path expected to return an error, while checking the timing window. | Error `0x2EEC02`, canary remains a file. |
-| `positive` | Runs the long path that names the existing `selected` directory while W6 samples the canary. | A qualified canary flip, with all other paths unchanged. |
+When `fsp-srv` opens a content storage (`OpenContentStorage`, cmd 200), it
+allocates four cache arrays on its heap, one per storage layer. The exploit
+targets the first layer's array: `0x5A0` bytes holding ten entries of
+`0x90`. Each entry maps a file offset to a memory block, and a read offset
+picks its entry by `(offset >> 14) % 10`.
 
-```mermaid
-flowchart TD
-    A[abort-control] -->|expected abort| B[abort-hole-control]
-    A -->|retry this profile if safe| A
-    B -->|expected abort| C[extent-absent reference]
-    B -->|retry this profile if safe| B
-    C --> D[extent-present marker check]
-    D -->|marker found| E[negative control]
-    D -->|retry this profile if safe| D
-    E -->|expected error in a valid window| F[positive race]
-    E -->|retry this profile if safe| E
-    F -->|qualified canary flip| G[continue to cache alias]
-    F -->|no flip, waves remain| F
-    A -->|unsafe state or 13-wave limit| X[end attempt]
-    B -->|unsafe state or 13-wave limit| X
-    D -->|unsafe state or 13-wave limit| X
-    E -->|unsafe state or 13-wave limit| X
-    F -->|unsafe state or 13-wave limit| X
+```
+  descriptor array (0x5A0 bytes, 10 entries)
+  ┌──────────┬──────────┬──────────┬─────── ───┬──────────┐
+  │ entry 0  │ entry 1  │ entry 2  │    ...    │ entry 9  │
+  │          │          │          │           │          │
+  │ offset → │ offset → │ offset → │           │ offset → │
+  │ block    │ block    │ block    │           │ block    │
+  └──────────┴──────────┴──────────┴─────── ───┴──────────┘
 ```
 
-The abort, extent-present, negative, and positive profiles retry until their result is qualified or the attempt must stop. `extent-absent` runs once as a reference. **All profiles share the same 13-wave budget.** An unsafe state or an exhausted budget ends the attempt. The outer retry loop can start another attempt after cleanup proves that state safe.
+The exploit rewrites one entry so it says "at offset `0x1400000`, I have the
+block from offset `0`." A subsequent `IStorage::Read` at `0x1400000` hits this
+entry and returns the wrong block, plus adjacent heap memory.
 
-The absent and present path profiles check that W12 receives the end of its long path, not just the first fragment. The negative control then confirms the ordinary path-error response. Only after those controls pass does the positive profile try to flip the canary.
+Normal IPC commands cannot reach the descriptor array. It is internal to
+`fsp-srv`. The only way to write to it is through the heap.
 
-**A positive wave counts as a valid window only when:**
+---
 
-- All 11 active workers finish and join. The reservation group releases, and the IPC requests return their expected results.
-- The pin and heap checks pass, at least `0x2600` cache bytes remain allocated before release, and no abort flag is set.
-- All 8 active overlap spans match the pattern described above, including the 300 microsecond W11-to-W1 margin.
+### The write mechanism: path buffer overflow
 
-The campaign qualifies a canary flip only when W6 sees the canary as a directory during the positive trigger, no other path changes, and a post-wave check sees the canary as a file again.
+The FS path normalizer has a bug triggered by the `/..\` prefix on a
+multi-buffer path. The normalizer allocates a heap buffer and copies the
+normalized path into it, but the copy overshoots the buffer's allocation.
+The excess bytes land in adjacent heap memory.
 
-> [!NOTE]
-> The controls rule out broken setup before the race is counted. W12 must honor its abort gates, find the marker at the end of the long path, and return the expected missing-path error. Only then can a canary flip count as success.
+```
+  Path bytes (padded to whole 0x800 pieces)
 
-Setup and wave scheduling live in [setup.mjs](src/core/steps/setup.mjs), [canary.mjs](src/core/steps/canary.mjs), and [orchestration.js](src/core/wave/orchestration.js).
-
-## 2. Create the cache alias
-
-To find the three PID bearing objects, the exploit needs to inspect memory owned by `fsp-srv`. A normal content-storage read returns file data, so the exploit rewrites a candidate cache entry to make a read at one offset return bytes primed at another.
-
-**The alias is the memory-reading path used by discovery.** It lets the exploit inspect the nearby `fsp-srv` heap through an ordinary `IStorage::Read`.
-
-The exploit builds it with the same worker schedule as the canary race, using a separate retry loop for the cache-copy waves.
-
-### Prime candidate storage
-
-First, the 16 bytes at offset `0` must differ from the 16 bytes at offset `0x1400000` (20 MiB).
-
-A second content-storage handle reads offset `0` to create a separate cache entry. Its first 16 bytes must match the original read.
-
-Those 16 bytes give discovery a known value to find in memory. If either baseline check fails, a later match at the alias offset proves nothing.
-
-### Copy the cache prefix
-
-**The prefix is 18 bytes:**
-
-- The little-endian target offset `0x1400000`.
-- Eight `A` bytes.
-- A dirty flag set to `1`, telling the cache the entry has changed.
-- A trailing NUL.
-
-The `cmd 1002` path copy stops at a NUL byte. `nulWrites` builds seven prefixes, replacing earlier zero bytes with `B` so each prefix can be sent as a path.
-
-Each of the seven prefix steps gets up to 10 wave attempts, for a maximum of 70 attempts per alias installation. **A step passes only when the wave qualifies, at least `0x2810` cache bytes remain allocated before release, and no unexpected path changes.**
-
-For a clean candidate cache, cleanup tries `IStorage::OperateRange` with operation 2. If invalidation is not confirmed, cleanup leaves the candidate handle open, skips retirement waves, and stops the attempt. Dirty retained endpoints use retirement waves because invalidation could flush corrupted data.
-
-```mermaid
-flowchart TD
-    A[Prime candidate at offset 0] --> B[Choose next prefix piece]
-    B --> C[Run one cache-copy wave]
-    C --> D{Timing, heap, and path checks pass?}
-    D -->|No| E{Attempts left for this piece?}
-    E -->|Yes| C
-    E -->|No| N[Stop alias installation]
-    D -->|Yes| F{All seven pieces copied?}
-    F -->|No| B
-    F -->|Yes| G[Read 2 MiB at offset 0x1400000]
-    G --> H{Prefix matches bytes from offset 0?}
-    H -->|No| N
-    H -->|Yes| I[Alias confirmed]
-    I --> J[Read adjacent fsp-srv heap for discovery]
-    N --> O[Invalidate candidate storage cache]
-    O --> P{Invalidation confirmed?}
-    P -->|Yes| Q[Close candidate]
-    P -->|No| R[Skip retirement waves and stop]
+  ┌─────────────────────────────────────────────────────────────────┐
+  │                                                                 │
+  │  0x0000  /..\             triggers the normalization bug        │
+  │  0x0004  BBBBBBBBBBB...   filler (0x42)                         │
+  │    ...   BBBBBBBBBBB...   covers the aim, the buffer-to-array   │
+  │                         distance                                │
+  │  aim     ██ alias hdr ██  18 bytes that rewrite the cache entry │
+  │  aim+18  NUL               ends the copy here                   │
+  │    ...   BBB...            padding, never copied                │
+  │                                                                 │
+  └─────────────────────────────────────────────────────────────────┘
+                   ▲
+                   │
+        only these 18 bytes matter
 ```
 
-**Discovery starts with a 2 MiB read at offset `0x1400000`.** Its first bytes must match the values primed at offset `0`.
+The first 4 bytes (`/..\`) trigger the bug. The filler covers the aim, the
+distance from the copy buffer to the descriptor array. The 18 bytes at that
+distance are the alias header that rewrites the cache entry, and the NUL
+right behind them ends the copy, so the padding behind it never reaches
+the heap. The path is padded to whole `0x800` pieces so every wave of a
+rung sends the same messages.
 
-> [!NOTE]
-> **The cache entry is tagged for offset 20 MiB but holds bytes primed at offset 0.** A widened read exposes the mismatch, then crosses the 16 KiB cache block into nearby `fsp-srv` memory. Discovery uses that memory window to find the objects it needs to promote.
+---
 
-PID writes use the retained endpoint described in section 4. See [alias.mjs](src/core/steps/alias.mjs).
+### The heap model
 
-## 3. Find and verify the target objects
+`fsp-srv` allocates from one page heap: `0x1000`-byte pages, split into
+per-size-class slabs. Two classes matter here.
 
-**Each check narrows the search.** Releasing cache entries points to candidate addresses. Cache and allocator metadata confirm a memory region. A domain object ID then identifies the live root filesystem object and its backends.
+- **Class 42**: chunks of `0x330`, five per page. The path normalizer's
+  copy buffer (a `0x301` scratch) comes from this class.
+- **Class 51**: chunks of `0x600`. The descriptor array (`0x5A0`) comes
+  from this class.
 
-```mermaid
-flowchart TD
-    A[Aliased 2 MiB memory window] --> B[Prime up to eight neighbor storages]
-    B --> C[Close one handle at a time]
-    C --> D[Compare 16 KiB blocks and collect pointer candidates]
-    D --> E[Check cache header and bucket period]
-    E --> F[Find stable reciprocal allocator links]
-    F --> G[Confirm a metadata page through the alias]
-    G --> H[Capture bounded root window in 31 chunks]
-    H --> I[Match a fresh domain ID to one root object]
-    I --> J[Clone three times and restore the reference count]
-    J --> K[Follow root links to content and save backends]
-    K --> L[Verify all three objects and PID fields]
+The page heap hands a free run of pages out from its bottom. The guards'
+rename buffers eat chunks from that run first, and the trigger's copy
+buffer takes the next free chunk. What is left between that chunk and the
+descriptor array is the distance the 18-byte header must cross: the
+wave's **aim**.
+
+```
+  the free run below the descriptor array
+
+  ┌──────────────────────────┐   high addresses
+  │  descriptor array        │   class 51
+  ├──────────────────────────┤
+  │                          │
+  │   aim bytes still free   │   ← the header must cross this
+  │                          │
+  ├──────────────────────────┤
+  │  copy buffer (class 42)  │   one 0x330 chunk in the run
+  ├──────────────────────────┤
+  │  guards' 0x330 chunks    │   8 chunks at the production dose
+  │        ...               │
+  └──────────────────────────┘   low addresses
 ```
 
-### Find pointers by releasing cache entries
+The aim is derived, not guessed:
 
-To find cache entries in the alias, the exploit opens up to eight extra content-storage handles. It primes each with sixteen 16-byte reads, one at the start of every 16 KiB cache block. Their entries should then appear in the memory window.
-
-Next, it captures a 2 MiB baseline and closes the extra handles one at a time. After each close, it reads the window again and compares 16 KiB blocks. A link that changes with one handle's release points to that handle's cache data or owner. The read buffer starts filled with `0xA5`, so untouched bytes mark the end of valid data.
-
-**A changed link is only a lead.** Its alignment and surrounding bytes must also fit the expected cache layout.
-
-### Qualify the address and metadata
-
-For each candidate, discovery builds a bounded read plan. The candidate pointer must sit in the expected cache-header field, and the alias must still return its known prefix. Cache buckets must repeat at `0x28000` intervals. Discovery then scans the bounded region for allocator links and possible metadata pools.
-
-**A pool qualifies only when its links stay stable and point back to each other.** Discovery reads the metadata page twice through the alias and checks that both copies match the candidate layout. A normal storage read at the same offset must return different bytes. That comparison confirms the alias is showing memory rather than file contents.
-
-**This scan does not write to filesystem objects.**
-
-### Map the root object and its backends
-
-The exploit reads a bounded `0x4D8000` window in 31 chunks of `0x28000` bytes. It searches for domain wrappers, which connect session object IDs to filesystem objects, and for the cache array and its owner.
-
-A fresh domain session supplies a root object ID. The exploit checks the session's domain table bounds and capacity, then looks up the ID.
-
-**Exactly one root filesystem object must match the expected wrapper layout.** The exploit clones it three times, checks that its reference count rises by three, then closes the clones. The full object must return to its original snapshot. **That increase and exact restoration confirm discovery found a live object and its reference-count field.**
-
-From the root, discovery follows pointers to the NCA (Nintendo Content Archive) and save backends. Stable rereads check each object's layout, links, pointers, and PID field.
-
-| Object | Stored PID field offset |
-|---|---:|
-| Root filesystem object | `+0x30` |
-| NCA backend object | `+0x20` |
-| Save backend object | `+0x28` |
-
-> [!NOTE]
-> **The root is only the entry point.** It routes content and save work to separate backends. Updating only the root leaves those backends with the old identity, so all three PID fields must match for both paths to work.
-
-Discovery and scanning are in [discovery.mjs](src/core/steps/discovery.mjs) and [scan.mjs](src/core/helpers/scan.mjs).
-
-## 4. Build a retained memory endpoint
-
-**The discovery alias provides a broad memory window, but PID promotion needs exact reads and writes.** The exploit keeps the candidate storage and a verified cache array open, then retargets one data entry to each target address. That live read/write route is the retained endpoint.
-
-### Use separate control and data entries
-
-The endpoint uses two cache entries in one array. **The control entry at offset `0` holds the descriptors**, the metadata that says what each cache entry points to. The data entry at `0x4000` points to the selected address. A control write changes that pointer. An ordinary `IStorage::Read` or `IStorage::Write` at `0x4000` transfers the bytes.
-
-```mermaid
-flowchart LR
-    C[Control entry at offset 0] -->|retargets descriptor| D[Data entry at offset 0x4000]
-    D -->|IStorage Read and Write| M[Selected fsp-srv memory address]
+```
+  aim = (runPages - carvedPages) * 0x1000 - chunkIndex * 0x330
 ```
 
-Before using the endpoint on a target object, the exploit retargets the descriptor and reads the pointer back. It then tests both directions on scratch bytes: read a marker, write a second marker, verify the change through the control entry, and restore the original bytes. **Each `IStorage` request transfers at most 16 KiB.**
+`runPages` is the size of the free run below the array; `carvedPages` and
+`chunkIndex` count what the guards' dose has taken from it. The production
+dose is four guards, eight `0x330` chunks: one page plus three chunks.
+The run size is not known in advance, so the exploit fires the **aim
+ladder**: one rung per possible run size, `0x670`, `0x1670`, `0x2670`. A
+rung whose readback says the write stopped below the array climbs one rung
+after two confirmed shorts; a rung that hits stays. The tested console's
+run is three pages, so production aliases land at `0x1670`.
 
-### Stop the cache owner loop
+---
 
-A background cache loop could process the synthetic descriptors during a transfer. **The exploit sets the owner's iteration count from 10 to 0 and checks that the other fields stay unchanged.** It repeats the scratch test after the loop stops.
+### The pin
 
-> [!NOTE]
-> **The alias finds the objects, the endpoint changes their PID fields.** Stopping the owner loop keeps background work from processing the repurposed descriptors during a transfer.
+The pin is an `OpenContentStorage` (cmd 200) whose handle is kept open across
+all waves. It serves three roles:
 
-Endpoint construction and promotion live in [steps/promotion.mjs](src/core/steps/promotion.mjs).
+1. **Order**: the pin is opened **before** the candidate storage, so the
+   candidate's cache array lands in fresh pages above the pin's allocation.
+   The free run the aim is derived from forms below that array.
+2. **Anchor**: the pin's own pages stay allocated below the array for the
+   whole run. Closing the pin would free them and change the run the aim
+   was derived from.
+3. **Fingerprint**: one content-storage object costs 6,960 bytes (`0x1B30`)
+   on this build. The counters (cmd 1009) read that cost, the run records
+   the first reading and locks it once a later wave reproduces it exactly.
+   A different reading means a different build, not a bad wave.
 
-## 5. Write the PID fields and prove access
+```
+  Correct order                           Wrong order
+  ─────────────────────────────           ─────────────────────────────
+  1. open pin        → pages below        1. open candidate  → array low
+  2. open candidate  → array above pin    2. open pin        → pages high
 
-### Write and verify each object
+  heap: [pin][candidate array]            heap: [candidate array][pin]
+  the run below the array exists          the aim has nothing to land in
+```
 
-The exploit follows the same four checks for each object:
+The pin wave is small: three workers (commit, canary, release). W9 opens the
+pin, reads the counters inside the span of the canary's in-flight request,
+then frees the reservation group. Later waves reuse the same handle and
+allow 192 bytes of counter jitter.
 
-1. **Confirm the snapshot and object range.** Reread the full object, check that it still matches discovery, reject overlapping ranges, and skip the write if the PID is already `1`.
-2. **Retarget the data entry.** Add the PID offset to the object address, point the descriptor there, and read the pointer back.
-3. **Write PID `1`.** Send the little-endian 64-bit value through the data entry.
-4. **Verify the whole object.** Reread it and accept the write only if the PID is `1` and every other byte matches the expected snapshot.
+---
 
-After all three writes, reread all three objects. **Each PID must be `1`, and every other byte must still match.**
+### The reservations: 59 objects per wave
 
-### Test User access and expose the session
+The copy buffer has to land in the free run below the descriptor array, at
+the distance the aim says. Every wave prepares that run the same way.
 
-To test the promoted identity, the exploit calls `OpenContentStorageFileSystem(User=1)` (command `110`). The reply must contain exactly one filesystem object. It clones that object and lists `/`. **The open passes the `CanMountContentStorage` permission check, and listing `/` proves the returned filesystem works.** ([Switchbrew documents command 110 and its permission mapping](https://switchbrew.org/wiki/Filesystem_services#Permissions).)
+```
+  ① Before the wave: 59 reservations are alive
 
-After both checks pass, the exploit assigns the domain session to **`globalThis.fspSrv`**. The value contains the session handle and root object ID. Later payloads share the loader's JavaScript context and use it for more `fsp-srv` commands. The temporary User filesystem handle and domain object close. The promoted session stays open. The follow-up is in [examples/user-storage.mjs](examples/user-storage.mjs).
+  ┌──────┬──────┬─ ─ ─ ─┬──────┐   ┌───────────────────┐
+  │  r0  │  r1  │       │  r58 │   │  descriptor array │
+  │ 0xD0 │ 0xD0 │       │ 0xD0 │   │  (kept alive)     │
+  └──────┴──────┴─ ─ ─ ─┴──────┘   └───────────────────┘
 
-> [!NOTE]
-> **A PID readback proves the write landed, not that the session can use the permission.** Opening User content storage and listing `/` prove `fsp-srv` accepts the promoted identity. The exploit publishes `globalThis.fspSrv` only after both checks pass.
+
+  ② During the wave: W9 closes the group, one CloseObject
+
+  ┌─────────────────────────────────────┐   ┌───────────────────┐
+  │░░░░░░░░░░░░░ free run ░░░░░░░░░░░░░░│   │  descriptor array │
+  │░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░│   │  stays put        │
+  └─────────────────────────────────────┘   └───────────────────┘
+
+
+  ③ The guards carve chunks, the trigger's buffer lands in the run
+
+  ┌─────────────────────────────────────┐   ┌───────────────────┐
+  │▓▓▓▓▓▓▓▓ guards + buffer ▓▓▓▓▓▓▓▓▓▓▓▓│   │  descriptor array │
+  │         aim bytes still free        │ ← │██ header lands ██ │
+  └─────────────────────────────────────┘   └───────────────────┘
+```
+
+Before the wave, the main thread opens a fresh domain session and fills it
+with 59 objects (cmd 1200), each costing `0xD0` (208) bytes on `fsp-srv`'s
+heap. During the wave, W9 frees all 59 with one CloseObject on the group's
+owner. The release leaves the free run below the array; the guards then
+carve their `0x330` chunks from it, and the trigger's buffer takes the next
+free chunk at the aim's distance.
+
+Heap counters (cmd 1009) watch the group's cost, `59 × 0xD0 = 0x2FF0`
+bytes. A bad group is closed and retried with a fresh domain session. One
+measured detail keeps the model honest: the 59 objects are served from
+free `0xD0` chunks that already exist, so the release mostly returns
+chunks to the class free lists, and the run's exact page count is not
+known in advance. That is why the aim is a ladder rather than a constant:
+the wave probes for the run size instead of assuming it.
+
+The reservations exist only to shape the heap. They are separate IPC
+objects the main thread creates before the wave, and one worker (W9)
+frees during it.
+
+---
+
+### Why the path needs fragments
+
+Each IPC message carries one path piece of `0x800` bytes, and the
+normalizer bug only fires on a path assembled from several messages: a
+path that fits in one message never reaches the copy at all. The payload
+is padded to whole pieces, so every wave of a rung sends the same
+messages. At the production rung (`0x1670`), three pieces carry it:
+
+```
+  ┌───────────┬────────┬─────────────────┬──────────────────────────────────┐
+  │  Message  │ Worker │    Content      │  Covers path offset              │
+  ├───────────┼────────┼─────────────────┼──────────────────────────────────┤
+  │  cmd 1002 │  W2    │  piece 1        │  0x0800 .. 0x0FFF   (filler)     │
+  │  cmd 1002 │  W3    │  piece 2        │  0x1000 .. 0x17FF   (marker!)    │
+  │  cmd 7    │  W12   │  trigger head   │  0x0000 .. 0x07FF   (/..\ + fill)│
+  └───────────┴────────┴─────────────────┴──────────────────────────────────┘
+```
+
+The trigger (W12) carries the first piece, which starts with `/..\`. The
+piece workers deliver the rest. Only the last piece contains the alias
+header at the aim; everything before it is `0x42` filler. The lower rung
+(`0x670`) needs two pieces, the top rung (`0x2670`) five.
+
+```
+  Path assembled in fsp-srv (production rung):
+
+  piece 0 (trigger)   piece 1 (W2)      piece 2 (W3)
+  ┌──────────────────┬─────────────────┬─────────────────────┐
+  │/..\BBBBBBBBBBBBB │ BBBBBBBBBBBBBBB │ BBBB██BBBBBBBBBNUL  │
+  │      0x800       │     0x800       │      0x800          │
+  └──────────────────┴─────────────────┴─────────────────────┘
+  0x0000                              0x1670 ▲
+                                      alias  │
+                                      header │
+```
+
+---
+
+### The wave: one timed run of the arrangement
+
+A wave is a single attempt to land the buffer in the free run. Each wave
+creates a fresh run, fires the race, and checks the result. The exploit
+runs multiple waves to install the full alias.
+
+#### Dispatch order
+
+`fsp-srv` serves several requests at once. Each request runs on a server
+thread, and the shared paths are serialised inside the service by the
+allocator lock, the slot table lock and the per-accessor mutexes. The exploit
+controls two things: the order in which the requests are received, and which
+of them are still pending when the trigger runs. The worker delays stagger
+the sends:
+
+```
+  fsp-srv dispatch order during a wave
+  ┌────────────────────────────────────────────────────────────────┐
+  │                                                                │
+  │  ┌─────────────────────────────────────────────────────────┐   │
+  │  │  W0: commit (7 MiB dirty write)                         │   │
+  │  │  Blocks the server for ~3 ms. While this processes,     │   │
+  │  │  all other workers queue their messages behind it.      │   │
+  │  └────────────────────────┬────────────────────────────────┘   │
+  │                           ▼                                    │
+  │  ┌─────────────────────────────────────────────────────────┐   │
+  │  │  W1: bottleneck (IStorage::Read 64 KiB)                 │   │
+  │  │  W2-W3: path pieces (cmd 1002)                          │   │
+  │  │  W6: canary (GetEntryType, 1440-char path)              │   │
+  │  │                                                         │   │
+  │  │  Dispatched first. The reassembly buffer for the full   │   │
+  │  │  path is allocated HERE, before the run exists.         │   │
+  │  └────────────────────────┬────────────────────────────────┘   │
+  │                           ▼                                    │
+  │  ┌─────────────────────────────────────────────────────────┐   │
+  │  │  W9: pin probe + release                                │   │
+  │  │  CloseObject on the 59-reservation group.               │   │
+  │  │  Creates the free run below the array.                  │   │
+  │  └────────────────────────┬────────────────────────────────┘   │
+  │                           ▼                                    │
+  │  ┌─────────────────────────────────────────────────────────┐   │
+  │  │  W7, W8, W10, W11: guards (RenameFile, two paths each)  │   │
+  │  │  Hold two 0x330 chunks each: the dose that sets the aim.│   │
+  │  └────────────────────────┬────────────────────────────────┘   │
+  │                           ▼                                    │
+  │  ┌─────────────────────────────────────────────────────────┐   │
+  │  │  W12: trigger (GetEntryType with /..\ path)             │   │
+  │  │  Normalizer allocates the copy buffer in the run.       │   │
+  │  │  Buffer overflows into the descriptor array.            │   │
+  │  └─────────────────────────────────────────────────────────┘   │
+  │                                                                │
+  └────────────────────────────────────────────────────────────────┘
+```
+
+The delays determine queue position, not wall-clock precision. Only
+allocations dispatched after the release (guards, trigger) can land in the
+run. Piece and bottleneck allocations happen before the run exists and
+cannot consume it.
+
+#### Worker roles
+
+All workers run on the same pinned CPU core. Each worker gets one
+priority (`base + index`, the trigger last), so a runnable worker always
+queues behind the ones before it. The delays stagger the sends so several
+requests are inside `fsp-srv` at once; without that overlap there is no
+race to win.
+
+```
+  ┌────────┬───────────────────┬─────────────────────────────────────────────┐
+  │ Worker │ Role              │ What it does                                │
+  ├────────┼───────────────────┼─────────────────────────────────────────────┤
+  │ W0     │ commit            │ 7 MiB dirty write, blocks fsp-srv ~3 ms     │
+  │ W1     │ bottleneck        │ IStorage::Read 64 KiB, temporal gate        │
+  │ W2-W3  │ path pieces       │ cmd 1002, the pieces at this rung           │
+  │ W4-W5  │ path pieces       │ extra pieces, top rung only                 │
+  │ W6     │ canary            │ GetEntryType on a 1440-char path            │
+  │ W7-W8  │ guards            │ RenameFile, two 0x300 paths each            │
+  │ W9     │ pin and release   │ pin probe + free the 59 reservations        │
+  │ W10-11 │ guards            │ RenameFile; W11 signals the trigger         │
+  │ W12    │ trigger           │ GetEntryType with the /..\  overflow path   │
+  └────────┴───────────────────┴─────────────────────────────────────────────┘
+```
+
+The production rung launches 11 of the 13 slots (W4 and W5 idle); the top
+rung launches all 13.
+
+W12 does not use a simple delay. It waits for W9's group release, then for
+the last guard's signal, then sleeps the trigger delay, which is settled
+at zero: the priorities already fix the order, and a later trigger only
+costs window. The margin gate then requires W1 to still be pending at
+least 300 microseconds after the last guard has sent; that overlap is the
+proof the server is still busy when the trigger fires.
+
+A wave's long-path request must fail with a specific FS error:
+`0x2eec02` (description 6006) on copy waves, `0x2eea02` (6005) on pin
+waves. That error is the overflow path answering; any other result means
+the request never took the bug's branch.
+
+All timing constants are in [src/core/config.mjs](src/core/config.mjs).
+
+---
+
+### The copy process: 7 waves for 18 bytes
+
+The alias header is 18 bytes and contains 7 NUL (`0x00`) bytes. The
+normalizer stops copying at the first NUL of the path: the copy writes
+everything up to that NUL and includes it. One wave can therefore install
+exactly one zero byte, the one its terminator lands on, and the header
+costs one wave per zero.
+
+```
+  Alias header (18 bytes):
+
+  byte:   00  00  40  01  00  00  00  00  41  41  41  41  41  41  41  41  01  00
+  index:   0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15  16  17
+          ^^  ^^          ^^  ^^  ^^  ^^                                    ^^
+```
+
+The first 8 bytes are the alias read offset, `0x1400000`, little-endian.
+The next 8 are filler (`0x41`): the entry's range field, whose value the
+readback only has to recognize. Byte 16 is the data flag (`1`). Byte 17 is
+the trailing NUL that leaves the entry clean.
+
+Why `0x1400000`: the cache lookup compares the read offset against the
+entry's key, so the offset must be aligned to the `0x4000` block size,
+land in bucket 0 (`(offset >> 14) % 10 === 0`), and leave room for the
+2 MiB read behind it inside the storage. Offsets that miss the alignment
+never hit the rewritten entry.
+
+Each step's path carries the whole prefix up to the zero it installs, so
+the steps run longest first: a later step rewrites the shared prefix,
+installs one more zero near the front, and leaves the tail behind it
+untouched. The zeros not yet installed travel as `0x42` placeholders.
+
+```
+  ┌──────┬────────────────────────────────────────────────────┬──────────┐
+  │ Step │ Payload at the aim (0x42 = placeholder)            │ Installs │
+  ├──────┼────────────────────────────────────────────────────┼──────────┤
+  │   1  │ 42 42 40 01 42 42 42 42 41 41 41 41 41 41 41 41    │ NUL 17   │
+  │      │ 01 00                                              │          │
+  │   2  │ 42 42 40 01 42 42 42 00                            │ NUL 7    │
+  │   3  │ 42 42 40 01 42 42 00                               │ NUL 6    │
+  │   4  │ 42 42 40 01 42 00                                  │ NUL 5    │
+  │   5  │ 42 42 40 01 00                                     │ NUL 4    │
+  │   6  │ 42 00                                              │ NUL 1    │
+  │   7  │ 00                                                 │ NUL 0    │
+  └──────┴────────────────────────────────────────────────────┴──────────┘
+```
+
+The first 8 bytes of the entry evolve; the tail behind them is final
+after step 1:
+
+```
+  After step 1 : 42 42 40 01 42 42 42 42
+  After step 2 : 42 42 40 01 42 42 42 00
+  After step 3 : 42 42 40 01 42 42 00 00
+  After step 4 : 42 42 40 01 42 00 00 00
+  After step 5 : 42 42 40 01 00 00 00 00
+  After step 6 : 42 00 40 01 00 00 00 00
+  After step 7 : 00 00 40 01 00 00 00 00    the alias header, complete
+
+  Final entry  : 00 00 40 01 00 00 00 00 41 41 41 41 41 41 41 41 01 00
+```
+
+The array keeps the partial header between waves: the candidate's handle
+stays open, and nothing else writes the entry between attempts.
+
+Each step gets up to 5 wave attempts. A step passes only when the wave
+qualifies (worker overlap, timing, heap counters) and the path-integrity
+checks find no unexpected changes.
+
+---
+
+### The full sequence
+
+```
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │                                                                     │
+  │  PIN WAVE                                                           │
+  │  ───────────────────────────────────────────────────────────────    │
+  │  main thread  → create 59 reservations                              │
+  │  wave fires   → W9 opens the pin, reads counters, frees the 59      │
+  │  verify       → pin cost reads back (6,960 on this build);          │
+  │                 the cost is learned, then locked                    │
+  │  result       → pin handle saved for all future waves               │
+  │                                                                     │
+  ├─────────────────────────────────────────────────────────────────────┤
+  │                                                                     │
+  │  OPEN CANDIDATE                                                     │
+  │  ───────────────────────────────────────────────────────────────    │
+  │  OpenContentStorage for the target content                          │
+  │  the candidate's array lands above the pin's pages                  │
+  │  prime slots 1-9 with reads; slot 0 keeps the offset-0 block        │
+  │                                                                     │
+  ├─────────────────────────────────────────────────────────────────────┤
+  │                                                                     │
+  │  COPY WAVES (x7)                                                    │
+  │  ───────────────────────────────────────────────────────────────    │
+  │  for each of 7 steps:                                               │
+  │      main thread  → create 59 NEW reservations                      │
+  │      wave fires   → W9 frees 59 → free run below the array          │
+  │                   → W2-W3 deliver the path pieces                   │
+  │                   → guards hold their 0x330 chunks (the dose)       │
+  │                   → W12 trigger fires → buffer lands in the run     │
+  │                   → path bytes overflow into the descriptor array   │
+  │                   → normalizer copies up to the step's NUL          │
+  │      readback   → hit: rung holds, step confirmed                   │
+  │                   short: retry; two shorts climb to next rung       │
+  │                   cross: stop the run, the array may be damaged     │
+  │      if success   → next step                                       │
+  │                                                                     │
+  ├─────────────────────────────────────────────────────────────────────┤
+  │                                                                     │
+  │  ALIAS READBACK                                                     │
+  │  ───────────────────────────────────────────────────────────────    │
+  │  read 2 MiB at offset 0x1400000                                     │
+  │  first bytes must match values primed at offset 0                   │
+  │  if match → alias confirmed, discovery begins                       │
+  │                                                                     │
+  ├─────────────────────────────────────────────────────────────────────┤
+  │                                                                     │
+  │  RETAINED ENDPOINT                                                  │
+  │  ───────────────────────────────────────────────────────────────    │
+  │  two cache entries: control at 0, data at 0x4000                    │
+  │  retarget the pointer to reach any address in fsp-srv               │
+  │  stop the owner's cache loop (iteration count 10 → 0)               │
+  │                                                                     │
+  ├─────────────────────────────────────────────────────────────────────┤
+  │                                                                     │
+  │  PROMOTE                                                            │
+  │  ───────────────────────────────────────────────────────────────    │
+  │  write PID 1 in root, NCA backend, save backend                     │
+  │  verify every byte, test OpenContentStorageFileSystem(User)         │
+  │  expose the session as globalThis.fspSrv                            │
+  │                                                                     │
+  └─────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+### What is deterministic vs. what is not
+
+```
+  ┌──────────────────────────────────┬────────┬──────────────────────────┐
+  │ Aspect                           │ Determ │ Why                      │
+  ├──────────────────────────────────┼────────┼──────────────────────────┤
+  │ Aim for a measured run           │  YES   │ Page formula: run size   │
+  │                                  │        │ minus the guard dose     │
+  ├──────────────────────────────────┼────────┼──────────────────────────┤
+  │ Alias header content             │  YES   │ Fixed bytes for the      │
+  │                                  │        │ target cache entry       │
+  ├──────────────────────────────────┼────────┼──────────────────────────┤
+  │ Server message ordering          │  YES   │ One pinned core, one     │
+  │                                  │        │ priority per worker, the │
+  │                                  │        │ commit blocks first      │
+  ├──────────────────────────────────┼────────┼──────────────────────────┤
+  │ Allocation order (pin            │  YES   │ Enforced by code         │
+  │ before candidate)                │        │ sequence                 │
+  ├──────────────────────────────────┼────────┼──────────────────────────┤
+  │ Run size below the array         │   NO   │ Drifts between attempts; │
+  │                                  │        │ the ladder probes for it │
+  ├──────────────────────────────────┼────────┼──────────────────────────┤
+  │ Path buffer landing in the run   │   NO   │ Depends on heap state    │
+  │                                  │        │ during the race          │
+  ├──────────────────────────────────┼────────┼──────────────────────────┤
+  │ Run integrity (no intruder)      │   NO   │ Another process could    │
+  │                                  │        │ allocate in the run      │
+  └──────────────────────────────────┴────────┴──────────────────────────┘
+```
+
+The ~75% success rate per wave reflects the probabilistic factors. The
+deterministic parts never fail.
+
+---
+
+### When a wave fails
+
+A failed wave means the buffer landed at the wrong address. The alias header
+bytes wrote into an unknown heap location instead of the descriptor array.
+
+```
+  Successful wave:                      Failed wave:
+
+  ┌──────────────────┬──────────┐       ┌──────────────────┬──────────┐
+  │                  │          │       │                  │          │
+  │   path buffer    │  desc    │       │   path buffer    │  desc    │
+  │   in the run     │  array   │       │   (elsewhere)    │  array   │
+  │                  │          │       │                  │          │
+  │   filler......   │  HEADER  │       │   header bytes   │ (intact) │
+  │   ...............│  writes  │       │   land in some   │          │
+  │                  │  here    │       │   other heap     │          │
+  └──────────────────┴──────────┘       └──────────────────┴──────────┘
+```
+
+A miss could hit free memory (no damage), inert data (no visible effect), or
+live object metadata (could crash `fsp-srv` later). The risk accumulates
+with retries. [BRICK_RISKS.md](BRICK_RISKS.md) lists the failure states and
+when to hard reboot.
+
+The exploit detects damage with post-wave checks:
+
+```
+  ┌──────────────────────────────────────────────────────────────────┐
+  │  Post-wave safety checks                                         │
+  ├──────────────────────────────────────────────────────────────────┤
+  │  1. Canary (W6)       GetEntryType still responds correctly      │
+  │  2. Path integrity    tracked FS paths still resolve             │
+  │  3. Counter check     heap counters are still coherent           │
+  │  4. Safety verdict    if checks fail, evaluate restart safety    │
+  └──────────────────────────────────────────────────────────────────┘
+```
+
+A canary that changed its answer means the wave landed deeper than the aim:
+the run stops instead of climbing the ladder.
+
+W12 also has abort guards. Before sending the trigger, it checks whether W1
+already finished and whether the completion flags are set. If the race is
+already lost, the trigger reduces the copy length to zero. This prevents the
+overflow on some detected-bad waves.
+
+---
+
+### Finding the target objects
+
+After the alias is confirmed, the exploit reads 2 MiB at offset `0x1400000`.
+The first bytes match what was primed at offset `0`. The rest is `fsp-srv`
+heap memory, visible through the aliased cache entry.
+
+```
+  IStorage::Read at 0x1400000 (2 MiB)
+  ┌──────────────────────────────────────────────────────────────────────┐
+  │                                                                      │
+  │  ┌────────────────┐  ┌────────────────────────────────────────────┐  │
+  │  │ 16 KiB block   │  │                                            │  │
+  │  │ = known bytes  │  │  heap memory beyond the cache block        │  │
+  │  │ from offset 0  │  │  (allocator links, cache entries,          │  │
+  │  │ (confirms the  │  │   FS objects, domain wrappers...)          │  │
+  │  │  alias works)  │  │                                            │  │
+  │  └────────────────┘  └────────────────────────────────────────────┘  │
+  │                                                                      │
+  └──────────────────────────────────────────────────────────────────────┘
+```
+
+#### Releasing cache entries to find pointers
+
+The exploit opens up to 8 extra content storages and primes each with reads
+to populate their cache entries. Those entries now live on the heap, visible
+through the alias.
+
+```
+  Step 1: open 8 storages, prime them → 8 cache arrays appear in the view
+  Step 2: capture a 2 MiB baseline snapshot
+
+  Step 3: close storage #3, read the view again, compare
+
+  Baseline                          After closing #3
+  ┌────────────────────────────┐    ┌────────────────────────────┐
+  │ ....████████████....       │    │ ....░░░░░░░░░░░░....       │
+  │     ▲                      │    │     ▲                      │
+  │     storage #3's           │    │     freed, bytes changed   │
+  │     cache entries          │    │                            │
+  └────────────────────────────┘    └────────────────────────────┘
+
+  Changed bytes → pointer candidate for storage #3's cache structure
+```
+
+Each close frees one storage's cache data. The 16 KiB blocks that change
+point to that storage's cache entries or owner. The exploit repeats this for
+each of the 8 storages to collect multiple candidates.
+
+#### Qualifying addresses
+
+A changed link is only a lead. For each candidate, the exploit checks:
+
+- The pointer sits in the expected cache-header field
+- Cache buckets repeat at `0x28000` intervals
+- Allocator links are stable and point back to each other
+- A metadata page read twice through the alias returns the same layout
+- A normal storage read at the same offset returns different bytes (confirms
+  the view is heap memory, not file content)
+
+#### Root object and backends
+
+The exploit reads a `0x4D8000` window in 31 chunks and searches for domain
+wrappers, the cache array, and its owner. A fresh domain session provides a
+root object ID. The exploit checks the domain table, then looks up the ID.
+
+```
+  Root filesystem object
+  ┌────────────────────────────────────────────────────────────┐
+  │                                                            │
+  │  domain wrapper → session object ID                        │
+  │                                                            │
+  │  +0x30: PID field (currently = game PID)                   │
+  │                                                            │
+  │  ───────────► NCA backend            ───────────► Save     │
+  │               ┌──────────────┐        backend              │
+  │               │ +0x20: PID   │        ┌──────────────┐     │
+  │               └──────────────┘        │ +0x28: PID   │     │
+  │                                       └──────────────┘     │
+  └────────────────────────────────────────────────────────────┘
+```
+
+The exploit verifies the root by cloning it three times and checking that the
+reference count rises by exactly three. It then closes the clones and
+confirms the count returns to its original value. That increase and exact
+restoration confirm a live object and a correct reference-count field.
+
+From the root, the exploit follows pointers to the NCA (Nintendo Content
+Archive) and save backends. Each object's layout, links, and PID field are
+checked with stable rereads.
+
+---
+
+### The retained endpoint
+
+Discovery finds the objects. Promoting them requires exact reads and writes
+at their heap addresses. The exploit builds a **retained endpoint** through
+two cache entries in the candidate storage's array.
+
+#### Control and data entries
+
+```
+  Candidate storage's cache array
+  ┌───────────────────────────────────────────────────────────────┐
+  │                                                               │
+  │  entry at offset 0          entry at offset 0x4000            │
+  │  (CONTROL)                  (DATA)                            │
+  │  ┌───────────────────┐      ┌───────────────────┐             │
+  │  │                   │      │                   │             │
+  │  │  descriptor that  │      │  points to the    │             │
+  │  │  says what the    ├─────►│  selected fsp-srv │             │
+  │  │  data entry       │      │  memory address   │             │
+  │  │  points to        │      │                   │             │
+  │  └───────────────────┘      └─────────┬─────────┘             │
+  │                                       │                       │
+  └───────────────────────────────────────│───────────────────────┘
+                                          │
+                               IStorage   │  Read / Write
+                               at 0x4000  │
+                                          ▼
+                               ┌─────────────────────┐
+                               │  target object in   │
+                               │  fsp-srv memory     │
+                               │  (root, NCA, save)  │
+                               └─────────────────────┘
+```
+
+A write to the control entry changes the pointer. An `IStorage::Read` or
+`IStorage::Write` at offset `0x4000` transfers bytes through the data entry.
+Each request transfers at most 16 KiB.
+
+Before using the endpoint, the exploit tests both directions on scratch bytes:
+read a known marker, write a second marker, verify the change through the
+control entry, then restore the original bytes.
+
+#### Stopping the cache owner loop
+
+`fsp-srv` runs a background loop that processes cache entries. This loop could
+invalidate the synthetic descriptors during a transfer. The exploit sets the
+owner's iteration count from 10 to 0 and verifies that the other fields stay
+unchanged. It repeats the scratch test after the loop stops.
+
+---
+
+### PID promotion
+
+The exploit writes PID `1` into three objects: the root filesystem object, the
+NCA backend, and the save backend. Each has its own PID field that `fsp-srv`
+checks for filesystem permissions.
+
+#### Write and verify each object
+
+For each object, the exploit follows the same four checks:
+
+```
+  ┌──────────────────────────────────────────────────────────────────┐
+  │                                                                  │
+  │  1. CONFIRM      Reread the full object. Check it still matches  │
+  │                  discovery. Reject overlapping ranges. Skip the  │
+  │                  write if the PID is already 1.                  │
+  │                                                                  │
+  │  2. RETARGET     Point the data entry's descriptor to the PID    │
+  │                  field address. Read the pointer back.           │
+  │                                                                  │
+  │  3. WRITE        Send PID 1 (little-endian 64-bit) through the   │
+  │                  data entry.                                     │
+  │                                                                  │
+  │  4. VERIFY       Reread the whole object. Accept only if the     │
+  │                  PID is 1 and every other byte matches.          │
+  │                                                                  │
+  └──────────────────────────────────────────────────────────────────┘
+```
+
+After all three writes, the exploit rereads all three objects. Every PID must
+be `1`, and every other byte must still match the expected snapshot.
+
+```
+  Root filesystem object     NCA backend          Save backend
+  ┌────────────────────┐     ┌────────────────┐   ┌────────────────┐
+  │  ...               │     │  ...           │   │  ...           │
+  │  +0x30: 1          │     │  +0x20: 1      │   │  +0x28: 1      │
+  │  ...               │     │  ...           │   │  ...           │
+  └────────────────────┘     └────────────────┘   └────────────────┘
+```
+
+#### Prove access
+
+A PID readback proves the write landed, not that the session can use the
+permissions. The exploit tests the promoted identity with two checks:
+
+1. `OpenContentStorageFileSystem(User=1)` (command 110). The reply must
+   contain exactly one filesystem object.
+2. Clone that object and list `/`. The listing must succeed.
+
+Both checks pass: the exploit assigns the domain session to
+**`globalThis.fspSrv`**. The temporary User handle closes. The promoted
+session stays open for follow-up payloads.

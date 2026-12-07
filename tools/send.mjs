@@ -11,7 +11,7 @@ import net from "node:net";
 import {closeSync, mkdirSync, openSync, writeSync} from "node:fs";
 import path from "node:path";
 import {StringDecoder} from "node:string_decoder";
-import {buildPayload, DEFAULT_ENTRY, ROOT} from "./bundle.mjs";
+import {buildPayload, DEFAULT_ENTRY, normalizeRelayHost, normalizeRelayPort, ROOT} from "./bundle.mjs";
 
 const TIMEOUT_MS = 240_000;
 
@@ -149,13 +149,15 @@ function send(host, port, code, logFileDescriptor = null) {
 }
 
 function usage() {
-    return "Usage: npm run send -- [--save-logs] [--entry <file>] <console-ip> [port] [entry]";
+    return "Usage: npm run send -- [--save-logs] [--relay <pc-ip>] [--relay-port <port>] [--entry <file>] <console-ip> [port] [entry]";
 }
 
 function parseArgs(args) {
     let entry = DEFAULT_ENTRY;
     let entryOptionProvided = false;
     let saveLogs = false;
+    let relayHost = "";
+    let relayPort = 0;
     const positional = [];
 
     for (let index = 0; index < args.length; index++) {
@@ -163,6 +165,28 @@ function parseArgs(args) {
 
         if (arg === "--save-logs") {
             saveLogs = true;
+            continue;
+        }
+
+        if (arg === "--relay") {
+            const value = args[++index];
+
+            if (!value) {
+                throw new Error("Missing value for --relay: the IPv4 address of this machine");
+            }
+
+            relayHost = normalizeRelayHost(value);
+            continue;
+        }
+
+        if (arg === "--relay-port") {
+            const value = args[++index];
+
+            if (!value) {
+                throw new Error("Missing value for --relay-port");
+            }
+
+            relayPort = normalizeRelayPort(value);
             continue;
         }
 
@@ -227,7 +251,7 @@ function parseArgs(args) {
         entry = path.resolve(positionalEntry);
     }
 
-    return {entry, host, port, saveLogs};
+    return {entry, host, port, saveLogs, relayHost, relayPort};
 }
 
 let options;
@@ -239,8 +263,9 @@ try {
     process.exit(1);
 }
 
-const {entry, host, port, saveLogs} = options;
-const built = await buildPayload({entry});
+const {entry, host, port, saveLogs, relayHost, relayPort} = options;
+const built = await buildPayload({entry, forceVerbose: saveLogs || relayHost !== "",
+    relayHost: relayHost, relayPort: relayPort});
 console.log(`-- sending ${path.relative(ROOT, entry)} to ${host}:${port} ` +
     `(${built.bytes} bytes) --`
 );

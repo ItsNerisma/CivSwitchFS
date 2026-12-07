@@ -29,16 +29,22 @@ import {
 } from "./metadata-discovery.mjs";
 
 import {
+    findCacheAliasPrefix,
+    firstDigestMismatch
+} from "./alias-probe.mjs";
+
+import {
+    captureReadbackBaselines,
     inspectCandidateCacheAlias,
+    inspectStorageAliasCrossRead,
     installAddressHeader,
     qualifyCacheBucketPeriod
 } from "./cache.mjs";
 
 import {
     buildPlans,
-    configureProfile,
+    rolesForWave,
     configurePayload,
-    writeIntoPayload,
     checkPathPairQuiet,
     captureRenameInputState,
     queryCanaryHealth,
@@ -81,13 +87,16 @@ export function createFspIdentityHelpers(options = {}) {
         hasByteDifferentFast,
         scanPointerWords,
         cleanup,
+        captureReadbackBaselines,
         inspectCandidateCacheAlias,
+        inspectStorageAliasCrossRead,
+        findCacheAliasPrefix,
+        firstDigestMismatch,
         installAddressHeader,
         qualifyCacheBucketPeriod,
         buildPlans,
-        configureProfile,
+        rolesForWave,
         configurePayload,
-        writeIntoPayload,
         checkPathPairQuiet,
         captureRenameInputState,
         queryCanaryHealth,

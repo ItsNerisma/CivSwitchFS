@@ -1,4 +1,5 @@
 import coreRuntime from "../runtime.mjs";
+import {DEFAULT_TRIGGER_DELAY_NS, describeDose, learnPinCost} from "../config.mjs";
 
 const {
     FRAME_SENTINEL,
@@ -33,6 +34,52 @@ const {
 
 // ----- Wave planning and configuration -----
 
+/** Check that marker content and its terminator fit in the payload fragments. */
+function isValidMarkerRange(markerOffset, contentLength, trailingBytes, payloadLimit) {
+    if (!Number.isSafeInteger(markerOffset) || !Number.isSafeInteger(contentLength) ||
+        !Number.isSafeInteger(trailingBytes) || !Number.isSafeInteger(payloadLimit)) {
+        return false;
+    }
+
+    if (markerOffset < 4 || contentLength < 0 || trailingBytes < 0 || payloadLimit < 0) {
+        return false;
+    }
+
+    const payloadEnd = markerOffset + contentLength + trailingBytes;
+    return Number.isSafeInteger(payloadEnd) && payloadEnd <= payloadLimit;
+}
+
+/**
+ * Roles a wave launches, in priority order: index 0 gets the highest priority.
+ *
+ * The candidate-read slot is only added when a wave asks for it, and it is inserted just
+ * before the trigger rather than appended, so the trigger stays last and keeps the lowest
+ * priority of the wave. Every other role keeps its index. Only the trigger moves, from the
+ * last position of the production list to the last position of the extended one, which
+ * costs it one priority step and no consumer reads that absolute value.
+ */
+export function rolesForWave(config, includeCandidateRead) {
+    var base = config.workerRoles.slice();
+
+    if (!includeCandidateRead) {
+        return base;
+    }
+
+    var role = config.CANDIDATE_READ_ROLE;
+
+    if (base.indexOf(role) >= 0) {
+        return base;
+    }
+
+    var triggerAt = base.indexOf(12);
+
+    if (triggerAt < 0) {
+        return base.concat([role]);
+    }
+
+    return base.slice(0, triggerAt).concat([role], base.slice(triggerAt));
+}
+
 /** Build one worker plan per role: the packet, the handle and the frame steps it sends. */
 export function buildPlans(input) {
     const config = input.config;
@@ -44,41 +91,77 @@ export function buildPlans(input) {
     const roleHandles = input.roleHandles;
     const rootSession = input.rootSession;
     const triggerBuf = input.triggerBuf;
+    /* SLEEP takes nanoseconds, and an unusable entry keeps the calibrated 400 µs. */
+    const triggerDelayNs = Number.isSafeInteger(config.TRIGGER_DELAY_NS) && config.TRIGGER_DELAY_NS >= 0
+        ? config.TRIGGER_DELAY_NS : DEFAULT_TRIGGER_DELAY_NS;
     var plans = [];
 
+    var candidateReadRole = config.CANDIDATE_READ_IN_WAVE === true
+        ? config.CANDIDATE_READ_ROLE : -1;
+    /*
+     * The guard list owns the dose, so the step lists read it instead of naming slots. The last
+     * entry is the one that raises the guard gate: it has the largest delay, so every other
+     * guard has queued its rename by the time the trigger is released.
+     */
+    var guardRoles = Array.isArray(config.GUARD_ROLES) ? config.GUARD_ROLES : [10, 11];
+    var guardDelays = Array.isArray(config.guardDelays) ? config.guardDelays : [150000, 300000];
+    var lastGuardRole = guardRoles[guardRoles.length - 1];
+
     for (var i = 0; i < 13; i++) {
-        if (config.workerRoles.indexOf(i) < 0) {
+        /*
+         * The candidate-read slot keeps a real plan even though it is absent from
+         * workerRoles: the frame has to carry its WAIT, SLEEP and SEND steps so the wave that
+         * does launch it can find its send index and patch its handle.
+         */
+        if (config.workerRoles.indexOf(i) < 0 && i !== candidateReadRole) {
             plans.push([SLEEP(0)]);
             continue;
         }
 
         var steps = [WAIT(gates.masterGate)];
 
+        var guardIndex = guardRoles.indexOf(i);
+
         /*
-         * Active roles W0-W6 and W9 use roleDelays to create server-side overlap.
-         * When several workers are runnable on the shared core, priority determines
-         * which gets CPU time first. The delays give Commit and Read a head start so
-         * they can still be in flight when the guards and trigger run.
+         * The candidate read waits for the same two gates as the trigger: the group release
+         * that frees the reservation hole, then the guard signal that proves the guards have
+         * taken their chunks. Only its delay separates it from the trigger.
          */
-        if (i < 10) {
+        if (i === candidateReadRole) {
+            steps.push(WAIT(gates.groupReleasedGate));
+            steps.push(WAIT(gates.guardLaunchedGate));
+            steps.push(SLEEP(Number.isSafeInteger(config.CANDIDATE_READ_DELAY_NS) &&
+                config.CANDIDATE_READ_DELAY_NS >= 0 ? config.CANDIDATE_READ_DELAY_NS : 0));
+        } else if (guardIndex >= 0) {
+            /*
+             * A guard waits for the release that frees the reservation hole, then sleeps its
+             * own delay. That delay is the guard's position in the dose: it spaces the renames
+             * so each one is inside the module's handler, with its two path buffers live,
+             * before the trigger asks for its own.
+             */
+            steps.push(WAIT(gates.groupReleasedGate));
+            steps.push(SLEEP(guardDelays[guardIndex]));
+        } else if (i < 10) {
+            /*
+             * Active roles W0-W6 use roleDelays to create server-side overlap.
+             * When several workers are runnable on the shared core, priority determines
+             * which gets CPU time first. The delays give Commit and Read a head start so
+             * they can still be in flight when the guards and trigger run.
+             */
             steps.push(SLEEP(config.roleDelays[i]));
         }
 
-        // W10-W11 (guards): wait for release, then apply their configured delays.
-        if (i >= 10 && i < 12) {
-            steps.push(WAIT(gates.groupReleasedGate));
-            steps.push(SLEEP(config.guardDelays[i - 10]));
-        }
-
         /*
-         * W12 has no configured start delay. It waits for W9's release and W11's
-         * guard signal before sampling the abort flags. Its lower priority lets any
-         * higher-priority runnable worker run first on the pinned core.
+         * W12 has no start delay of its own: it waits for W9's release and W11's guard
+         * signal before sampling the abort flags, then sleeps the configured trigger delay.
+         * That sleep is the only knob that moves the trigger without moving anything else, so
+         * it is the ordering experiment's dose. Its lower priority lets any higher-priority
+         * runnable worker run first on the pinned core.
          */
         if (i === 12) {
             steps.push(WAIT(gates.groupReleasedGate));
             steps.push(WAIT(gates.guardLaunchedGate));
-            steps.push(SLEEP(400000));
+            steps.push(SLEEP(triggerDelayNs));
             steps.push(MCPY(gates.spacingDecision,
                             gates.bottleneckFinished, 4));
             steps.push(WAIT(gates.bottleneckDoneGate));
@@ -101,8 +184,13 @@ export function buildPlans(input) {
             steps.push(TICK(), SEND(prePkt, rootSession), TICK());
         }
 
-        // W11: sample bottleneck state and signal the trigger.
-        if (i === 11) {
+        /*
+         * The last guard samples the bottleneck state and raises the guard gate just before its
+         * own send. The trigger holds the lowest priority on the pinned core, so the guard
+         * queues its rename and blocks in the send before the trigger can run: the gate says
+         * "every guard has reached its request", not "every guard has finished".
+         */
+        if (i === lastGuardRole) {
             steps.push(MCPY(gates.earlyHole,
                             gates.bottleneckFinished, 4));
             steps.push(SIGNAL(gates.guardLaunchedGate));
@@ -123,7 +211,13 @@ export function buildPlans(input) {
             steps.push(SIGNAL(gates.groupReleasedGate));
         }
 
-        if (isScheduledWorker(i)) {
+        /*
+         * The candidate-read role is not a scheduled worker: the flag it would raise is the
+         * one the trigger samples for its no-abort guard, and a read that completes early
+         * would abort the copy it exists to place. Nothing reads its per-role done flag
+         * either, because it is not in workerRoles and therefore not in protectedRoles.
+         */
+        if (isScheduledWorker(i) && i !== candidateReadRole) {
             steps.push(SETB(gates.completedFlag, 1));
             steps.push(SETB(gates.roleDoneFlags + BigInt(i), 1));
         }
@@ -136,103 +230,96 @@ export function buildPlans(input) {
 
 
 
-/** Wire the profile-specific packets and buffers for the next wave. No wave runs here. */
-export function configureProfile(profile, input) {
-    const config = input.config;
-    const REQ = input.REQ;
-    const SCRATCH_DIR = input.SCRATCH_DIR;
-    const extentTotal = input.extentTotal;
-    const fragmentBufs = input.fragmentBufs;
-    const segments = input.segments;
-    const selectedDir = input.selectedDir;
-    const triggerBuf = input.triggerBuf;
-    var payload = new Array(extentTotal);
-    var positive = profile === "positive";
-    for (var i = 0; i < extentTotal; i++) {
-        payload[i] = positive ? 0x42 : 0x2F;
-    }
-    payload[extentTotal - 1] = 0;
-
-    if (positive) {
-        for (var fs = config.POSITIVE_FILL_SEGMENT; fs < 0x2340; fs += config.POSITIVE_FILL_SEGMENT + 1) {
-            payload[fs] = 0x2F;
-        }
-        writeIntoPayload(payload, selectedDir, 0x2340);
-        for (var i = 0x2340 + selectedDir.length; i < config.EXTENT_SIZE; i++) {
-            payload[i] = 0x2F;
-        }
-        writeIntoPayload(payload, "/..\\", 0);
-    } else if (profile === "extent-absent" || profile === "extent-present") {
-        writeIntoPayload(payload, SCRATCH_DIR + "/", 0);
-        for (var i = 0; i < segments.length; i++) {
-            writeIntoPayload(payload, "/" + segments[i] + "/",
-                             (i + 1) * config.SLOT_SIZE);
-        }
-        var basename = profile === "extent-absent" ? "SPAN_ABSENT" : "SPAN_MARKER";
-        writeIntoPayload(payload, basename, config.EXTENT_SIZE - basename.length);
-    } else {
-        writeIntoPayload(payload, "/../", 0);
-    }
-
-    var pieces = [];
-    for (var at = 0; at < payload.length; at += config.SLOT_SIZE) {
-        pieces.push(payload.slice(at, Math.min(at + config.SLOT_SIZE, payload.length)));
-    }
-    for (var i = 0; i < pieces[0].length; i++) {
-        write8(triggerBuf + BigInt(i), BigInt(pieces[0][i]));
-    }
-    for (var piece = 1; piece < pieces.length; piece++) {
-        for (var k = 0; k < pieces[piece].length; k++) {
-            write8(fragmentBufs[piece - 1] + BigInt(k),
-                   BigInt(pieces[piece][k]));
-        }
-        writeXDesc(REQ[piece + 1], 8, fragmentBufs[piece - 1],
-                   pieces[piece].length);
-    }
-    return {configured: true};
-}
-
 /** Lay one copy step's bytes into the trigger and fragment buffers. */
 export function configurePayload(tailBytes, input) {
     const config = input.config;
     const REQ = input.REQ;
     const fragmentBufs = input.fragmentBufs;
     const triggerBuf = input.triggerBuf;
-    var payloadLen = config.MARKER_OFFSET + tailBytes.length + 1;
+    const markerOffset = input.markerOffset;
+    const fragmentRoles = Array.isArray(config.FRAGMENT_ROLES)
+        ? config.FRAGMENT_ROLES : [2, 3, 4, 5];
+    const maximumPayloadBytes = config.SLOT_SIZE * (fragmentRoles.length + 1);
+    const fixedPayloadBytes = Number.isSafeInteger(config.PAYLOAD_BYTES) && config.PAYLOAD_BYTES > 0
+        ? config.PAYLOAD_BYTES : 0;
+
+    if (fixedPayloadBytes > 0 && fixedPayloadBytes % config.SLOT_SIZE !== 0) {
+        return {configured: false, error: "payload-bytes-not-aligned"};
+    }
+
+    if (!isValidMarkerRange(markerOffset, tailBytes.length, 1, maximumPayloadBytes)) {
+        return {configured: false, error: "marker-out-of-range"};
+    }
+
+    /*
+     * The terminator sits right after the tail, so a fixed length only adds 0x42 filler
+     * behind it. The copy stops at the NUL, so that filler never reaches the heap, and
+     * every step of every attempt sends the same number of bytes.
+     */
+    const tailEnd = markerOffset + tailBytes.length;
+    var payloadLen = fixedPayloadBytes > 0 ? Math.max(tailEnd + 1, fixedPayloadBytes) : tailEnd + 1;
+
+    if (payloadLen > maximumPayloadBytes) {
+        return {configured: false, error: "payload-bytes-too-large"};
+    }
+
     var payload = new Array(payloadLen);
     for (var i = 0; i < payloadLen; i++) {
         payload[i] = 0x42;
     }
     payload[0] = 0x2F; payload[1] = 0x2E; payload[2] = 0x2E; payload[3] = 0x5C;
     for (var i = 0; i < tailBytes.length; i++) {
-        payload[config.MARKER_OFFSET + i] = tailBytes[i];
+        payload[markerOffset + i] = tailBytes[i];
     }
-    payload[payloadLen - 1] = 0;
+    payload[tailEnd] = 0;
 
     var pieces = [];
     for (var at = 0; at < payload.length; at += config.SLOT_SIZE) {
         pieces.push(payload.slice(at, Math.min(at + config.SLOT_SIZE, payload.length)));
     }
 
+    /*
+     * The plan names its spare roles explicitly; without a plan, every path slot the pieces do
+     * not reach is a spare, which is the fixed four-role layout the production wave ships.
+     */
+    const spareRoles = Array.isArray(config.SPARE_PATH_ROLES) ? config.SPARE_PATH_ROLES
+        : fragmentRoles.slice(pieces.length - 1);
+
     for (var i = 0; i < pieces[0].length; i++) {
         write8(triggerBuf + BigInt(i), BigInt(pieces[0][i]));
     }
     for (var piece = 1; piece < pieces.length; piece++) {
+        const role = fragmentRoles[piece - 1];
+
+        if (!Number.isInteger(role)) {
+            return {configured: false, error: "payload-piece-without-role"};
+        }
+
         for (var k = 0; k < pieces[piece].length; k++) {
             write8(fragmentBufs[piece - 1] + BigInt(k),
                    BigInt(pieces[piece][k]));
         }
-        writeXDesc(REQ[piece + 1], 8, fragmentBufs[piece - 1],
+        writeXDesc(REQ[role], 8, fragmentBufs[piece - 1],
                    pieces[piece].length);
     }
-    return {configured: true};
-}
 
-/** Write a string into a buffer and return the offset just past its terminator. */
-export function writeIntoPayload(payload, text, offset) {
-    for (var i = 0; i < text.length; i++) {
-        payload[offset + i] = text.charCodeAt(i);
+    /*
+     * A path shorter than the roles that could carry it leaves those roles with nothing to
+     * carry, and their packets still hold the 0x800 descriptor written at setup. Left alone
+     * they would append stale bytes to the path, so each spare role sends a single filler
+     * byte instead: the role count and every gate stay exactly as they are. Spare roles keep
+     * their own buffer, which no path piece uses, exactly as the fixed four-role plan did.
+     */
+    for (const role of spareRoles) {
+        /* Path slots start at role 2, so the buffer index is the slot minus two. */
+        const buffer = fragmentBufs[role - 2];
+
+        if (buffer !== undefined && buffer !== null) {
+            writeXDesc(REQ[role], 8, buffer, 1);
+        }
     }
+
+    return {configured: true};
 }
 
 /**
@@ -483,7 +570,6 @@ export function analyzeWave(profile, wave, waveData, group, createPinThisWave, i
     const preSendIndex = input.preSendIndex;
     const rootSession = input.rootSession;
     const sendIndices = input.sendIndices;
-    const abortControlCanonical = input.abortControlCanonical;
     const canaryPath = input.canaryPath;
     const savedHandle = input.savedHandle;
     const setupPath = input.setupPath;
@@ -642,8 +728,22 @@ export function analyzeWave(profile, wave, waveData, group, createPinThisWave, i
     };
     var pinPersistentBytes = createPinThisWave && afterStats && group.before
         ? group.before[5] - afterStats[5] : null;
-    var pinCostOk = !createPinThisWave ||
-        pinPersistentBytes === config.PINNING_ALLOCATION_BYTES;
+
+    /*
+     * The pin-cost gate is the one gate that cannot stay a comparison against the file: on a
+     * build whose pin costs another size, the configured figure is wrong from the first wave
+     * and every wave would be rejected on a number the run measures but can never match. The
+     * rule (two identical readings, then locked) lives in config.mjs so it can be tested
+     * without a console; on the calibrated build the prior matches and nothing moves.
+     */
+    var pinCostPrior = config.PINNING_ALLOCATION_BYTES;
+    var pinCost = createPinThisWave
+        ? learnPinCost(config, pinPersistentBytes)
+        : {ok: true, learned: false, pending: false};
+    var pinCostOk = pinCost.ok === true;
+    var pinCostLearned = pinCost.learned === true;
+    var pinCostPending = pinCost.pending === true;
+
     var restored = Boolean(afterStats && group.before &&
         Math.abs(afterStats[5] +
             (createPinThisWave ? config.PINNING_ALLOCATION_BYTES : 0) -
@@ -672,18 +772,36 @@ export function analyzeWave(profile, wave, waveData, group, createPinThisWave, i
         return Number(read32(REQ[index] + BigInt(reply.data))) >>> 0;
     };
 
+    /*
+     * A slot can be a guard or a filler depending on the dose, so the expected 0x202 reply is
+     * driven by GUARD_ROLES: both kinds fail the same way on absent paths, but the filler list
+     * must not claim a slot the guard list already owns. The path roles come from the payload
+     * layout, not from a fixed list, because a safe shot may lend one of those slots to the dose.
+     */
+    var waveGuardRoles = config.GUARD_ROLES || [10, 11];
+    var wavePathRoles = (Array.isArray(config.FRAGMENT_ROLES) ? config.FRAGMENT_ROLES : [2, 3, 4, 5])
+        .concat(Array.isArray(config.SPARE_PATH_ROLES) ? config.SPARE_PATH_ROLES : []);
+
     var commitResult = resultAt(0);
     var readResult = resultAt(1);
-    var tailResults = [2, 3, 4, 5].map(resultAt);
+    /*
+     * The tail gate reads the roles that actually carry a path piece. Naming slots 2 to 5
+     * assumed the four-fragment payload; a slot lent to the dose answers with a rename's 0x202
+     * instead of a tail, and the gate would fail by construction.
+     */
+    var tailResults = wavePathRoles.map(resultAt);
     var canaryResult = resultAt(6);
     var canaryType = typeAt(6, canaryResult);
     var triggerResult = resultAt(12);
-    var triggerType = typeAt(12, triggerResult);
     var fillerRoles = [7, 8].filter(function(role) {
-        return config.workerRoles.indexOf(role) >= 0;
+        return config.workerRoles.indexOf(role) >= 0 &&
+            waveGuardRoles.indexOf(role) < 0;
     });
     var fillerResults = fillerRoles.map(resultAt);
-    var guardResults = [10, 11].map(resultAt);
+    var guardRoles = waveGuardRoles.filter(function(role) {
+        return config.workerRoles.indexOf(role) >= 0;
+    });
+    var guardResults = guardRoles.map(resultAt);
     var health = queryCanaryHealth({canaryPath, savedHandle, setupPath, setupPkt});
 
     var canaryStart = readFrameResult(waveData.frames[6].frame, sendIndices[6] - 1);
@@ -699,6 +817,27 @@ export function analyzeWave(profile, wave, waveData, group, createPinThisWave, i
         ? ticksToUs(pinStart - canaryStart) : null;
     var pinEndMarginUs = pinWindowMeasured
         ? ticksToUs(canaryEnd - pinEnd) : null;
+
+    /*
+     * The bottleneck read is the other span a pin can be measured against. The gate below
+     * still uses the canary, because shortening the canary path would shorten the window the
+     * pin has to fit inside. This figure is measurement only, so the logs can say whether
+     * the two references agree before either one moves.
+     */
+    var bottleneckIndex = sendIndices[1];
+    var bottleneckStart = bottleneckIndex >= 0
+        ? readFrameResult(waveData.frames[1].frame, bottleneckIndex - 1) : FRAME_SENTINEL;
+    var bottleneckEnd = bottleneckIndex >= 0
+        ? readFrameResult(waveData.frames[1].frame, bottleneckIndex + 1) : FRAME_SENTINEL;
+    var bottleneckWindowMeasured = createPinThisWave &&
+        bottleneckStart !== FRAME_SENTINEL && bottleneckEnd !== FRAME_SENTINEL &&
+        pinStart !== FRAME_SENTINEL && pinEnd !== FRAME_SENTINEL;
+    var bottleneckWindowOk = bottleneckWindowMeasured &&
+        bottleneckStart < pinStart && pinEnd < bottleneckEnd;
+    var bottleneckStartOffsetUs = bottleneckWindowMeasured
+        ? ticksToUs(pinStart - bottleneckStart) : null;
+    var bottleneckEndMarginUs = bottleneckWindowMeasured
+        ? ticksToUs(bottleneckEnd - pinEnd) : null;
 
     if (createPinThisWave) {
         pinFirstWaveQualified = pinShapeOk && pinWindowOk && pinCostOk && restored;
@@ -717,25 +856,21 @@ export function analyzeWave(profile, wave, waveData, group, createPinThisWave, i
     }
     for (var gi = 0; gi < guardResults.length; gi++) {
         if (canonicalResultCode(guardResults[gi]) !== 0x202) {
-            changedPaths.push("guard" + gi);
+            changedPaths.push(config.roleLabels[guardRoles[gi]]);
         }
     }
 
-    var selectedMarker = triggerResult === 0 && triggerType === 1;
-    var observedCanaryRedirect = canaryResult === 0 && canaryType === 0 &&
-        changedPaths.length === 1 && changedPaths[0] === "canary";
-    var canaryRedirect = observedCanaryRedirect;
     var tailsExpected = tailResults.every(function(r) {
         return r !== 0xFFFFFFFF && (r & 0x3FFFFF) === 0x00320002;
     });
     var reservationExpected = group.reserved === 59 &&
         group.failures.length === 0 && group.outer !== 0;
     var releaseWasSent = sendCodes[9] === 0;
-    var isPositiveProfile = profile === "positive" || profile.indexOf("cache") === 0;
+    var isCacheCopyProfile = profile.indexOf("cache") === 0;
     var pathsExpected = fillerResults.every(function(r) {
         var canonical = canonicalResultCode(r);
         return canonical === 0x202 ||
-            (isPositiveProfile && canonical === 0x2EEA02);
+            (isCacheCopyProfile && canonical === 0x2EEA02);
     }) && guardResults.every(function(r) {
         return canonicalResultCode(r) === 0x202;
     });
@@ -744,11 +879,18 @@ export function analyzeWave(profile, wave, waveData, group, createPinThisWave, i
         health.result === 0 && health.type === 1;
     var triggerCanonical = triggerResult & 0x3FFFFF;
 
+    /*
+     * The wave may carry one more role than the production list (the candidate read), so the
+     * three worker gates compare against the count of the roles that wave launched.
+     */
+    var expectedWorkers = Number.isSafeInteger(input.expectedWorkers)
+        ? input.expectedWorkers : config.WORKER_COUNT;
+
     var wc = checkWindow({
         reservation: reservationExpected,
-        "workers-done": wave.done === config.WORKER_COUNT,
-        transport: transportOk === config.WORKER_COUNT,
-        "workers-join": wave.joined === config.WORKER_COUNT,
+        "workers-done": wave.done === expectedWorkers,
+        transport: transportOk === expectedWorkers,
+        "workers-join": wave.joined === expectedWorkers,
         "protected": protectedDone === config.protectedRoles.length,
         "release-sent": releaseWasSent,
         signal: Number(wave.signalResult) === 0,
@@ -772,6 +914,15 @@ export function analyzeWave(profile, wave, waveData, group, createPinThisWave, i
             preReleaseUsed >= config.WINDOW_MINIMUM_CACHE_HELD
     });
     var roleTimings = extractRoleTimings(spans, trigSpan);
+    /*
+     * The dose is what the guards held at the copy, not what the config asked for: a guard that
+     * queued late or finished early under-delivers without failing any other gate.
+     */
+    var guardLabelList = (Array.isArray(config.GUARD_ROLES) ? config.GUARD_ROLES : [10, 11])
+        .map(function(role) {
+            return config.roleLabels[role];
+        });
+    var dose = describeDose({roleTimings: roleTimings, guardLabels: guardLabelList});
     return {
         shape: overlap.shapeCount,
         shapeMissing: overlap.shapeMissing.slice(),
@@ -816,11 +967,9 @@ export function analyzeWave(profile, wave, waveData, group, createPinThisWave, i
         readResult: readResult,
         tailResults: tailResults,
         roleTimings: roleTimings,
+        dose: dose,
         canaryType: canaryType,
         canaryResult: canaryResult,
-        triggerType: triggerType,
-        selectedMarker: selectedMarker,
-        observedCanaryRedirect: observedCanaryRedirect,
         postCanaryHealth: {
             transport: health.transport,
             result: health.result,
@@ -832,12 +981,17 @@ export function analyzeWave(profile, wave, waveData, group, createPinThisWave, i
             earlyHole: sev,
             spacing: ssv
         },
-        pathReplyResults: {
-            filler0: fillerResults[0],
-            filler1: fillerResults[1],
-            guard0: guardResults[0],
-            guard1: guardResults[1]
-        },
+        /*
+         * Keyed by the labels of the slots that actually ran, so a borrowed guard slot is
+         * reported under its own name instead of being dropped from the diagnostics.
+         */
+        pathReplyResults: fillerRoles.concat(guardRoles).reduce(function (out, role, index) {
+            var results = index < fillerRoles.length ? fillerResults : guardResults;
+            var offset = index < fillerRoles.length ? index : index - fillerRoles.length;
+
+            out[config.roleLabels[role]] = results[offset];
+            return out;
+        }, {}),
         renameInputDiagnostics: renameInputDiagnostics,
         pinDiagnostics: {
             created: createPinThisWave,
@@ -846,31 +1000,45 @@ export function analyzeWave(profile, wave, waveData, group, createPinThisWave, i
             copies: pinReply.copies.length,
             persistentBytes: pinPersistentBytes,
             expectedBytes: config.PINNING_ALLOCATION_BYTES,
+            priorBytes: pinCostPrior,
+            learned: pinCostLearned,
+            pending: pinCostPending,
+            locked: config.PINNING_COST_LOCKED === true,
             shapeOk: pinShapeOk,
             costOk: pinCostOk,
             windowMeasured: pinWindowMeasured,
             windowOk: pinWindowOk,
+            bottleneckWindowMeasured: bottleneckWindowMeasured,
+            bottleneckWindowOk: bottleneckWindowOk,
+            bottleneckStartOffsetUs: bottleneckStartOffsetUs,
+            bottleneckEndMarginUs: bottleneckEndMarginUs,
             startOffsetUs: pinStartOffsetUs,
             endMarginUs: pinEndMarginUs,
             restored: restored
         },
-        canaryRedirect: profile === "positive" && wc.ok && canaryRedirect && postCanaryHealthy,
-        extentQualified: profile === "extent-present" && wc.ok && selectedMarker &&
-            canaryResult === 0 && canaryType === 1 && postCanaryHealthy,
-        negativeControl: profile === "negative" && wc.ok && !triggerAborted &&
-            triggerCanonical === 0x2EEC02 && canaryResult === 0 &&
-            canaryType === 1 && postCanaryHealthy,
-        abortControl: triggerAborted && scv === 1 &&
-            triggerCanonical === abortControlCanonical &&
-            canaryResult === 0 && canaryType === 1 && postCanaryHealthy,
-        abortHoleControl: triggerAborted && sev === 1 && ssv === 1 &&
-            triggerCanonical === abortControlCanonical &&
-            canaryResult === 0 && canaryType === 1 && postCanaryHealthy,
         changedPaths: changedPaths,
+        /*
+         * The canary is a scratch path this exploit corrupts on purpose, and the filler covers
+         * everything between the write base and the copy position, so any CacheEntry type field
+         * in that span flips it. A flip is therefore a diagnostic about the span, not a hazard:
+         * `blockingPaths` keeps only the paths a wave must leave alone.
+         *
+         * A type change and a failed read are different events, and the union hid which one a
+         * wave produced: the type change witnesses where the span landed, the failed read does
+         * not. The path gate keeps the union, the placement statistics use the split.
+         */
+        canaryTypeChanged: canaryResult === 0 && canaryType !== 1,
+        canaryReadFailed: canaryResult !== 0,
+        canaryFlipped: canaryResult !== 0 || canaryType !== 1,
+        blockingPaths: changedPaths.filter(function(name) {
+            return name !== "canary";
+        }),
         preReleaseUsed: preReleaseUsed,
         triggerAborted: triggerAborted,
         triggerResult: triggerResult,
         triggerCanonical: triggerCanonical,
+        canaryRedirect: canaryResult === 0 && canaryType === 0 &&
+            changedPaths.length === 1 && changedPaths[0] === "canary",
         pinHandle: pinHandle,
         pinFirstWaveQualified: pinFirstWaveQualified
     };

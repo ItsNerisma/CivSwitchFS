@@ -56,7 +56,8 @@ function countAtomicPredicates(expression) {
 function parseFile(filePath, source) {
     const relativePath = path.relative(ROOT, filePath);
     const isModule = filePath.endsWith(".mjs") ||
-        relativePath === "src/core.js";
+        relativePath === "src/core.js" ||
+        !relativePath.startsWith("src/core/");
     return acorn.parse(source, {
         ecmaVersion: "latest",
         sourceType: isModule ? "module" : "script",

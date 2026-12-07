@@ -48,15 +48,20 @@ export const CORE_FILES = [
     "ipc/scratch.js",
     "wave/reservation.js",
     "wave/orchestration.js",
-    "wave/diagnostics.js"
+    "wave/diagnostics.js",
+    "ipc/socket.js"
 ];
 
 export async function buildPayload({
     entry = DEFAULT_ENTRY,
     minify = false,
     debug = false,
-    minifyIdentifiers = true
+    minifyIdentifiers = true,
+    forceVerbose = false,
+    relayHost = "",
+    relayPort = 0
 } = {}) {
+    const relay = {host: normalizeRelayHost(relayHost), port: normalizeRelayPort(relayPort)};
     const entryPath = path.resolve(entry);
     const build = minifyBundle => esbuild.build({
         entryPoints: [entryPath],
@@ -82,7 +87,7 @@ export async function buildPayload({
         .join(",\n");
 
     let result = await build(minify);
-    let payload = makePayload(result.outputFiles[0].text, apiEntries);
+    let payload = makePayload(result.outputFiles[0].text, apiEntries, forceVerbose, relay);
 
     if (!debug) {
         payload = await minifyWhitespace(payload);
@@ -93,8 +98,8 @@ export async function buildPayload({
     if (!debug && !bundleMinified &&
         Buffer.byteLength(payload, "utf8") > MAX_PAYLOAD_BYTES) {
         result = await build(true);
-        payload = await minifyWhitespace(makePayload(result.outputFiles[0].text, apiEntries)
-        );
+        payload = await minifyWhitespace(makePayload(result.outputFiles[0].text, apiEntries,
+                                                     forceVerbose, relay));
         bundleMinified = true;
     }
 
@@ -137,6 +142,54 @@ async function minifyWhitespace(source) {
     return result.code;
 }
 
+/**
+ * Validate the PC address a run passes to `--relay`.
+ *
+ * The address is baked into the payload, and the payload has no DNS: a typo would only show
+ * up as a run with no log on the PC, which is the one failure the relay exists to prevent.
+ * So it fails the build instead.
+ *
+ * @param {string} host Address supplied by the CLI; empty disables the relay.
+ * @returns {string} The trimmed address, or an empty string.
+ */
+export function normalizeRelayHost(host) {
+    if (host === undefined || host === null || host === "") {
+        return "";
+    }
+
+    const text = String(host).trim();
+    const parts = text.split(".");
+    const isIPv4 = parts.length === 4 &&
+        parts.every(part => /^\d{1,3}$/.test(part) && Number(part) <= 255);
+
+    if (!isIPv4) {
+        throw new Error("Invalid relay address \"" + text +
+            "\": expected a dotted-quad IPv4 address");
+    }
+
+    return text;
+}
+
+/**
+ * Validate the receiver port, or 0 to leave the payload's own default in place.
+ *
+ * @param {number|string} port Port supplied by the CLI.
+ * @returns {number} The port, or 0.
+ */
+export function normalizeRelayPort(port) {
+    if (port === undefined || port === null || port === "" || port === 0) {
+        return 0;
+    }
+
+    const value = Number(port);
+
+    if (!Number.isInteger(value) || value < 1 || value > 65535) {
+        throw new Error("Invalid relay port \"" + String(port) + "\"");
+    }
+
+    return value;
+}
+
 export function loadCore() {
     return CORE_FILES
         .map(file => fs.readFileSync(path.join(CORE_DIR, file), "utf8"))
@@ -176,8 +229,28 @@ function wrapBundle(bundle, apiEntries) {
     ].join("\n");
 }
 
-function makePayload(bundle, apiEntries) {
-    return `(async () => {\ntry {\n${loadCore()}\n\n` +
+function makePayload(bundle, apiEntries, forceVerbose = false, relay = {host: "", port: 0}) {
+    const flags = [];
+
+    if (forceVerbose) {
+        flags.push(`globalThis.__CIVSWITCHFS_FORCE_VERBOSE__ = true;`);
+    }
+
+    /*
+     * The relay address is injected rather than edited in config: the build that ships the
+     * payload knows the PC it logs to, so a persist image and a network send each describe
+     * their own receiver. An empty host injects nothing and the relay stays off.
+     */
+    if (relay.host) {
+        flags.push(`globalThis.__CIVSWITCHFS_RELAY_HOST__ = ${JSON.stringify(relay.host)};`);
+    }
+
+    if (relay.port) {
+        flags.push(`globalThis.__CIVSWITCHFS_RELAY_PORT__ = ${relay.port};`);
+    }
+
+    const preamble = flags.length ? flags.join("\n") + "\n" : "";
+    return `(async () => {\ntry {\n${preamble}${loadCore()}\n\n` +
         `${wrapBundle(bundle, apiEntries)}\n} catch (__e) {\n` +
         `await log("PAYLOAD ERROR: " + __e.message);\n` +
         `await log(__e.stack);\n}\n})()`;
