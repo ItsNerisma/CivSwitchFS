@@ -181,7 +181,7 @@ export async function run() {
             readAllocationCounters(counterSession, pktBuf) : null;
 
         await log("ORACLE counters control (" + CONTROL_WINDOW_MS + " ms, no operation): " +
-            counterDeltas(controlBefore, controlAfter));
+            counterDeltas(controlBefore, controlAfter) + " · raw " + counterRaw(controlBefore));
 
         const experiment = await runOpenSteps(fsMemory);
         await log(experiment.summary);
@@ -361,6 +361,15 @@ async function runOpenSteps(fsMemory) {
  * heterogeneous and some are peaks that reset when read), so the line names the index and
  * lets the log carry the raw movement.
  */
+/* The first counters verbatim, so "no delta" can be told from "all zeroes". */
+function counterRaw(values) {
+    if (!values) {
+        return "unavailable";
+    }
+
+    return values.slice(0, 6).map(value => value.toString(16)).join(" ");
+}
+
 function counterDeltas(before, after) {
     if (!before || !after) {
         return "unavailable";
