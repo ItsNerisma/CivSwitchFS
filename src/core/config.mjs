@@ -883,7 +883,12 @@ export function createFspIdentityConfig({shot = null, attempt = 1, pathSparePhas
      * stopping before discovery keeps the heap the next attempt starts from untouched. Revert
      * to "off" before any run meant to promote.
      */
-    var BENCH_STOP_AFTER = "off";
+    /*
+     * A rate bench wants the alias verdict, not a promotion: the attempt stops after the
+     * readback, `permissionProven` stays false, and the run fires the next attempt. A hit
+     * therefore reports itself instead of ending the bench.
+     */
+    var BENCH_STOP_AFTER = "alias";
     /*
      * Attempts a diagnostic run may spend. Six was a repeatability sample; a calibration run
      * needs one attempt per aim, and the reachable space needs fifteen to be covered. The
@@ -913,7 +918,7 @@ export function createFspIdentityConfig({shot = null, attempt = 1, pathSparePhas
      * to fire the proven rung. Four attempts would spend the whole budget proving the probe and
      * never measure a rate.
      */
-    var BENCH_ATTEMPT_LIMIT = 6;
+    var BENCH_ATTEMPT_LIMIT = 4;
     /*
      * Stop the session on the first readback that puts the marker inside the descriptor array.
      *
