@@ -1,7 +1,8 @@
 import coreRuntime from "../runtime.mjs";
 import {log, verboseLog} from "../logger.mjs";
-import {formatDrainSummary, formatOpenFootprint, getArrayClassDrainProgress, heapCounterAt,
-    needsDrainSessionRotation, resolveDrainOutcome} from "../log-format.mjs";
+import {DRAIN_MAIN_SESSION_LIMIT, formatDrainSummary, formatOpenFootprint,
+    getArrayClassDrainProgress, heapCounterAt, needsDrainSessionRotation,
+    resolveDrainOutcome} from "../log-format.mjs";
 
 const {allocPage, closeHandle, ipcStorageRead, openContentStorageDiagnostic, readAllocationCounters} = coreRuntime;
 
@@ -99,7 +100,10 @@ export async function runArrayClassDrain({config, drainStorages, onSummary, over
 
         const opens = openIndex + 1;
 
-        if (needsDrainSessionRotation(sessionOpens) && overflowSession &&
+        /* The main session keeps two slots free: the pin and the candidate both open there. */
+        const sessionLimit = drainSession === overflowSession ? undefined : DRAIN_MAIN_SESSION_LIMIT;
+
+        if (needsDrainSessionRotation(sessionOpens, sessionLimit) && overflowSession &&
             drainSession !== overflowSession) {
             drainSession = overflowSession;
             sessionOpens = 0;

@@ -111,8 +111,15 @@ export function isArrayClassSlabSignal(delta) {
  */
 export const DRAIN_STORAGES_PER_SESSION = 8;
 
-export function needsDrainSessionRotation(opensOnSession) {
-    return opensOnSession >= DRAIN_STORAGES_PER_SESSION;
+/*
+ * The main session also has to keep room for the pin and the candidate, so it must rotate
+ * before it is full. Filling it to eight would leave the candidate without a slot and the
+ * attempt would die on `0x328e02` with the drain already spent.
+ */
+export const DRAIN_MAIN_SESSION_LIMIT = 6;
+
+export function needsDrainSessionRotation(opensOnSession, limit = DRAIN_STORAGES_PER_SESSION) {
+    return opensOnSession >= limit;
 }
 
 export function getArrayClassDrainProgress(deltas) {

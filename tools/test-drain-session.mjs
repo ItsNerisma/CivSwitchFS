@@ -8,7 +8,8 @@
  */
 
 import assert from "node:assert/strict";
-import {DRAIN_STORAGES_PER_SESSION, needsDrainSessionRotation} from "../src/core/log-format.mjs";
+import {DRAIN_MAIN_SESSION_LIMIT, DRAIN_STORAGES_PER_SESSION,
+    needsDrainSessionRotation} from "../src/core/log-format.mjs";
 
 assert.equal(DRAIN_STORAGES_PER_SESSION, 8, "the platform caps a session at eight storages");
 
@@ -52,5 +53,31 @@ for (let index = 0; index < 12; index++) {
 }
 
 assert.equal(rotations, 1, "twelve auxiliaries still fit two sessions");
+
+/*
+ * The main session has to keep room for the pin and the candidate, so the rotation happens
+ * two storages before it is full. Measured the hard way: eight drain handles on the main
+ * session leave the candidate without a slot.
+ */
+assert.equal(DRAIN_MAIN_SESSION_LIMIT, 6, "the main session keeps two slots free");
+
+rotations = 0;
+opensOnSession = 0;
+let onOverflow = false;
+
+for (let index = 0; index < 9; index++) {
+    const limit = onOverflow ? undefined : DRAIN_MAIN_SESSION_LIMIT;
+
+    if (needsDrainSessionRotation(opensOnSession, limit)) {
+        rotations++;
+        opensOnSession = 0;
+        onOverflow = true;
+    }
+
+    opensOnSession++;
+}
+
+assert.equal(rotations, 1, "nine auxiliaries rotate once");
+assert.equal(opensOnSession, 3, "six on the main session, three on the clone");
 
 console.log("drain-session: ok");

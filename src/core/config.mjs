@@ -959,6 +959,13 @@ export function createFspIdentityConfig({shot = null, attempt = 1, pathSparePhas
      */
     var DRAIN_MAX_OPENS = 9;
     /*
+     * Drain opens the main session accepts before the drain moves to a root clone. Eight
+     * would fill it and leave the pin and the candidate without a slot (cmif 0x328e02), so
+     * two are reserved. Measured on the console: nine held opens empty the watched class-51
+     * slab, and the pool is global, so the clone drains the same bin.
+     */
+    var DRAIN_MAIN_SESSION_LIMIT = 6;
+    /*
      * Drain depth per attempt, indexed like the other schedules. Empty keeps DRAIN_MAX_OPENS.
      * One is the neutral dose: the single storage is read and closed before the candidate
      * opens, so the chunk returns to the head.
@@ -1586,6 +1593,7 @@ export function createFspIdentityConfig({shot = null, attempt = 1, pathSparePhas
         BENCH_STOP_AFTER,
         DRAIN_MODE,
         DRAIN_MAX_OPENS,
+        DRAIN_MAIN_SESSION_LIMIT,
         DRAIN_OPENS_SCHEDULE,
         DRAIN_HOLD_ALL,
         RUN_INTENT,
