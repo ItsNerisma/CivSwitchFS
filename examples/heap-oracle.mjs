@@ -55,7 +55,13 @@ const {beginAllocationTracking, closeHandle, endAllocationTracking, freeTrackedA
  * content storages, so a second session continues the drain past the first eight.
  */
 const DRAIN_OPENS = 16;
-const STORAGES_PER_SESSION = 8;
+
+/*
+ * Deliberately below the platform's eight, so the log has to rotate sessions to finish the
+ * drain. A rotation that fails to happen would show up as a refused open before the slab is
+ * full, which is the failure this constant is here to catch.
+ */
+const STORAGES_PER_SESSION = 4;
 
 /*
  * Reading the allocator state lives in the module's image, and the retained endpoint does not
@@ -209,7 +215,8 @@ async function runOpenSteps(fsMemory) {
     let session = 0;
     let sessionOpens = 0;
     let previous = await describeSlab({read: readFsMemory, chunkAddress: fsMemory.array});
-    const trace = {firstPop: 0, poppedHere: 0, upstream: 0, full: false};
+    const trace = {firstPop: 0, poppedHere: 0, upstream: 0, full: false,
+        headFirst: 0, headNotFirst: 0, beyond: null, rotations: 0};
 
     try {
         for (let step = 1; step <= DRAIN_OPENS; step++) {
@@ -223,13 +230,16 @@ async function runOpenSteps(fsMemory) {
 
                 sessions.push(session);
                 sessionOpens = 0;
+                trace.rotations++;
+                await log("ORACLE session #" + trace.rotations + " opened at step " + step +
+                    " (" + handles.length + " storage(s) still held).");
             }
 
             const open = openContentStorageDiagnostic(session);
 
             if (!open.handle) {
                 await log("ORACLE step open " + step + ": refused (transport=" + open.transport +
-                    " result=" + open.result + ").");
+                    " result=" + open.result + ") after " + handles.length + " held opens.");
                 break;
             }
 
@@ -239,8 +249,23 @@ async function runOpenSteps(fsMemory) {
             const after = await describeSlab({read: readFsMemory, chunkAddress: fsMemory.array});
             const diff = diffSlabs(previous, after);
 
+            /*
+             * The slab is full, so this open had nowhere to go inside it. If the slab still
+             * does not move, the allocator served the request from another slab: that is the
+             * measurement behind M1, because it means the next candidate starts elsewhere.
+             */
+            if (trace.full) {
+                trace.beyond = {changed: (diff?.changes.length ?? 0) > 0, chain: after.chain.length};
+                await log("ORACLE beyond-full open " + step + ": " +
+                    (trace.beyond.changed ? "the slab still moved" : "the slab did not move") +
+                    " · free list " + after.chain.length + " chunks");
+                break;
+            }
+
             if (diff?.changes.length) {
                 const popped = countPopped(diff);
+                const head = diff.chain.before[0];
+                const poppedIndex = diff.changes[0].index;
 
                 if (!trace.firstPop) {
                     trace.firstPop = step;
@@ -248,7 +273,15 @@ async function runOpenSteps(fsMemory) {
                 }
 
                 trace.poppedHere += popped;
-                await log(formatSlabDelta(diff, "step open " + step) + " · popped " + popped);
+
+                if (head === poppedIndex) {
+                    trace.headFirst++;
+                } else {
+                    trace.headNotFirst++;
+                }
+
+                await log(formatSlabDelta(diff, "step open " + step) + " · popped " + popped +
+                    " · head-first=" + (head === poppedIndex ? "yes" : "no"));
             }
 
             previous = after;
@@ -256,7 +289,6 @@ async function runOpenSteps(fsMemory) {
             if (after.chain.length === 0) {
                 trace.full = true;
                 await log("ORACLE slab is full after " + step + " held opens: every chunk is out of the free list.");
-                break;
             }
         }
     } finally {
@@ -299,10 +331,16 @@ function drainVerdict(trace, last) {
         return "ORACLE drain: no change in " + DRAIN_OPENS + " held opens; the class-51 head is further upstream than this slab.";
     }
 
-    return "ORACLE drain: first pop at open " + trace.firstPop + " · upstream=" + trace.upstream +
-        " · poppedHere=" + trace.poppedHere + " · f_51=" + f + " chunks · slabFull=" +
-        trace.full + " · free list left " + last.chain.length +
-        " · M1 needs " + f + " auxiliaries, then the candidate carves a fresh slab at k=0.";
+    const beyond = trace.beyond === null ? "not tested"
+        : (trace.beyond.changed ? "moved" : "held");
+    const parts = ["first pop at open " + trace.firstPop, "upstream=" + trace.upstream,
+        "poppedHere=" + trace.poppedHere, "f_51=" + f + " chunks", "slabFull=" + trace.full,
+        "sessions=" + trace.rotations,
+        "head-first=" + trace.headFirst + "/" + (trace.headFirst + trace.headNotFirst),
+        "beyond-full=" + beyond, "free list left " + last.chain.length];
+
+    return "ORACLE drain: " + parts.join(" · ") + " · M1 needs " + f +
+        " auxiliaries, then the candidate carves a fresh slab at k=0.";
 }
 
 /*
