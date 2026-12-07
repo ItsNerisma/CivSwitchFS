@@ -150,6 +150,17 @@ export async function run() {
         const experiment = await runOpenSteps(fsMemory);
         await log(experiment.summary);
 
+        /*
+         * The close path is what makes a second attempt in the same boot possible: if closing
+         * the held storages puts the free list back the way it was, the next attempt starts
+         * from the same layout and a measured `a` stays valid. Read once after the handles are
+         * closed and compare against the layout this run started from.
+         */
+        const restored = await describeSlab({read: readFsMemory, chunkAddress: fsMemory.array});
+
+        await log(formatSlabDelta(diffSlabs(slab, restored), "post-close restore"));
+        await log(restoreLine(slab, restored));
+
         await log(mapLine(fsMemory));
 
         if (READ_ALLOCATOR_STATE) {
@@ -292,6 +303,30 @@ function drainVerdict(trace, last) {
         " · poppedHere=" + trace.poppedHere + " · f_51=" + f + " chunks · slabFull=" +
         trace.full + " · free list left " + last.chain.length +
         " · M1 needs " + f + " auxiliaries, then the candidate carves a fresh slab at k=0.";
+}
+
+/*
+ * Whether closing the storages gave the chunks back. A restored layout means a second attempt
+ * in the same boot sees what the first one saw, which is the condition for reusing a measured
+ * auxiliary count instead of re-deriving it after every attempt.
+ */
+function restoreLine(before, after) {
+    if (!after?.ok || !before?.ok) {
+        return "ORACLE restore: the slab could not be read again.";
+    }
+
+    const sameChain = before.chain.join(">") === after.chain.join(">");
+    const sameLive = before.live.length === after.live.length &&
+        before.live.start === after.live.start;
+    const sameFingerprints = before.fingerprints === after.fingerprints;
+
+    const chain = before.chain.join(">") + " -> " + after.chain.join(">");
+    const fingerprints = before.fingerprints + "->" + after.fingerprints +
+        (sameFingerprints ? " (same)" : " (changed)");
+    const parts = ["chain " + (sameChain ? "identical" : "different") + " (" + chain + ")",
+        "live " + (sameLive ? "identical" : "different"), "fingerprints " + fingerprints];
+
+    return "ORACLE restore: " + parts.join(" · ");
 }
 
 /*
