@@ -47,7 +47,10 @@ import {describeAnchor, probeStateHead} from "../src/core/helpers/fs-allocator.m
 
 const {allocPage, beginAllocationTracking, closeHandle, endAllocationTracking,
     freeTrackedAllocations, ipcStorageRead, log, openContentStorageDiagnostic,
-    openFspSession} = coreRuntime;
+    openFspSession, readAllocationCounters, waitMs} = coreRuntime;
+
+/* Counters whose movement is read in the drain test; the rest are logged when they move. */
+const CONTROL_WINDOW_MS = 40;
 
 /*
  * Storages opened one at a time and held, each followed by a read of the same slab, until the
@@ -162,6 +165,24 @@ export async function run() {
 
         /* The experiment goes first: every read it makes is inside the slab this probe just
          * proved mapped, so the measurement survives anything the allocator step can do. */
+        /*
+         * 1 is the expHeap byte counter the pipeline uses for its open footprints; the drain
+         * may also charge it, and 9 auxiliaries charged to the path class would shift `c` and
+         * ruin the aim. A quiet window first, because the counters move on their own.
+         */
+        const pktBuf = allocPage(0x2000);
+        const counterSession = openFspSession();
+        const controlBefore = counterSession ?
+            readAllocationCounters(counterSession, pktBuf) : null;
+
+        await waitMs(CONTROL_WINDOW_MS);
+
+        const controlAfter = counterSession ?
+            readAllocationCounters(counterSession, pktBuf) : null;
+
+        await log("ORACLE counters control (" + CONTROL_WINDOW_MS + " ms, no operation): " +
+            counterDeltas(controlBefore, controlAfter));
+
         const experiment = await runOpenSteps(fsMemory);
         await log(experiment.summary);
 
@@ -171,6 +192,15 @@ export async function run() {
          * from the same layout and a measured `a` stays valid. Read once after the handles are
          * closed and compare against the layout this run started from.
          */
+        const drainAfter = counterSession ?
+            readAllocationCounters(counterSession, pktBuf) : null;
+
+        await log("ORACLE counters drain (9 held opens): " + counterDeltas(controlAfter, drainAfter));
+
+        if (counterSession) {
+            closeHandle(counterSession);
+        }
+
         const restored = await describeSlab({read: readFsMemory, chunkAddress: fsMemory.array});
 
         await log(formatSlabDelta(diffSlabs(slab, restored), "post-close restore"));
@@ -324,6 +354,33 @@ async function runOpenSteps(fsMemory) {
     }
 
     return {summary: drainVerdict(trace, previous)};
+}
+
+/*
+ * The counters that moved, as `index:delta`. Summing them is meaningless (they are
+ * heterogeneous and some are peaks that reset when read), so the line names the index and
+ * lets the log carry the raw movement.
+ */
+function counterDeltas(before, after) {
+    if (!before || !after) {
+        return "unavailable";
+    }
+
+    const moved = [];
+
+    for (let index = 0; index < Math.min(before.length, after.length); index++) {
+        const delta = after[index] - before[index];
+
+        if (delta !== 0) {
+            moved.push(index + ":" + (delta > 0 ? "+" : "") + delta.toString(16));
+        }
+    }
+
+    if (moved.length === 0) {
+        return "no counter moved";
+    }
+
+    return moved.join(" ");
 }
 
 /*
