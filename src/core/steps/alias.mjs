@@ -194,8 +194,14 @@ export async function prepareCandidateStorage({
         config.DRAIN_MODE === "transient" || config.DRAIN_MODE === "held";
 
     if (candidateReady && workerStateSafe && drainEnabled) {
+        /*
+         * A boot needs about nine drain opens and one session holds eight, so the drain
+         * overflows onto a root clone. The class-51 pool is global, so the clone asks the same
+         * allocator; cleanup already closes every clone.
+         */
         drain = await runArrayClassDrain({config, drainStorages: handleResources.drainStorages,
-            onSummary: onDrainSummary, pktBuf, rootSession});
+            onSummary: onDrainSummary, overflowSession: handleResources.rootClones?.[0] || 0,
+            pktBuf, rootSession});
 
         if (!drain.ok && config.DRAIN_MODE === "strict") {
             failureReason = "drain-" + drain.verdict;

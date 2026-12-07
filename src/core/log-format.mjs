@@ -104,6 +104,17 @@ export function isArrayClassSlabSignal(delta) {
  * Track depth and stop position from observed counter-3 deltas. Non-slab opens do not break
  * the event sequence; depth is the number of opens before the first signal.
  */
+/*
+ * A session refuses its ninth concurrent content storage (cmif 0x328e02), and a real boot
+ * needs more than eight drain opens, so the drain has to continue on a second session. The
+ * class-51 pool is global, so the rotation costs nothing in geometry.
+ */
+export const DRAIN_STORAGES_PER_SESSION = 8;
+
+export function needsDrainSessionRotation(opensOnSession) {
+    return opensOnSession >= DRAIN_STORAGES_PER_SESSION;
+}
+
 export function getArrayClassDrainProgress(deltas) {
     let depth = null;
     let slabEvents = 0;

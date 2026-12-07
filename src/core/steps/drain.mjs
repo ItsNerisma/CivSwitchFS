@@ -1,6 +1,7 @@
 import coreRuntime from "../runtime.mjs";
 import {log, verboseLog} from "../logger.mjs";
-import {formatDrainSummary, formatOpenFootprint, getArrayClassDrainProgress, heapCounterAt, resolveDrainOutcome} from "../log-format.mjs";
+import {formatDrainSummary, formatOpenFootprint, getArrayClassDrainProgress, heapCounterAt,
+    needsDrainSessionRotation, resolveDrainOutcome} from "../log-format.mjs";
 
 const {allocPage, closeHandle, ipcStorageRead, openContentStorageDiagnostic, readAllocationCounters} = coreRuntime;
 
@@ -12,9 +13,17 @@ const {allocPage, closeHandle, ipcStorageRead, openContentStorageDiagnostic, rea
  * @param {object} input Drain config, IPC inputs, owned handle array and optional summary callback.
  * @returns {Promise<object>} Structured success or failure result; expected failures do not throw.
  */
-export async function runArrayClassDrain({config, drainStorages, onSummary, pktBuf, rootSession}) {
+export async function runArrayClassDrain({config, drainStorages, onSummary, overflowSession, pktBuf,
+    rootSession}) {
     const deltas = [];
     const observedDeltas = [];
+    /*
+     * A boot needs more free class-51 chunks drained than one session may hold, so the drain
+     * continues on a second session when the first refuses. The pool is global, so the
+     * geometry does not care which session asked.
+     */
+    let drainSession = rootSession;
+    let sessionOpens = 0;
     let stateBefore = null;
     let stateAfter = null;
 
@@ -89,11 +98,28 @@ export async function runArrayClassDrain({config, drainStorages, onSummary, pktB
         }
 
         const opens = openIndex + 1;
-        const open = openContentStorageDiagnostic(rootSession);
-        const storageHandle = open.handle;
+
+        if (needsDrainSessionRotation(sessionOpens) && overflowSession &&
+            drainSession !== overflowSession) {
+            drainSession = overflowSession;
+            sessionOpens = 0;
+            await verboseLog("DRAIN: session rotated at open " + opens + " after a full session");
+        }
+
+        let openError = openOnSession(drainSession);
+        let storageHandle = openError.handle;
+
+        if (!storageHandle && overflowSession && drainSession !== overflowSession) {
+            drainSession = overflowSession;
+            sessionOpens = 0;
+            await verboseLog("DRAIN: session rotated at open " + opens + " after a refusal");
+            openError = openOnSession(drainSession);
+            storageHandle = openError.handle;
+        }
 
         if (storageHandle) {
             drainStorages.push(storageHandle);
+            sessionOpens++;
         }
 
         if (!storageHandle) {
@@ -106,7 +132,8 @@ export async function runArrayClassDrain({config, drainStorages, onSummary, pktB
             await verboseLog("OPEN: label=drain-" + opens + formatOpenFootprint(before, null));
             return finish(createDrainResult({mode: config.DRAIN_MODE, ...outcome, error: "storage-open-failed",
                 opens: openCount, depth: progress.depth, slabEvents: progress.slabEvents, stateBefore, stateAfter,
-                candidateChunkIndex: null, openError: {transport: open.transport, result: open.result}}));
+                candidateChunkIndex: null, openError: {transport: openError.transport,
+                    result: openError.result}}));
         }
 
         if (drainModeReadsPerOpen(config.DRAIN_MODE)) {
@@ -170,6 +197,11 @@ export async function runArrayClassDrain({config, drainStorages, onSummary, pktB
  * consumed rather than left lazy. Transient then releases the handles before the copy waves;
  * held keeps them open through the alias readback, which is what a held-state bench needs.
  */
+/* One content-storage open, on whichever session is currently draining. */
+function openOnSession(session) {
+    return openContentStorageDiagnostic(session);
+}
+
 function drainModeReadsPerOpen(mode) {
     return mode === "transient" || mode === "held";
 }

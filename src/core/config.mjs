@@ -937,7 +937,7 @@ export function createFspIdentityConfig({shot = null, attempt = 1, pathSparePhas
      * storage too but keeps every handle open through the alias readback, so the consumed 0x600 arrays stay
      * consumed: the closest a payload can build to a user boot whose system modules hold heap objects.
      */
-    var DRAIN_MODE = "off";
+    var DRAIN_MODE = "held";
     /*
      * Opens the drain may spend per attempt. One was the control dose: the read and the close
      * cancelled, and the six attempts of the 2026-12-02 11:18 run aliased at 100 % with the
@@ -957,7 +957,7 @@ export function createFspIdentityConfig({shot = null, attempt = 1, pathSparePhas
      * concurrent content storages before then (cmif 0x328e02 on the ninth open). The
      * exhaustive drain is therefore unreachable through one session.
      */
-    var DRAIN_MAX_OPENS = 1;
+    var DRAIN_MAX_OPENS = 9;
     /*
      * Drain depth per attempt, indexed like the other schedules. Empty keeps DRAIN_MAX_OPENS.
      * One is the neutral dose: the single storage is read and closed before the candidate
@@ -973,13 +973,13 @@ export function createFspIdentityConfig({shot = null, attempt = 1, pathSparePhas
      * so a miss cannot hide in a closed drain's dead array. The miss path still hunts the copy
      * header and compares block digests across both held handles.
      */
-    var DRAIN_OPENS_SCHEDULE = [];
+    var DRAIN_OPENS_SCHEDULE = [0, 9, 10, 11];
     /*
      * Held mode normally frees the last drain so the candidate opens on a known chunk. Hold
      * all of them instead for the no-yield bench: every opened array stays readable, which
      * removes the dead-array landing spot the miss path cannot observe.
      */
-    var DRAIN_HOLD_ALL = false;
+    var DRAIN_HOLD_ALL = true;
     /*
      * The name of this run, printed as the first line after the banner. A log folder ages
      * badly: the timestamp says when, never what was being tested or which heap state it
