@@ -202,8 +202,14 @@ export async function runArrayClassDrain({config, drainSessions = [], drainStora
         }
     }
 
+    /*
+     * The loop ended without the counter signal, which is what a class-51 drain always does:
+     * those counters cannot see a slab. Spending the requested opens is the result, not a
+     * failure, so it gets its own verdict instead of the misleading `no-slab-signal`.
+     */
     const progress = getArrayClassDrainProgress(deltas);
-    const outcome = resolveDrainOutcome(config.DRAIN_MODE, progress, progress.verdict);
+    const reason = progress.complete ? progress.verdict : "opens-spent";
+    const outcome = resolveDrainOutcome(config.DRAIN_MODE, progress, reason);
 
     return finish(createDrainResult({mode: config.DRAIN_MODE, ...outcome, error: outcome.verdict, opens: maxOpens,
         depth: progress.depth, slabEvents: progress.slabEvents, stateBefore, stateAfter,

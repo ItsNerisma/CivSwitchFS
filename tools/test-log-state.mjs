@@ -222,27 +222,37 @@ assert.deepEqual(resolveDrainOutcome("best-effort", getArrayClassDrainProgress([
 assert.deepEqual(resolveDrainOutcome("strict", getArrayClassDrainProgress([0]), "no-slab-signal"),
                  {ok: false, verdict: "no-slab-signal", opens: 1});
 
+/*
+ * A class-51 drain never produces the counter signal, so spending the requested opens is a
+ * result, not a failure: tolerated in held mode, refused in strict mode, and named for what
+ * happened instead of borrowing the misleading `no-slab-signal`.
+ */
+assert.deepEqual(resolveDrainOutcome("held", getArrayClassDrainProgress([0]), "opens-spent"),
+                 {ok: true, verdict: "opens-spent", opens: 1});
+assert.deepEqual(resolveDrainOutcome("strict", getArrayClassDrainProgress([0]), "opens-spent"),
+                 {ok: false, verdict: "opens-spent", opens: 1});
+
 assert.equal(formatDrainSummary({mode: "strict", ok: true, opens: 7, depth: 3, slabEvents: 2,
     stateBefore: 0x8c000, stateAfter: 0x80000, verdict: "complete", candidateChunkIndex: 2}),
-             "DRAIN: mode=strict · opens=7 · depth=3 · slabs=2 · state=0x8c000→0x80000 · verdict=complete · candidate-chunk=2");
+             "DRAIN: mode=strict · opens=7 · depth=3 · slabs=2 · state=0x8c000→0x80000 · verdict=complete");
 assert.equal(formatDrainSummary({mode: "strict", ok: false, opens: 4, depth: 1, slabEvents: 1,
     stateBefore: null, stateAfter: 0x7000, verdict: "slab-signal-incomplete", deltas: ["+0x0", "-0x3000"]}),
-             "DRAIN: mode=strict · opens=4 · depth=1 · slabs=1 · state=unavailable→0x7000 · verdict=slab-signal-incomplete · candidate-chunk=- · deltas=+0x0,-0x3000");
+             "DRAIN: mode=strict · opens=4 · depth=1 · slabs=1 · state=unavailable→0x7000 · verdict=slab-signal-incomplete · deltas=+0x0,-0x3000");
 assert.equal(formatDrainSummary({mode: "best-effort", ok: true, opens: 9, depth: 2, slabEvents: 0,
     stateBefore: 0x9000, stateAfter: 0x9000, verdict: "storage-open-failed", candidateChunkIndex: null,
     openError: {transport: 0x1234, result: 0xABCD}}),
-             "DRAIN: mode=best-effort · opens=9 · depth=2 · slabs=0 · state=0x9000→0x9000 · verdict=storage-open-failed · candidate-chunk=- · open-error=transport 0x1234 · cmif 0xabcd");
+             "DRAIN: mode=best-effort · opens=9 · depth=2 · slabs=0 · state=0x9000→0x9000 · verdict=storage-open-failed · open-error=transport 0x1234 · cmif 0xabcd");
 assert.equal(formatDrainSummary({mode: "best-effort", ok: true, opens: 0, depth: null, slabEvents: 0,
     stateBefore: null, stateAfter: null, verdict: "storage-open-failed", candidateChunkIndex: null,
     openError: {transport: null}}),
-             "DRAIN: mode=best-effort · opens=0 · depth=unavailable · slabs=0 · state=unavailable→unavailable · verdict=storage-open-failed · candidate-chunk=- · open-error=transport unavailable · cmif unavailable");
+             "DRAIN: mode=best-effort · opens=0 · depth=unavailable · slabs=0 · state=unavailable→unavailable · verdict=storage-open-failed · open-error=transport unavailable · cmif unavailable");
 assert.equal(formatDrainSummary({}),
-             "DRAIN: mode=unavailable · opens=unavailable · depth=unavailable · slabs=unavailable · state=unavailable→unavailable · verdict=unavailable · candidate-chunk=- · deltas=-");
+             "DRAIN: mode=unavailable · opens=unavailable · depth=unavailable · slabs=unavailable · state=unavailable→unavailable · verdict=unavailable · deltas=-");
 assert.equal(formatDrainSummary({mode: "best-effort", ok: true, opens: 7, depth: null, slabEvents: 0,
     stateBefore: 0x80000, stateAfter: 0x80000, verdict: "storage-open-failed", candidateChunkIndex: null,
     yielded: 1, openError: {transport: 0, result: 0x328e02}}),
              "DRAIN: mode=best-effort · opens=7 · depth=unavailable · slabs=0 · state=0x80000→0x80000 · "
-             + "verdict=storage-open-failed · candidate-chunk=- · yielded=1 · "
+             + "verdict=storage-open-failed · yielded=1 · "
              + "open-error=transport 0x0 · cmif 0x328e02");
 
 assert.equal(formatAliasPrefixProbe({found: true, block: 3, scanned: 4, blocks: 10,

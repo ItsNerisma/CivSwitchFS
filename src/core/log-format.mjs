@@ -159,7 +159,14 @@ export function resolveDrainOutcome(mode, progress, failure) {
         "storage-open-failed",
         "counter-unavailable",
         "no-slab-signal",
-        "slab-signal-incomplete"
+        "slab-signal-incomplete",
+        /*
+         * The drain spent the opens it was asked for. The counter-based signal cannot see a
+         * class-51 slab at all (the heap counters read page strides, not slabs), so a drain
+         * that did its work still ends without one. Reporting that as `no-slab-signal` reads
+         * like a failure in the log when it is the expected end of a measured drain.
+         */
+        "opens-spent"
     ];
 
     const opens = Number.isInteger(progress?.opens) ? progress.opens : 0;
@@ -185,9 +192,7 @@ export function formatDrainSummary(result) {
         "depth=" + (Number.isFinite(result?.depth) ? result.depth : "unavailable"),
         "slabs=" + (Number.isFinite(result?.slabEvents) ? result.slabEvents : "unavailable"),
         "state=" + stateBefore + "→" + stateAfter,
-        "verdict=" + (result?.verdict || "unavailable"),
-        "candidate-chunk=" + (Number.isInteger(result?.candidateChunkIndex)
-            ? result.candidateChunkIndex : "-")
+        "verdict=" + (result?.verdict || "unavailable")
     ];
 
     if (Number.isInteger(result?.yielded) && result.yielded > 0) {
