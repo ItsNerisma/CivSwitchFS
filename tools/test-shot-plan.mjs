@@ -547,5 +547,14 @@ assert.equal(ARRAY_BYTES < SIZE_CLASSES[51].stride, true, "it fits in one chunk"
 assert.equal(COPY_CHUNK_BYTES, 0x330, "the copy buffer's chunk");
 assert.equal(COPY_CHUNKS_PER_SLAB, 5, "five of them per page");
 
+/*
+ * A rate bench holds one rung, and the rung of interest is not the first: the ladder numbering
+ * starts at run 2 (0x670), so starting at run 3 is what puts the whole run on 0x1670.
+ */
+assert.deepEqual(planAimLadder({guardCount: 4, maxRunPages: 4, minRunPages: 3}).map(shot => shot.aim),
+                 [0x1670, 0x2670], "the ladder can start at the 0x1670 rung");
+assert.deepEqual(planAimLadder({guardCount: 4, maxRunPages: 4}).map(shot => shot.aim)[0], 0x670,
+                 "by default it starts at the first reachable rung");
+
 console.log("shot plan: " + replayCases + " replayed distances, " + hitShots + " planned hits, " +
     safeShots + " non-hit states, all safe.");

@@ -445,12 +445,19 @@ export function nextShotStreak({shorts = 0, verdict, needed = 1}) {
  * buffer past the array at eight chunks, where it can neither be hit nor damaged.
  */
 export function planAimLadder({guardCount = LADDER_GUARD_COUNT,
-    maxRunPages = LADDER_MAX_RUN_PAGES} = {}) {
+    maxRunPages = LADDER_MAX_RUN_PAGES, minRunPages = 1} = {}) {
     const guards = Math.max(0, Number(guardCount) | 0);
     const guardChunks = guards * 2;
     const shots = [];
+    const firstRunPages = Math.max(1, Number(minRunPages) | 0);
 
-    for (let runPages = 1; runPages <= maxRunPages; runPages++) {
+    /*
+     * A rate bench needs every attempt on the same rung, and the rung of interest is rarely the
+     * first one: with the ladder starting at run 1, a hit at 0x670 ends the run before 0x1670 is
+     * ever fired with a drain. Starting the plan at run 2 with SHOT_PLAN_HOLD_RUNG keeps the
+     * whole run on 0x1670, which is what makes a paired A/B possible inside one boot.
+     */
+    for (let runPages = firstRunPages; runPages <= maxRunPages; runPages++) {
         const aim = predictMarkerOffset({runPages: runPages, guardChunks: guardChunks});
 
         if (aim > 0) {
@@ -980,7 +987,13 @@ export function createFspIdentityConfig({shot = null, attempt = 1, pathSparePhas
      * so a miss cannot hide in a closed drain's dead array. The miss path still hunts the copy
      * header and compares block digests across both held handles.
      */
-    var DRAIN_OPENS_SCHEDULE = [0, 9, 10, 11];
+    /*
+     * Paired A/B against the ladder: the ladder spends two attempts per rung, so alternating
+     * drain-free and drained gives one control and one treatment at the same aim. The 2026-12-07
+     * run armed [0, 9, 10, 11] and both 0x1670 attempts carried a drain, which is exactly the
+     * comparison that cannot be read.
+     */
+    var DRAIN_OPENS_SCHEDULE = [0, 9, 0, 9];
     /*
      * Held mode normally frees the last drain so the candidate opens on a known chunk. Hold
      * all of them instead for the no-yield bench: every opened array stays readable, which
@@ -1412,7 +1425,12 @@ export function createFspIdentityConfig({shot = null, attempt = 1, pathSparePhas
      * identical shots at the first aim, and the ladder's whole safety argument rests on moving up
      * only after a proven miss.
      */
-    var SHOT_PLAN_HOLD_RUNG = false;
+    var SHOT_PLAN_HOLD_RUNG = true;
+    /*
+     * First run the aim ladder may fire. Run 2 is 0x670 and run 3 is 0x1670, so three holds
+     * the whole run on the rung a rate bench wants; one is the production plan.
+     */
+    var LADDER_MIN_RUN_PAGES = 3;
 
     /*
      * Two knobs that both move the aim is the one thing the plan must not allow: a rung
@@ -1636,6 +1654,7 @@ export function createFspIdentityConfig({shot = null, attempt = 1, pathSparePhas
         LADDER_HOLD_AFTER_HIT,
         SHOT_PLAN_MAX_GUARDS,
         SHOT_PLAN_HOLD_RUNG,
+        LADDER_MIN_RUN_PAGES,
         SHOT_PLAN_GUARD_DELAYS,
         FRAGMENT_ROLES,
         SPARE_PATH_ROLES,

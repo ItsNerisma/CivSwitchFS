@@ -1195,7 +1195,8 @@ function resolveShotPlan(runControl) {
      */
     const ladder = base.SHOT_PLAN_MODE === "ladder"
         ? {shots: planAimLadder({guardCount: base.LADDER_GUARD_COUNT,
-            maxRunPages: base.LADDER_MAX_RUN_PAGES}), unreachable: []}
+            maxRunPages: base.LADDER_MAX_RUN_PAGES,
+            minRunPages: base.LADDER_MIN_RUN_PAGES}), unreachable: []}
         : planSafeShots({maxRunPages: 4, maxGuards: base.SHOT_PLAN_MAX_GUARDS});
     const shots = [];
     const overBudget = [];
