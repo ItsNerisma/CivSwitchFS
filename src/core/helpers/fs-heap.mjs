@@ -83,7 +83,7 @@ export function chunkIndexFromAddress(address, {stride = ARRAY_CHUNK_BYTES,
  * Four shapes have been observed or are forced by the allocator:
  *
  *   live-array    a cache descriptor with a canonical block pointer: the array is open
- *   freed-array   a free-list node whose `+0x08` still reads 0x4000: this chunk was a
+ *   linked-array  a free-list node whose `+0x08` still reads 0x4000: this chunk was a
  *                 cache descriptor and was released
  *   free-node     a free-list node with no array fingerprint: linked, never held one here
  *   free          an all-zero chunk
@@ -129,8 +129,23 @@ export function describeArrayEntry(bytes, offset = 0) {
         return {kind: "other", ...fields};
     }
 
+    /*
+     * A 0x4000 length means a cache descriptor lives here. Two shapes wear it:
+     *
+     *   - the chunk is still on the free list, so +0x00 holds a link to another chunk and the
+     *     descriptor is stale (a storage was read and then closed);
+     *   - +0x00 is an offset, not a link, so this is a live descriptor: the payload's read
+     *     wrote it and the storage still owns the chunk.
+     *
+     * The console showed both on 2026-12-07: the read after an open turned a blank chunk into
+     * a descriptor, and reading +0x00 as a link then poisoned the free chain.
+     */
     if (length === CACHE_BLOCK_BYTES) {
-        return {kind: "freed-array", ...fields};
+        if (linked) {
+            return {kind: "linked-array", ...fields};
+        }
+
+        return {kind: "read-array", ...fields};
     }
 
     if (linked) {
@@ -174,7 +189,7 @@ export async function describeSlab({read, chunkAddress, stride = ARRAY_CHUNK_BYT
     }
 
     const fingerprints = chunks.filter(chunk => chunk.kind === "live-array" ||
-        chunk.kind === "freed-array").length;
+        chunk.kind === "linked-array").length;
 
     return {ok: true, slabBase: position.slabBase, index: position.index,
         stride, slabBytes, chunks, fingerprints,
@@ -444,7 +459,8 @@ function freeChain(chunks, slabBase, stride) {
     const targeted = new Set();
 
     for (const chunk of chunks) {
-        if (chunk.kind === "free" || chunk.kind === "live-array") {
+        if (chunk.kind === "free" || chunk.kind === "live-array" ||
+            chunk.kind === "read-array") {
             continue;
         }
 

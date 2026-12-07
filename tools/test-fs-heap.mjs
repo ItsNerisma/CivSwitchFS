@@ -233,8 +233,8 @@ const consoleSlab = await describeSlab({read: readerFor(consoleSlabImage()).read
 assert.equal(consoleSlab.ok, true, "the console slab decodes");
 assert.equal(consoleSlab.index, 0, "the endpoint array decodes to chunk 0");
 assert.deepEqual(consoleSlab.chunks.map(chunk => chunk.kind),
-                 ["live-array", "free-node", "freed-array", "freed-array", "freed-array",
-                     "freed-array", "other", "other"],
+                 ["live-array", "free-node", "linked-array", "linked-array", "linked-array",
+                     "linked-array", "other", "other"],
                  "live, linked and fingerprinted chunks stay apart");
 assert.equal(consoleSlab.fingerprints, 5, "one live array plus four released ones");
 assert.deepEqual(consoleSlab.live, {start: 0, length: 1}, "the live run is the one open array");

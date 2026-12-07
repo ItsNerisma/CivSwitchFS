@@ -45,8 +45,9 @@ import {chunkIndexFromAddress, describeSlab, diffSlabs, formatSlabChunk,
     formatSlabDelta, formatSlabSummary, harvestSlabNodes, walkFreeChain} from "../src/core/helpers/fs-heap.mjs";
 import {describeAnchor, probeStateHead} from "../src/core/helpers/fs-allocator.mjs";
 
-const {beginAllocationTracking, closeHandle, endAllocationTracking, freeTrackedAllocations, log,
-    openContentStorageDiagnostic, openFspSession} = coreRuntime;
+const {allocPage, beginAllocationTracking, closeHandle, endAllocationTracking,
+    freeTrackedAllocations, ipcStorageRead, log, openContentStorageDiagnostic,
+    openFspSession} = coreRuntime;
 
 /*
  * Storages opened one at a time and held, each followed by a read of the same slab, until the
@@ -282,6 +283,14 @@ async function runOpenSteps(fsMemory) {
 
                 await log(formatSlabDelta(diff, "step open " + step) + " · popped " + popped +
                     " · head-first=" + (head === poppedIndex ? "yes" : "no"));
+
+                /*
+                 * The candidate does open *and* read. If the read path takes a second
+                 * class-51 chunk, every auxiliary count derived from opens alone is short.
+                 */
+                const readDiff = await readAndDiff(open.handle, after);
+
+                await log(readDiff);
             }
 
             previous = after;
@@ -289,6 +298,7 @@ async function runOpenSteps(fsMemory) {
             if (after.chain.length === 0) {
                 trace.full = true;
                 await log("ORACLE slab is full after " + step + " held opens: every chunk is out of the free list.");
+                previous = await undoOne({handles, session, previous, trace});
             }
         }
     } finally {
@@ -302,6 +312,58 @@ async function runOpenSteps(fsMemory) {
     }
 
     return {summary: drainVerdict(trace, previous)};
+}
+
+/*
+ * Does reading the storage that just opened take another chunk? One 16-byte read, then the
+ * same slab again. A silent read keeps the open count sufficient for M1; a read that costs a
+ * chunk would have to be counted too.
+ */
+async function readAndDiff(handle, before) {
+    const buffer = allocPage(0x1000);
+    const read = ipcStorageRead(handle, 0, 16, buffer);
+
+    if (!read || read.error !== 0) {
+        return "ORACLE read: unavailable (transport=" + (read?.transport ?? "?") + " result=" +
+            (read?.error ?? "?") + ").";
+    }
+
+    const after = await describeSlab({read: readFsMemory, chunkAddress: before.slabBase});
+
+    return formatSlabDelta(diffSlabs(before, after), "read after open");
+}
+
+/*
+ * Close exactly one storage and open one again. The close should put its chunk back at the
+ * head of the chain and the open should take it straight back: that is what lets an attempt
+ * undo its own last auxiliary instead of leaving the list shifted for the next one.
+ */
+async function undoOne({handles, session, previous, trace}) {
+    if (handles.length === 0) {
+        return previous;
+    }
+
+    closeHandle(handles.pop());
+
+    const afterClose = await describeSlab({read: readFsMemory, chunkAddress: previous.slabBase});
+
+    await log(formatSlabDelta(diffSlabs(previous, afterClose), "close one"));
+
+    const reopen = openContentStorageDiagnostic(session);
+
+    if (!reopen.handle) {
+        await log("ORACLE reopen after close-one: refused.");
+        return afterClose;
+    }
+
+    handles.push(reopen.handle);
+
+    const afterReopen = await describeSlab({read: readFsMemory, chunkAddress: previous.slabBase});
+
+    await log(formatSlabDelta(diffSlabs(afterClose, afterReopen), "reopen one"));
+    trace.undoTested = true;
+
+    return afterReopen;
 }
 
 /*
@@ -468,8 +530,8 @@ function verdictLine(slab) {
     }
 
     return "ORACLE verdict: " + live + " live array" + (live === 1 ? "" : "s") + " from chunk " +
-        slab.live.start + " · " + freed + " released chunk" + (freed === 1 ? "" : "s") +
-        " still carr" + (freed === 1 ? "ies" : "y") + " an array fingerprint · free list of " +
+        slab.live.start + " · " + freed + " other chunk" + (freed === 1 ? "" : "s") +
+        " carry a 0x4000 cache descriptor (read then released) · free list of " +
         nodes + " chunk" + (nodes === 1 ? "" : "s") + " · s needs a before/after pair around one open.";
 }
 
