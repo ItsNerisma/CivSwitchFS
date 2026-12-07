@@ -4,7 +4,8 @@ import {DRAIN_MAIN_SESSION_LIMIT, formatDrainSummary, formatOpenFootprint,
     getArrayClassDrainProgress, heapCounterAt, needsDrainSessionRotation,
     resolveDrainOutcome} from "../log-format.mjs";
 
-const {allocPage, closeHandle, ipcStorageRead, openContentStorageDiagnostic, readAllocationCounters} = coreRuntime;
+const {allocPage, closeHandle, ipcStorageRead, openContentStorageDiagnostic, openFspSession,
+    readAllocationCounters} = coreRuntime;
 
 // ----- 0x600 array-class drain (L3.2) -----
 
@@ -14,14 +15,19 @@ const {allocPage, closeHandle, ipcStorageRead, openContentStorageDiagnostic, rea
  * @param {object} input Drain config, IPC inputs, owned handle array and optional summary callback.
  * @returns {Promise<object>} Structured success or failure result; expected failures do not throw.
  */
-export async function runArrayClassDrain({config, drainStorages, onSummary, overflowSession, pktBuf,
+export async function runArrayClassDrain({config, drainSessions = [], drainStorages, onSummary, pktBuf,
     rootSession}) {
     const deltas = [];
     const observedDeltas = [];
     /*
      * A boot needs more free class-51 chunks drained than one session may hold, so the drain
-     * continues on a second session when the first refuses. The pool is global, so the
-     * geometry does not care which session asked.
+     * continues on a second session when the first fills up. The overflow has to be a *new*
+     * fsp-srv session: a clone of the root shares its parent's object table and refuses the
+     * eighth content storage with cmif 0x328e02, measured on 2026-12-07. The pool is global,
+     * so the geometry does not care which session asked.
+     *
+     * The session outlives the drain, because closing it would close its storages and return
+     * the chunks this drain exists to consume; the caller owns it through `drainSessions`.
      */
     let drainSession = rootSession;
     let sessionOpens = 0;
@@ -101,24 +107,32 @@ export async function runArrayClassDrain({config, drainStorages, onSummary, over
         const opens = openIndex + 1;
 
         /* The main session keeps two slots free: the pin and the candidate both open there. */
-        const sessionLimit = drainSession === overflowSession ? undefined : DRAIN_MAIN_SESSION_LIMIT;
+        const sessionLimit = drainSession === rootSession ? DRAIN_MAIN_SESSION_LIMIT : undefined;
 
-        if (needsDrainSessionRotation(sessionOpens, sessionLimit) && overflowSession &&
-            drainSession !== overflowSession) {
-            drainSession = overflowSession;
-            sessionOpens = 0;
-            await verboseLog("DRAIN: session rotated at open " + opens + " after a full session");
+        if (needsDrainSessionRotation(sessionOpens, sessionLimit)) {
+            const fresh = openOverflowSession(drainSessions);
+
+            if (fresh) {
+                drainSession = fresh;
+                sessionOpens = 0;
+                await verboseLog("DRAIN: fresh session opened at open " + opens +
+                    " after a full session");
+            }
         }
 
         let openError = openOnSession(drainSession);
         let storageHandle = openError.handle;
 
-        if (!storageHandle && overflowSession && drainSession !== overflowSession) {
-            drainSession = overflowSession;
-            sessionOpens = 0;
-            await verboseLog("DRAIN: session rotated at open " + opens + " after a refusal");
-            openError = openOnSession(drainSession);
-            storageHandle = openError.handle;
+        if (!storageHandle && drainSession === rootSession) {
+            const fresh = openOverflowSession(drainSessions);
+
+            if (fresh) {
+                drainSession = fresh;
+                sessionOpens = 0;
+                await verboseLog("DRAIN: fresh session opened at open " + opens + " after a refusal");
+                openError = openOnSession(drainSession);
+                storageHandle = openError.handle;
+            }
         }
 
         if (storageHandle) {
@@ -201,6 +215,20 @@ export async function runArrayClassDrain({config, drainStorages, onSummary, over
  * consumed rather than left lazy. Transient then releases the handles before the copy waves;
  * held keeps them open through the alias readback, which is what a held-state bench needs.
  */
+/*
+ * A new fsp-srv session for the drain overflow. It is recorded in `drainSessions` so cleanup
+ * closes it after the alias readback, never before: its storages hold the drained chunks.
+ */
+function openOverflowSession(drainSessions) {
+    const session = openFspSession();
+
+    if (session) {
+        drainSessions.push(session);
+    }
+
+    return session;
+}
+
 /* One content-storage open, on whichever session is currently draining. */
 function openOnSession(session) {
     return openContentStorageDiagnostic(session);

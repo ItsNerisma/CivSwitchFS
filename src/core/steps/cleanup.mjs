@@ -205,6 +205,7 @@ export async function cleanupScratchAndHandles({
     candidateCacheRetired,
     retainedEndpointActive,
     domainSession,
+    drainSessions = [],
     drainStorages = [],
     extentTriggerHandle,
     extraStorages,
@@ -265,6 +266,11 @@ export async function cleanupScratchAndHandles({
 
         for (let storageIndex = 0; storageIndex < drainStorages.length; storageIndex++) {
             addCloseTarget(drainStorages[storageIndex], "drain-storage-" + storageIndex);
+        }
+
+        /* After its storages: a session closed first would take them with it. */
+        for (let sessionIndex = 0; sessionIndex < drainSessions.length; sessionIndex++) {
+            addCloseTarget(drainSessions[sessionIndex], "drain-session-" + sessionIndex);
         }
 
         addCloseTarget(storageHandle, "storage");

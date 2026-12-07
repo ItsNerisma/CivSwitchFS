@@ -81,6 +81,7 @@ export async function openFspSessions({helpers}) {
     const handles = {
         auxiliaryStorageHandle: 0,
         candidateHandle: 0,
+        drainSessions: [],
         drainStorages: [],
         extentTriggerHandle: 0,
         extraStorages: [],
