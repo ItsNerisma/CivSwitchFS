@@ -988,12 +988,14 @@ export function createFspIdentityConfig({shot = null, attempt = 1, pathSparePhas
      * header and compares block digests across both held handles.
      */
     /*
-     * Paired A/B against the ladder: the ladder spends two attempts per rung, so alternating
-     * drain-free and drained gives one control and one treatment at the same aim. The 2026-12-07
-     * run armed [0, 9, 10, 11] and both 0x1670 attempts carried a drain, which is exactly the
-     * comparison that cannot be read.
+     * Paired A/B, treatment first.
+     *
+     * A hit ends the run: it promotes and the payload is done. So a control that hits costs the
+     * whole bench, which is what the 2026-12-07 13:23 run did - armed [0, 9, 0, 9] at 0x1670,
+     * it aliased on attempt 1 and never fired a drained shot. Opening with the drains measures
+     * the treatment twice, then a miss streak proves the rung is still fireable without them.
      */
-    var DRAIN_OPENS_SCHEDULE = [0, 9, 0, 9];
+    var DRAIN_OPENS_SCHEDULE = [9, 9, 0, 0];
     /*
      * Held mode normally frees the last drain so the candidate opens on a known chunk. Hold
      * all of them instead for the no-yield bench: every opened array stays readable, which
