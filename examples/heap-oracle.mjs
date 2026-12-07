@@ -65,6 +65,14 @@ const DRAIN_OPENS = 16;
 const STORAGES_PER_SESSION = 4;
 
 /*
+ * Two measurements, two modes, because they interfere. A read writes the 0x4000 descriptor
+ * into the chunk this very slab just handed out, and a descriptor at +0x00 reads like a link
+ * in the free chain, so a drain measured with reads in the loop reports a chain that never
+ * empties. "drain" measures the drain and stops short; "read" measures what a read costs.
+ */
+const PROBE_MODE = "drain";
+
+/*
  * Reading the allocator state lives in the module's image, and the retained endpoint does not
  * reach it: three console runs died on that read, on two different module bases, including
  * the one corroborated by the array landing page-aligned inside the pool. Heap pages read
@@ -287,10 +295,14 @@ async function runOpenSteps(fsMemory) {
                 /*
                  * The candidate does open *and* read. If the read path takes a second
                  * class-51 chunk, every auxiliary count derived from opens alone is short.
+                 * Only measured in "read" mode: the descriptor it writes would otherwise
+                 * pose as a chain link in the drain this same run is counting.
                  */
-                const readDiff = await readAndDiff(open.handle, after);
+                if (PROBE_MODE === "read") {
+                    const readDiff = await readAndDiff(open.handle, after);
 
-                await log(readDiff);
+                    await log(readDiff);
+                }
             }
 
             previous = after;
