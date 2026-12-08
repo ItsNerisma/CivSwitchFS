@@ -206,13 +206,15 @@ const PHASE_MIX_MAX_LIGHTS = 150;
  */
 const ENTRY_DRAIN_MAX_LIGHTS = 480;
 /*
- * 0x170000 measured 2026-12-08: at 0x110000 the drain ate the hold's whole budget
- * (bulk=0/0), the wave started at base=0x93870 instead of the historical ~0xF46A0, and the
- * sweep froze on its fourth attempt at the service's working floor. At 0x170000 the drain
- * takes ~315 lights, the hold keeps a small pinning budget of its own, the late mix
- * inherits only the tail, and the wave's base lands back near its historical value.
+ * 0x110000 measured 2026-12-08: the arena's bottom sits near 425 light-chunks and the mix
+ * must reach it, so the drain takes the lion's share (~372 lights) and the mix inherits a
+ * tail of ~33 that fits well inside the wave's free floor. At 0x170000 the mix's headroom
+ * ended two lights short of the bottom, twice. The starved base this floor once cost
+ * (0x93870, hold trimmed to zero) is repaid by the span release's page return
+ * (back=0x1B220 since the session close): the base lands near 0xAEA90, about four sweep
+ * attempts above the service's working floor.
  */
-const ENTRY_DRAIN_FLOOR_BYTES = 0x170000;
+const ENTRY_DRAIN_FLOOR_BYTES = 0x110000;
 /*
  * The hold population. cmd 2 costs 0x1B48 and a session holds 499 of them (measured, the
  * 500th fails with 0xdbdabe02); 480 leaves margin. The commit's own block cache has to stay
@@ -2854,10 +2856,33 @@ async function runGroomingPipeline(readerSession, packet) {
     note("5 reservation burst: objects=" + synchronizerObjects +
         " pages=" + (1 + plan.spanPages) + " permanent=" + ORDER.synchronizerPermanent);
 
-    const synchronizer = openBurst(arena, packet, synchronizerObjects);
+    /*
+     * Two bursts, two sessions. P's page opens on the arena: its temporaries retire at
+     * 5b, its permanent holds the page to the wave. The span's pages open on a session of
+     * their own, because the fork's release is one CloseObject de groupe -- the owner's
+     * handle -- and the session's teardown is what can hand the emptied pages back to the
+     * central heap. Closing the objects one by one measurably does not: 3328 individual
+     * closes returned one page out of twenty-six (back=0x1080, 2026-12-08).
+     */
+    const synchronizer = openBurst(arena, packet, PAGE_OBJECTS);
 
     if (!synchronizer.ok) {
         note("PIPELINE: synchronizer failed (" + synchronizer.detail + ")");
+        return;
+    }
+
+    const spanArena = createArena(packet);
+
+    if (!spanArena) {
+        note("PIPELINE: span session could not be opened");
+        return;
+    }
+
+    const spanBurst = openBurst(spanArena, packet, PAGE_OBJECTS * plan.spanPages);
+
+    if (!spanBurst.ok) {
+        note("PIPELINE: span burst failed (" + spanBurst.detail + ")");
+        closeHandle(spanArena.session);
         return;
     }
 
@@ -2889,12 +2914,10 @@ async function runGroomingPipeline(readerSession, packet) {
         }
     }
 
-    const spanHeld = synchronizer.objects.slice(PAGE_OBJECTS);
-
     const pageP = sampleFree(readerSession, packet);
 
     await step("5b page P", pageP, "retired=" + retired + "/" + (PAGE_OBJECTS - 1) +
-        " held=" + spanHeld.length +
+        " held=" + spanBurst.objects.length +
         " permanent=" + hex(synchronizer.objects[ORDER.synchronizerPermanent]));
     last = pageP;
 
@@ -3011,33 +3034,49 @@ async function runGroomingPipeline(readerSession, packet) {
      * the fresh span out of its head, and the victim takes the position the crossing
      * vacates -- the guards-and-trigger law of P, one level up.
      *
-     * The class-2 arena releases an emptied page lazily, at its next allocation: closing
-     * 3328 objects returned one page and left twenty-five pending (measured 2026-12-08,
-     * back=0x1080 against ~0x1A000 held). One class-2 open after the closes is the wake
-     * trigger -- the same single that step 5c0 always was -- and the settle lets the
-     * accounting pass hand the pages back before the mix asks for them.
+     * One handle close does the whole release: the span session's teardown destroys its
+     * 3328 objects and their pages in a single pass, the fork's CloseObject de groupe.
+     * The individual closes measurably do not return the pages (back=0x1080 against
+     * ~0x1A000 held, 2026-12-08); the teardown is the last untested path. The wake single
+     * and the settle give the accounting a moment after it, and the back reading says
+     * whether the pages reached the central heap.
      */
     const beforeSpanRelease = sampleFree(readerSession, packet);
 
-    let releasedSpan = 0;
-
-    for (const object of spanHeld) {
-        if (closeDomainObjectNow(synchronizer.session, object, packet) === 0) {
-            releasedSpan++;
-        }
-    }
-
+    /*
+     * The teardown frees the memory asynchronously: the counter read 0x1080 of ~0x1A000
+     * within a 5 ms settle (2026-12-08) while the cleanup's full recovery, seconds later,
+     * proved everything had been released -- the session close itself works, and its
+     * return value means something else than the svc result. Poll for the return instead
+     * of trusting one settle: the mix's tail is funded by these pages coming back, and the
+     * crossing must fire after they are central, or it carves the general region instead.
+     */
+    const spanCloseReturn = Number(closeHandle(spanArena.session)) >>> 0;
     const wakeSingle = openBurst(arena, packet, 1);
 
-    await waitMs(SETTLE_MS);
+    let spanBack = null;
+    let spanPolls = 0;
+    let spanReleased = sampleFree(readerSession, packet);
 
-    const spanReleased = sampleFree(readerSession, packet);
-    const spanBack = beforeSpanRelease.ok && spanReleased.ok ?
-        spanReleased.free - beforeSpanRelease.free : null;
+    for (let poll = 0; poll < 8; poll++) {
+        await waitMs(10);
+        spanPolls++;
+
+        spanReleased = sampleFree(readerSession, packet);
+        const back = beforeSpanRelease.ok && spanReleased.ok ?
+            spanReleased.free - beforeSpanRelease.free : null;
+
+        if (spanBack !== null && back === spanBack) {
+            break;
+        }
+
+        spanBack = back;
+    }
 
     await step("6r span release", spanReleased,
-               "objects=" + releasedSpan + "/" + spanHeld.length +
+               "session=0x" + spanCloseReturn.toString(16) +
         " wake=" + (wakeSingle.ok ? "open" : "failed") +
+        " polls=" + spanPolls +
         (spanBack === null ? "" : " back=" + hex(spanBack)));
     last = spanReleased;
 
