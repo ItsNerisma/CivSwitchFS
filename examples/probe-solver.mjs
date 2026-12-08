@@ -12,6 +12,7 @@
  * What the log must show, in order:
  *
  *   0 recount       free=0x3A15C0    the boot state, stable after a reboot
+ *   0b drain        cached to front  the span class's recycled inventory, emptied at the entry
  *   1 conditioning  -0x1DB20         8 cmd 2 and 8 cmd 200, first-run value
  *   2 groups        -0x17250         8 groups of 59 class-13 objects
  *   2b parking      -0xAFE0          11 class-2 pages
@@ -189,6 +190,15 @@ const TARGET_BYTES_ESTIMATE = 0x1B30;
  */
 const DRAIN_MAX_SPANS = 100;
 const WAVE_FREE_FLOOR_BYTES = 0x80000;
+/*
+ * The entry drain's guards. The recycled inventory measured at least ninety blocks, as large
+ * as the wave's whole slack, so it is emptied at the entry, where the heap can afford it.
+ * The floor keeps the pipeline's untrimmable remainder: the rooms the hold cannot give up
+ * measured ~0x106000 after the bulk hold, and the drain never opens the span that would land
+ * under it.
+ */
+const ENTRY_DRAIN_MAX_SPANS = 400;
+const ENTRY_DRAIN_FLOOR_BYTES = 0x110000;
 /*
  * The hold population. cmd 2 costs 0x1B48 and a session holds 499 of them (measured, the
  * 500th fails with 0xdbdabe02); 480 leaves margin. The commit's own block cache has to stay
@@ -395,6 +405,84 @@ function classifyTargetCost(delta, expected) {
     }
 
     return "between";
+}
+
+/*
+ * The span-class drain, as a reusable instrument. The span class serves its recycled blocks
+ * before it takes pages, and the victim needs the page take -- the carve into the retired
+ * region above P -- so every span this loop opens and keeps removes one recycled block from
+ * the class inventory, and the first open whose delta charges pages ("front") is the
+ * inventory's end. The loop stops at the first front, at a session-table cap (spilling to a
+ * fresh arena keeps the drain going; the same reply on a fresh arena means the cap follows
+ * the storages themselves and no session can go further), at the span guard, or at the free
+ * floor -- never opening the span that would land under it, because the service freezes
+ * below its working room (measured 2026-12-08, drain 89, free ~0x67000).
+ */
+function drainSpanClass(readerSession, packet, arena, label, floorBytes, maxSpans) {
+    const entries = [];
+    const arenas = [];
+    let session = arena;
+    let openedOnSession = 0;
+    let front = null;
+    let capResult = 0;
+
+    while (!front && entries.length < maxSpans) {
+        const before = sampleFree(readerSession, packet);
+
+        if (before.ok && before.free - TARGET_BYTES_ESTIMATE < floorBytes) {
+            note("PIPELINE: " + label + " drain stopped at the free floor, free=" +
+                hex(before.free) + " floor=" + hex(floorBytes));
+            break;
+        }
+
+        const opened = openDomainCommand(session.session, session.root, HEAVY_CMD, packet);
+
+        if (!opened.ok) {
+            const capped = opened.result === 0x328E02;
+
+            if (capped && openedOnSession > 0) {
+                const spill = createArena(packet);
+
+                if (spill) {
+                    arenas.push(spill);
+                    session = spill;
+                    openedOnSession = 0;
+                    note(label + " drain: session table full, spilled to a fresh arena");
+                    continue;
+                }
+
+                note("PIPELINE: " + label + " drain spill failed, no fresh arena could be opened");
+                break;
+            }
+
+            if (capped) {
+                capResult = opened.result;
+            }
+
+            note("PIPELINE: " + label + " drain " + entries.length + " failed result=" +
+                hex(opened.result) + " transport=" + hex(opened.transport));
+            break;
+        }
+
+        const after = sampleFree(readerSession, packet);
+        const delta = before.ok && after.ok ? before.free - after.free : null;
+        const cost = classifyTargetCost(delta, TARGET_BYTES_ESTIMATE);
+
+        note(label + " drain " + entries.length + ": delta=" +
+            (delta === null ? "?" : signedHex(delta)) + " " + cost);
+
+        entries.push({session: session.session, object: opened.object});
+        openedOnSession += 1;
+
+        if (cost === "front") {
+            front = {session: session.session, object: opened.object};
+        } else if (openedOnSession >= ORDER.targets) {
+            note("PIPELINE: " + label + " drain guard reached without a cap reply");
+            break;
+        }
+    }
+
+    return {entries, arenas, front, capResult};
 }
 
 function hex(value) {
@@ -2474,8 +2562,30 @@ async function runGroomingPipeline(readerSession, packet) {
     note("0 recount free=" + hex(last.free) + " arena root=" + hex(arena.root));
 
     /*
-     * The plan, computed from the entry reading. It is logged before anything allocates, so a
-     * run that goes wrong still shows which volumes the heap asked for.
+     * 0b. The span-class drain: empty the recycled inventory at the entry, where the heap
+     * can afford it. The inventory measured at least ninety blocks, as large as the wave's
+     * whole slack (2026-12-08), so step 6 can never drain it in place. Every span opened here
+     * is kept, and the first "front" is the inventory's end -- the depth this boot exists to
+     * measure. That span is NOT the victim: it carves wherever the entry's free extents are,
+     * long before P exists; it only marks the bin's bottom. The victim is the step 6 open,
+     * after the slab. The plan runs after the drain and sizes the hold from what is left, so
+     * the perturbation the drained slots leave in the page shape reads out of this boot's
+     * own pin reading: if the grooming absorbs it, the pin stays exact; if not, the mismatch
+     * is the perturbation, measured.
+     */
+    const preDrain = drainSpanClass(readerSession, packet, arena, "0b",
+                                    ENTRY_DRAIN_FLOOR_BYTES, ENTRY_DRAIN_MAX_SPANS);
+
+    last = sampleFree(readerSession, packet);
+
+    await step("0b drain", last,
+               "drains=" + (preDrain.front ? preDrain.entries.length - 1 : preDrain.entries.length) +
+        " front=" + (preDrain.front ? "yes" : "none") +
+        (preDrain.capResult ? " cap=" + hex(preDrain.capResult) : ""));
+
+    /*
+     * The plan, computed from the reading the drain left. It is logged before anything else
+     * allocates, so a run that goes wrong still shows which volumes the heap asked for.
      */
     const plan = planGroom(last.free);
 
@@ -2820,16 +2930,13 @@ async function runGroomingPipeline(readerSession, packet) {
     last = unparked;
 
     /*
-     * 6. The drain loop. The span above P is not obtained by hoping: the span class serves its
-     * recycled blocks first, and every logged run served all ten targets from them ("cached"
-     * 580 times, "front" never), so the aim pointed at dead space. Every storage opened here
-     * and kept removes one recycled block from the class inventory, and the first open whose
-     * delta charges pages ("front") is the span carved from the retired region -- the block
-     * that starts at P + 0x1000, the victim by construction. The loop is its own measurement:
-     * each iteration logs its delta, so the inventory's depth and the cap's nature come out of
-     * this boot's log without a second run. Nothing is released between the parking and this
-     * point, for the same reason as before: a span handed back is a span the class could take
-     * instead.
+     * 6. The mop-up: whatever the game put back into the span class since the entry drain.
+     * With the inventory emptied at 0b, the refill is all that stands between this open and
+     * the page level, so the loop drains it and the first front here is the victim -- the
+     * carve into the retired region above P, by construction. A refill larger than the wave's
+     * slack stops at the floor and the wave is skipped, measuring instead of crashing. Nothing
+     * is released between the parking and this point, as before: a span handed back is a span
+     * the class could take instead.
      */
     const targets = [];
     const drainArenas = [];
@@ -2868,83 +2975,19 @@ async function runGroomingPipeline(readerSession, packet) {
         " spawn=" + slabSpawned +
         " free=" + hex(slabSample.ok ? slabSample.free : 0));
 
-    let drainSession = arena;
-    let drainOnSession = 0;
-    let victim = null;
-    let capResult = 0;
+    const mopped = drainSpanClass(readerSession, packet, arena, "6",
+                                  WAVE_FREE_FLOOR_BYTES, DRAIN_MAX_SPANS);
 
-    while (!victim && targets.length < DRAIN_MAX_SPANS) {
-        const beforeDrain = sampleFree(readerSession, packet);
-
-        /*
-         * The floor belongs to the loop, not only to the wave gate: the 100-span run kept
-         * draining past it and the service ran out of working room at drain 89, freezing the
-         * console with the counter at ~0x67000 (measured 2026-12-08). One more span is never
-         * worth a boot.
-         */
-        if (beforeDrain.ok && beforeDrain.free - TARGET_BYTES_ESTIMATE < WAVE_FREE_FLOOR_BYTES) {
-            note("PIPELINE: drain stopped at the free floor, free=" + hex(beforeDrain.free) +
-                " floor=" + hex(WAVE_FREE_FLOOR_BYTES));
-            break;
-        }
-
-        const opened = openDomainCommand(drainSession.session, drainSession.root, HEAVY_CMD, packet);
-
-        if (!opened.ok) {
-            const capped = opened.result === 0x328E02;
-
-            /*
-             * A cap reply from a session that already served one storage means its table is
-             * full: spill to a fresh arena and keep draining there. The same reply on a fresh
-             * arena means the cap follows the storages themselves, service-side, and no
-             * session can go further.
-             */
-            if (capped && drainOnSession > 0) {
-                const spill = createArena(packet);
-
-                if (spill) {
-                    drainArenas.push(spill);
-                    drainSession = spill;
-                    drainOnSession = 0;
-                    note("6 drain: session table full, spilled to a fresh arena");
-                    continue;
-                }
-
-                note("PIPELINE: drain spill failed, no fresh arena could be opened");
-                break;
-            }
-
-            if (capped) {
-                capResult = opened.result;
-            }
-
-            note("PIPELINE: drain " + targets.length + " failed result=" + hex(opened.result) +
-                " transport=" + hex(opened.transport));
-            break;
-        }
-
-        const afterDrain = sampleFree(readerSession, packet);
-        const delta = beforeDrain.ok && afterDrain.ok ? beforeDrain.free - afterDrain.free : null;
-        const cost = classifyTargetCost(delta, TARGET_BYTES_ESTIMATE);
-        const entry = {session: drainSession.session, object: opened.object};
-
-        note("6 drain " + targets.length + ": delta=" + (delta === null ? "?" : signedHex(delta)) +
-            " " + cost);
-
+    for (const entry of mopped.entries) {
         targets.push(entry);
-        drainOnSession += 1;
-
-        if (cost === "front") {
-            victim = entry;
-        } else if (drainOnSession >= ORDER.targets) {
-            /*
-             * The per-session guard only trips if the cap reply stops coming: the table's
-             * size model is off, and the next open would be a guess.
-             */
-            note("PIPELINE: drain guard reached without a cap reply");
-            break;
-        }
     }
+
+    for (const spill of mopped.arenas) {
+        drainArenas.push(spill);
+    }
+
+    const victim = mopped.front;
+    const capResult = mopped.capResult;
 
     const targeted = sampleFree(readerSession, packet);
 
@@ -3031,6 +3074,8 @@ async function runGroomingPipeline(readerSession, packet) {
     /* The drains and the victim are domain objects on their arena's table, never raw handles. */
     targets.forEach(entry => closeDomainObjectNow(entry.session, entry.object, packet));
     drainArenas.forEach(spill => closeHandle(spill.session));
+    preDrain.entries.forEach(entry => closeDomainObjectNow(entry.session, entry.object, packet));
+    preDrain.arenas.forEach(spill => closeHandle(spill.session));
     releaseBurst(fired.kick, packet);
     releaseBurst(pin, packet);
     releaseBurst(fine, packet);
