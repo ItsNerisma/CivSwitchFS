@@ -12,7 +12,6 @@
  * What the log must show, in order:
  *
  *   0 recount       free=0x3A15C0    the boot state, stable after a reboot
- *   0b drain        cached to front  the span class's recycled inventory, emptied at the entry
  *   1 conditioning  -0x1DB20         8 cmd 2 and 8 cmd 200, first-run value
  *   2 groups        -0x17250         8 groups of 59 class-13 objects
  *   2b parking      -0xAFE0          11 class-2 pages
@@ -22,7 +21,7 @@
  *   5 synchronizer  -0x20            one chunk, no page
  *   5c page filled  -0xFE0           127 children in the permanent's page
  *   5d page release release=~0xCFB0   the block, the fine burst and the parking go together
- *   6 drain loop    drains to front  keeps spans open until one carves the region above P
+ *   6 phase mix    lights to front  then one storage: the victim at P + 0x1000
  *   7 wave          sweep f=6..0               a class-42 page carved in the window
  *   7 trigger       reply=0x2eec02
  *   7 readback      aliased          the header landed at 0x1400000
@@ -183,22 +182,20 @@ const ORDER = {
  */
 const TARGET_BYTES_ESTIMATE = 0x1B30;
 /*
- * The drain loop's guards. Each kept drain is 0x1B30 of the wave's working room, and past
- * runs left the wave about 0xF0000, so the loop stops at DRAIN_MAX_SPANS even without a
- * victim. Below WAVE_FREE_FLOOR_BYTES the sweep has no room for its own transients and the
- * commit's dirty blocks, so the wave is skipped rather than fired into starvation.
+ * The free floor: below it the sweep has no room for its own transients and the commit's
+ * dirty blocks, and the service freezes under its working room (measured 2026-12-08, drain
+ * 89, free ~0x67000). The phase mix stops there and the wave is skipped rather than fired
+ * into starvation.
  */
-const DRAIN_MAX_SPANS = 100;
 const WAVE_FREE_FLOOR_BYTES = 0x80000;
 /*
- * The entry drain's guards. The recycled inventory measured at least ninety blocks, as large
- * as the wave's whole slack, so it is emptied at the entry, where the heap can afford it.
- * The floor keeps the pipeline's untrimmable remainder: the rooms the hold cannot give up
- * measured ~0x106000 after the bulk hold, and the drain never opens the span that would land
- * under it.
+ * The late phase mix, in lights: they share the span class, and one session holds 499 of
+ * them (measured), so the mix needs no spill arenas. PHASE_MIX_MAX_LIGHTS only backstops
+ * it -- the free floor stops the mix first if the class's remainder is larger than the
+ * wave can spare.
  */
-const ENTRY_DRAIN_MAX_SPANS = 400;
-const ENTRY_DRAIN_FLOOR_BYTES = 0x110000;
+const LIGHT_BYTES_ESTIMATE = 0x1C48;
+const PHASE_MIX_MAX_LIGHTS = 150;
 /*
  * The hold population. cmd 2 costs 0x1B48 and a session holds 499 of them (measured, the
  * 500th fails with 0xdbdabe02); 480 leaves margin. The commit's own block cache has to stay
@@ -408,81 +405,80 @@ function classifyTargetCost(delta, expected) {
 }
 
 /*
- * The span-class drain, as a reusable instrument. The span class serves its recycled blocks
- * before it takes pages, and the victim needs the page take -- the carve into the retired
- * region above P -- so every span this loop opens and keeps removes one recycled block from
- * the class inventory, and the first open whose delta charges pages ("front") is the
- * inventory's end. The loop stops at the first front, at a session-table cap (spilling to a
- * fresh arena keeps the drain going; the same reply on a fresh arena means the cap follows
- * the storages themselves and no session can go further), at the span guard, or at the free
- * floor -- never opening the span that would land under it, because the service freezes
- * below its working room (measured 2026-12-08, drain 89, free ~0x67000).
+ * The late phase mix, as an instrument: open lights one at a time, each delta sampled and
+ * classified, and stop at the first one that charges pages ("front") -- the span class's
+ * boundary, crossed while the hole is the only free run below the wave's slack. A light that
+ * reads "cached" came from the class's current-span remainder; one that reads "front"
+ * carved the fresh span. The mix never opens the light that would land under the free
+ * floor: the service freezes below its working room (measured 2026-12-08).
  */
-function drainSpanClass(readerSession, packet, arena, label, floorBytes, maxSpans) {
+function saturateSpanClass(readerSession, packet, arena, label, floorBytes, maxLights) {
     const entries = [];
-    const arenas = [];
-    let session = arena;
-    let openedOnSession = 0;
-    let front = null;
-    let capResult = 0;
+    let boundary = null;
 
-    while (!front && entries.length < maxSpans) {
+    while (!boundary && entries.length < maxLights) {
         const before = sampleFree(readerSession, packet);
 
-        if (before.ok && before.free - TARGET_BYTES_ESTIMATE < floorBytes) {
-            note("PIPELINE: " + label + " drain stopped at the free floor, free=" +
+        if (before.ok && before.free - LIGHT_BYTES_ESTIMATE < floorBytes) {
+            note("PIPELINE: " + label + " mix stopped at the free floor, free=" +
                 hex(before.free) + " floor=" + hex(floorBytes));
             break;
         }
 
-        const opened = openDomainCommand(session.session, session.root, HEAVY_CMD, packet);
+        const opened = openDomainCommand(arena.session, arena.root, LIGHT_CMD, packet);
 
         if (!opened.ok) {
-            const capped = opened.result === 0x328E02;
-
-            if (capped && openedOnSession > 0) {
-                const spill = createArena(packet);
-
-                if (spill) {
-                    arenas.push(spill);
-                    session = spill;
-                    openedOnSession = 0;
-                    note(label + " drain: session table full, spilled to a fresh arena");
-                    continue;
-                }
-
-                note("PIPELINE: " + label + " drain spill failed, no fresh arena could be opened");
-                break;
-            }
-
-            if (capped) {
-                capResult = opened.result;
-            }
-
-            note("PIPELINE: " + label + " drain " + entries.length + " failed result=" +
+            note("PIPELINE: " + label + " mix " + entries.length + " failed result=" +
                 hex(opened.result) + " transport=" + hex(opened.transport));
             break;
         }
 
         const after = sampleFree(readerSession, packet);
         const delta = before.ok && after.ok ? before.free - after.free : null;
-        const cost = classifyTargetCost(delta, TARGET_BYTES_ESTIMATE);
+        const cost = classifyTargetCost(delta, LIGHT_BYTES_ESTIMATE);
 
-        note(label + " drain " + entries.length + ": delta=" +
+        note(label + " mix " + entries.length + ": delta=" +
             (delta === null ? "?" : signedHex(delta)) + " " + cost);
 
-        entries.push({session: session.session, object: opened.object});
-        openedOnSession += 1;
+        const light = {session: arena.session, object: opened.object};
 
         if (cost === "front") {
-            front = {session: session.session, object: opened.object};
-        } else if (openedOnSession >= ORDER.targets) {
-            note("PIPELINE: " + label + " drain guard reached without a cap reply");
-            break;
+            boundary = light;
+        } else {
+            entries.push(light);
         }
     }
 
-    return {entries, arenas, front, capResult};
+    return {entries, boundary};
+}
+
+/*
+ * The crossing light holds the fresh span's first position. Closing it returns that chunk
+ * -- or, if it was the span's only allocation, the span itself, and the next carve takes
+ * the same page back. Either path puts the storage that follows at the same address: the
+ * first position of the span the hole served, P + 0x1000, the victim by construction. The
+ * delta tells which path ran: pure chunks say the storage took the vacated chunk, a page
+ * charge says the span returned and the storage re-carved it.
+ */
+function nameVictim(readerSession, packet, arena, boundaryLight) {
+    closeDomainObjectNow(boundaryLight.session, boundaryLight.object, packet);
+
+    const before = sampleFree(readerSession, packet);
+    const opened = openDomainCommand(arena.session, arena.root, HEAVY_CMD, packet);
+
+    if (!opened.ok) {
+        note("PIPELINE: victim open failed result=" + hex(opened.result) +
+            " transport=" + hex(opened.transport));
+        return {ok: false, entry: null, delta: null};
+    }
+
+    const after = sampleFree(readerSession, packet);
+    const delta = before.ok && after.ok ? before.free - after.free : null;
+
+    note("6 victim: delta=" + (delta === null ? "?" : signedHex(delta)) +
+        " " + classifyTargetCost(delta, TARGET_BYTES_ESTIMATE));
+
+    return {ok: true, entry: {session: arena.session, object: opened.object}, delta};
 }
 
 function hex(value) {
@@ -2562,30 +2558,8 @@ async function runGroomingPipeline(readerSession, packet) {
     note("0 recount free=" + hex(last.free) + " arena root=" + hex(arena.root));
 
     /*
-     * 0b. The span-class drain: empty the recycled inventory at the entry, where the heap
-     * can afford it. The inventory measured at least ninety blocks, as large as the wave's
-     * whole slack (2026-12-08), so step 6 can never drain it in place. Every span opened here
-     * is kept, and the first "front" is the inventory's end -- the depth this boot exists to
-     * measure. That span is NOT the victim: it carves wherever the entry's free extents are,
-     * long before P exists; it only marks the bin's bottom. The victim is the step 6 open,
-     * after the slab. The plan runs after the drain and sizes the hold from what is left, so
-     * the perturbation the drained slots leave in the page shape reads out of this boot's
-     * own pin reading: if the grooming absorbs it, the pin stays exact; if not, the mismatch
-     * is the perturbation, measured.
-     */
-    const preDrain = drainSpanClass(readerSession, packet, arena, "0b",
-                                    ENTRY_DRAIN_FLOOR_BYTES, ENTRY_DRAIN_MAX_SPANS);
-
-    last = sampleFree(readerSession, packet);
-
-    await step("0b drain", last,
-               "drains=" + (preDrain.front ? preDrain.entries.length - 1 : preDrain.entries.length) +
-        " front=" + (preDrain.front ? "yes" : "none") +
-        (preDrain.capResult ? " cap=" + hex(preDrain.capResult) : ""));
-
-    /*
-     * The plan, computed from the reading the drain left. It is logged before anything else
-     * allocates, so a run that goes wrong still shows which volumes the heap asked for.
+     * The plan, computed from the entry reading. It is logged before anything allocates, so a
+     * run that goes wrong still shows which volumes the heap asked for.
      */
     const plan = planGroom(last.free);
 
@@ -2930,16 +2904,19 @@ async function runGroomingPipeline(readerSession, packet) {
     last = unparked;
 
     /*
-     * 6. The mop-up: whatever the game put back into the span class since the entry drain.
-     * With the inventory emptied at 0b, the refill is all that stands between this open and
-     * the page level, so the loop drains it and the first front here is the victim -- the
-     * carve into the retired region above P, by construction. A refill larger than the wave's
-     * slack stops at the floor and the wave is skipped, measuring instead of crashing. Nothing
-     * is released between the parking and this point, as before: a span handed back is a span
-     * the class could take instead.
+     * 6. The late phase mix and the victim. The slab spawn takes P for the path class; then
+     * the mix crosses the span class's boundary while the hole is the only free run below
+     * the wave's slack, and the storage that follows the crossing is the victim at P + 0x1000,
+     * by construction. The fork's target-saturation phase did the same crossing with 4
+     * lights and 35 heavies held across the placement (so1anum stage2-target-saturation.cjs):
+     * the mix consumes the class's current-span remainder so the next allocation forces a
+     * fresh span, and the fresh span carves the hole because nothing else is free below it.
+     * Our heavies cap at ten a session, so the mix is lights -- they share the span class
+     * and one session holds 499 of them. Nothing is released between the parking and this
+     * point, as before: a chunk handed back is a chunk the class could serve instead.
      */
     const targets = [];
-    const drainArenas = [];
+    const mixLights = [];
 
     /*
      * The pair that once produced a page carve in the guards' dose: fill the old slab with six
@@ -2975,25 +2952,25 @@ async function runGroomingPipeline(readerSession, packet) {
         " spawn=" + slabSpawned +
         " free=" + hex(slabSample.ok ? slabSample.free : 0));
 
-    const mopped = drainSpanClass(readerSession, packet, arena, "6",
-                                  WAVE_FREE_FLOOR_BYTES, DRAIN_MAX_SPANS);
+    const mixed = saturateSpanClass(readerSession, packet, arena, "6",
+                                    WAVE_FREE_FLOOR_BYTES, PHASE_MIX_MAX_LIGHTS);
 
-    for (const entry of mopped.entries) {
-        targets.push(entry);
+    for (const light of mixed.entries) {
+        mixLights.push(light);
     }
 
-    for (const spill of mopped.arenas) {
-        drainArenas.push(spill);
-    }
+    const named = mixed.boundary ? nameVictim(readerSession, packet, arena, mixed.boundary) : null;
+    const victim = named && named.ok ? named.entry : null;
 
-    const victim = mopped.front;
-    const capResult = mopped.capResult;
+    if (victim) {
+        targets.push(victim);
+    }
 
     const targeted = sampleFree(readerSession, packet);
 
-    const drainSummary = "drains=" + (victim ? targets.length - 1 : targets.length) +
-        " victim=" + (victim ? "front" : "none") +
-        (capResult ? " cap=" + hex(capResult) : "");
+    const drainSummary = "lights=" + mixLights.length +
+        " crossing=" + (mixed.boundary ? "yes" : "none") +
+        " victim=" + (victim ? "open" : "none");
 
     await step("6 targets", targeted, drainSummary);
     last = targeted;
@@ -3035,7 +3012,7 @@ async function runGroomingPipeline(readerSession, packet) {
      */
     if (wave) {
         wave.readbackVictim = victim;
-        wave.readbackDrains = victim ? targets.length - 1 : targets.length;
+        wave.readbackDrains = mixLights.length;
     }
 
     /*
@@ -3071,11 +3048,9 @@ async function runGroomingPipeline(readerSession, packet) {
      * starts from the state the first one found.
      */
     hold.forEach(item => closeDomainObjectNow(item.session, item.object, packet));
-    /* The drains and the victim are domain objects on their arena's table, never raw handles. */
+    /* The victim and the mix's lights are domain objects on the arena's table, never raw handles. */
     targets.forEach(entry => closeDomainObjectNow(entry.session, entry.object, packet));
-    drainArenas.forEach(spill => closeHandle(spill.session));
-    preDrain.entries.forEach(entry => closeDomainObjectNow(entry.session, entry.object, packet));
-    preDrain.arenas.forEach(spill => closeHandle(spill.session));
+    mixLights.forEach(light => closeDomainObjectNow(light.session, light.object, packet));
     releaseBurst(fired.kick, packet);
     releaseBurst(pin, packet);
     releaseBurst(fine, packet);
