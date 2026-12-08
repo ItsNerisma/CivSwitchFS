@@ -187,7 +187,7 @@ const TARGET_BYTES_ESTIMATE = 0x1B30;
  * victim. Below WAVE_FREE_FLOOR_BYTES the sweep has no room for its own transients and the
  * commit's dirty blocks, so the wave is skipped rather than fired into starvation.
  */
-const DRAIN_MAX_SPANS = 40;
+const DRAIN_MAX_SPANS = 100;
 const WAVE_FREE_FLOOR_BYTES = 0x80000;
 /*
  * The hold population. cmd 2 costs 0x1B48 and a session holds 499 of them (measured, the
@@ -2875,6 +2875,19 @@ async function runGroomingPipeline(readerSession, packet) {
 
     while (!victim && targets.length < DRAIN_MAX_SPANS) {
         const beforeDrain = sampleFree(readerSession, packet);
+
+        /*
+         * The floor belongs to the loop, not only to the wave gate: the 100-span run kept
+         * draining past it and the service ran out of working room at drain 89, freezing the
+         * console with the counter at ~0x67000 (measured 2026-12-08). One more span is never
+         * worth a boot.
+         */
+        if (beforeDrain.ok && beforeDrain.free - TARGET_BYTES_ESTIMATE < WAVE_FREE_FLOOR_BYTES) {
+            note("PIPELINE: drain stopped at the free floor, free=" + hex(beforeDrain.free) +
+                " floor=" + hex(WAVE_FREE_FLOOR_BYTES));
+            break;
+        }
+
         const opened = openDomainCommand(drainSession.session, drainSession.root, HEAVY_CMD, packet);
 
         if (!opened.ok) {
