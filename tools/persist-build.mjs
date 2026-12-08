@@ -18,6 +18,12 @@ export async function buildPersistentImage(options = {}) {
     const minifyPayload = options.minifyPayload === true;
     const relayHost = options.relayHost || "";
     const relayPort = options.relayPort || 0;
+    /*
+     * The entry the image carries. The stock persist installs the promotion chain through
+     * buildPayload's default; a caller that names another entry gets that entry bundled,
+     * injected into the CivSwitch bootstrap and compressed exactly the same way.
+     */
+    const entry = options.entry || undefined;
 
     if (debugPayload && minifyPayload) {
         throw new Error("Choose either --debug-payload or --minify-payload");
@@ -49,6 +55,7 @@ export async function buildPersistentImage(options = {}) {
     }
 
     const payload = await buildPayload({
+        entry,
         debug: debugPayload,
         minifyIdentifiers: minifyPayload,
         relayHost: relayHost,

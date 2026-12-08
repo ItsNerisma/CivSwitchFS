@@ -146,6 +146,70 @@ function closeLogRelay(relay) {
 }
 
 /**
+ * Open the relay and wrap `globalThis.log` so every line also leaves as a datagram. The
+ * payload preamble calls this before the API map is assembled, so the map's log entry and
+ * every destructured import hold the wrapped function from their first moment; a later wrap
+ * would only reassign the property and none of those captures would ever see it. The
+ * wrapped log keeps the original `clear`, and the relay keeps the original function on
+ * `previousLog`, so the teardown restores exactly what was there before.
+ *
+ * @param {string} host Dotted-quad address of the receiver.
+ * @param {number} port UDP port of the receiver.
+ * @returns {object|null} The open relay, or null when the address is empty or the socket
+ *     could not be created. The caller closes it with `teardownLogRelay`.
+ */
+function setupLogRelay(host, port) {
+    if (!host) {
+        return null;
+    }
+
+    let relay = null;
+
+    try {
+        relay = openLogRelay(host, port);
+
+        if (!relay) {
+            return null;
+        }
+
+        sendLogRelay(relay, "[relay] connected");
+
+        const previousLog = globalThis.log;
+        const relayLog = function (...args) {
+            sendLogRelay(relay, String(args[0]));
+            return previousLog.apply(this, args);
+        };
+        relayLog.clear = previousLog.clear;
+        globalThis.log = relayLog;
+        relay.previousLog = previousLog;
+    } catch (error) {
+        closeLogRelay(relay);
+        return null;
+    }
+
+    return relay;
+}
+
+/**
+ * Restore the unwrapped log and release the relay's socket and buffers. Safe on null: an
+ * entry that never had a relay tears down the same way.
+ *
+ * @param {object|null} relay Value returned by `setupLogRelay`.
+ * @returns {void}
+ */
+function teardownLogRelay(relay) {
+    if (!relay) {
+        return;
+    }
+
+    if (relay.previousLog) {
+        globalThis.log = relay.previousLog;
+    }
+
+    closeLogRelay(relay);
+}
+
+/**
  * Split a dotted-quad string into octets, or null when it is not one.
  *
  * @param {string} host Candidate address.

@@ -122,6 +122,7 @@ If several runs stop at the same alias readback state or memory discovery cannot
 - **[pepsipu/ns2jb](https://gitlab.com/pepsipu/ns2jb)**: original FS exploit
 - **Slapah/CivSwitch**: first working ns2jb port for Civ VII. After his code was stolen, he chose to remove it.
 - **[Kurumuz/ns2jb](https://gitlab.com/kurumuz/ns2jb)**: improved version of ns2jb
+- **[so1anum/ns2jb](https://gitlab.com/so1anum/ns2jb)**: heap grooming and Stage 2 saturation that make the placement near-deterministic. Key reference for the deterministic acquisition path.
 - **Alula**: improved FS acquisition advice
 - **Ave**: listened to all of my shit for days
 

@@ -279,3 +279,151 @@ function waitRawThread(handle, timeoutNs, reusableWaitBuf) {
 function closeRawThread(handle) {
     call_rop(F_CloseHandle, BigInt(handle));
 }
+
+// ----- Game thread enumeration and activity -----
+
+/*
+ * The id of the thread running this code. The pseudo-handle 0xFFFF8000 names the calling
+ * thread and the kernel resolves it for GetThreadId, so the id arrives without a handle walk.
+ */
+function getCurrentThreadId() {
+    var idBuf = allocPage(0x10);
+    write64(idBuf, 0n);
+
+    var rc = call_rop(SVC_GetThreadId, idBuf, 0xFFFF8000n);
+
+    if (rc !== 0n) {
+        return 0;
+    }
+
+    return Number(read64(idBuf));
+}
+
+/*
+ * Every live nn::os thread of the game with its handle, priority and core. The raw workers
+ * never register with the nn::os manager (svcCreateThread bypasses it), so they are
+ * invisible to this walk on purpose: whatever it lists belongs to the game, not to us.
+ */
+function listGameThreads() {
+    var manager = read64(THREAD_MANAGER_PTR);
+
+    if (!manager || manager === 0n) {
+        return null;
+    }
+
+    var sentinel = manager + 0xF8n;
+    var node = read64(manager + 0xF8n);
+    var prioBuf = allocPage(0x10);
+    var maskBuf = allocPage(0x20);
+    var threads = [];
+    var seen = {};
+
+    for (var i = 0; i < 64 && node !== sentinel && node !== 0n; i++) {
+        var key = node.toString();
+
+        if (seen[key]) {
+            break;
+        }
+
+        seen[key] = true;
+
+        var handle = Number(read32(node + 0x1B0n)) >>> 0;
+        var next = read64(node);
+
+        if (handle > 0 && handle < 0xFFFF8000) {
+            write64(prioBuf, 0n);
+            var rc = call_rop(SVC_GetThreadPriority, prioBuf, BigInt(handle));
+
+            if (rc === 0n) {
+                var priority = Number(read32(prioBuf));
+                write64(maskBuf, 0n);
+                write64(maskBuf + 8n, 0n);
+                var rc2 = call_rop(SVC_GetThreadCoreMask, maskBuf, maskBuf + 8n, BigInt(handle));
+
+                if (rc2 === 0n) {
+                    var core = Number(read32(maskBuf));
+                    var mask = read64(maskBuf + 8n);
+
+                    if (core === 0xFFFFFFFF || core > 7) {
+                        core = -1;
+
+                        for (var bit = 0; bit < 8; bit++) {
+                            if (mask & (1n << BigInt(bit))) {
+                                core = bit;
+                                break;
+                            }
+                        }
+                    }
+
+                    threads.push({handle: handle, priority: priority, core: core});
+                }
+            }
+        }
+
+        node = next;
+    }
+
+    return threads.length > 0 ? threads : null;
+}
+
+/*
+ * Pause every game thread except the one calling. The exclusion is explicit (the self id
+ * never gets the call) and double-guarded by the kernel, which refuses to pause the
+ * calling thread with ResultBusy, so this path cannot freeze the payload by itself.
+ * The caller owns the result and passes it back to resumeGameThreads in a finally: a
+ * thread left paused would stay frozen until the process dies.
+ */
+function pauseGameThreads(threads, selfTid) {
+    var paused = [];
+    var failures = [];
+    var idBuf = allocPage(0x10);
+
+    for (var i = 0; i < threads.length; i++) {
+        var handle = threads[i].handle;
+
+        write64(idBuf, 0n);
+
+        var rc = call_rop(SVC_GetThreadId, idBuf, BigInt(handle));
+
+        if (rc !== 0n) {
+            failures.push({handle: handle, stage: "id", rc: Number(rc) >>> 0});
+            continue;
+        }
+
+        var tid = Number(read64(idBuf));
+
+        if (selfTid !== 0 && tid === selfTid) {
+            continue;
+        }
+
+        var pauseRc = call_rop(SVC_SetThreadActivity, BigInt(handle), 1n);
+
+        if (pauseRc !== 0n) {
+            failures.push({handle: handle, stage: "pause", rc: Number(pauseRc) >>> 0});
+            continue;
+        }
+
+        paused.push({handle: handle, tid: tid});
+    }
+
+    return {ok: failures.length === 0, paused: paused, failures: failures};
+}
+
+/*
+ * Hand back the threads pauseGameThreads returned. Pausing is a state, not a one-shot:
+ * a process that dies with threads paused loses them with its handles, but a payload that
+ * keeps running must resume or the game stays frozen behind it.
+ */
+function resumeGameThreads(paused) {
+    var failures = [];
+
+    for (var i = 0; i < paused.paused.length; i++) {
+        var rc = call_rop(SVC_SetThreadActivity, BigInt(paused.paused[i].handle), 0n);
+
+        if (rc !== 0n) {
+            failures.push({handle: paused.paused[i].handle, rc: Number(rc) >>> 0});
+        }
+    }
+
+    return {ok: failures.length === 0, failures: failures};
+}

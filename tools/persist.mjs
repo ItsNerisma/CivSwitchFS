@@ -108,7 +108,7 @@ async function runPayload(host, port, body, cleanup = false) {
     return output;
 }
 
-async function install(host, port, bootstrapPath, templatePath) {
+export async function install(host, port, bootstrapPath, templatePath) {
     const [bootstrap, template] = await Promise.all([
         readFile(bootstrapPath),
         readFile(templatePath)

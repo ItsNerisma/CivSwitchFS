@@ -8,7 +8,7 @@
 import coreRuntime, {waitMs} from "./core/runtime.mjs";
 import {advanceShotPlan, classifyShotVerdict, createFspIdentityConfig, DEFAULT_TRIGGER_DELAY_NS,
     nextShotStreak, planAimLadder,
-    deriveMarkerOffset, LOG_RELAY_HOST, LOG_RELAY_PORT, planSafeShots,
+    deriveMarkerOffset, planSafeShots,
     planShotComposition, resolveCacheFloors, resolveTriggerDelay, VERBOSE_LOGGING} from "./core/config.mjs";
 import {
     borrowRawThreadScheduling,
@@ -104,33 +104,6 @@ const RETRY_PAUSE_MS = 100;
 export async function run() {
     installLoaderLogPatch();
 
-    let logRelay = null;
-    let previousLog = null;
-
-    /*
-     * The build injects the PC address when the run passes `--relay <pc-ip>`; the config value
-     * is the fallback for a bundle built without one. A host is the whole switch, so nothing
-     * separate can enable a relay that has no address to send to.
-     */
-    const relayHost = globalThis.__CIVSWITCHFS_RELAY_HOST__ || LOG_RELAY_HOST;
-    const relayPort = globalThis.__CIVSWITCHFS_RELAY_PORT__ || LOG_RELAY_PORT;
-
-    if (relayHost) {
-        logRelay = openLogRelay(relayHost, relayPort);
-
-        if (logRelay) {
-            sendLogRelay(logRelay, "[relay] connected");
-
-            previousLog = globalThis.log;
-            const relayLog = function (...args) {
-                sendLogRelay(logRelay, String(args[0]));
-                return previousLog.apply(this, args);
-            };
-            relayLog.clear = previousLog.clear;
-            globalThis.log = relayLog;
-        }
-    }
-
     const defaultTimingConfig = createFspIdentityConfig();
     const benchMode = defaultTimingConfig.BENCH_STOP_AFTER !== "off";
 
@@ -138,8 +111,8 @@ export async function run() {
         await clearVisualLog();
     }
 
-    const previousVerboseLogging = setVerboseLogging(VERBOSE_LOGGING || benchMode || logRelay !== null ||
-    globalThis.__CIVSWITCHFS_FORCE_VERBOSE__ === true);
+    const previousVerboseLogging = setVerboseLogging(VERBOSE_LOGGING || benchMode ||
+    globalThis.__civswitchfsLogRelay__ != null || globalThis.__CIVSWITCHFS_FORCE_VERBOSE__ === true);
     const runControl = {
         stopRequested: false,
         stopLogPromise: Promise.resolve(),
@@ -234,11 +207,6 @@ export async function run() {
             inputControls?.dispose?.();
             setVerboseLogging(previousVerboseLogging);
 
-            if (previousLog) {
-                globalThis.log = previousLog;
-            }
-
-            closeLogRelay(logRelay);
             try {
                 if (benchMode) {
                     let finalSummary;

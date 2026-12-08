@@ -10,6 +10,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
+import {LOG_RELAY_PORT} from "../src/core/config.mjs";
 import esbuild from "esbuild";
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -223,6 +224,10 @@ function wrapBundle(bundle, apiEntries) {
         bundle,
         "await __CIVSWITCHFS_PAYLOAD__.run();",
         "} finally {",
+        `if (globalThis.__civswitchfsLogRelay__) {`,
+        `    teardownLogRelay(globalThis.__civswitchfsLogRelay__);`,
+        `    delete globalThis.__civswitchfsLogRelay__;`,
+        `}`,
         `if (__hadCoreApi) globalThis.__CIVSWITCH_CORE_API__ = __previousCoreApi;`,
         `else delete globalThis.__CIVSWITCH_CORE_API__;`,
         "}"
@@ -243,14 +248,21 @@ function makePayload(bundle, apiEntries, forceVerbose = false, relay = {host: ""
      */
     if (relay.host) {
         flags.push(`globalThis.__CIVSWITCHFS_RELAY_HOST__ = ${JSON.stringify(relay.host)};`);
+        flags.push(`globalThis.__CIVSWITCHFS_RELAY_PORT__ = ${relay.port || LOG_RELAY_PORT};`);
     }
 
-    if (relay.port) {
-        flags.push(`globalThis.__CIVSWITCHFS_RELAY_PORT__ = ${relay.port};`);
-    }
+    /*
+     * The relay opens after the core declarations but before the API map is assembled: the
+     * map's log entry and every destructured import hold the wrapped function from the first
+     * moment they run, and a later reassignment of the log property reaches none of them.
+     */
+    const relaySetup = `${loadCore()}\n\n` +
+        `if (globalThis.__CIVSWITCHFS_RELAY_HOST__) {\n` +
+        `    globalThis.__civswitchfsLogRelay__ = setupLogRelay(globalThis.__CIVSWITCHFS_RELAY_HOST__,\n` +
+        `    globalThis.__CIVSWITCHFS_RELAY_PORT__);\n}\n\n`;
 
     const preamble = flags.length ? flags.join("\n") + "\n" : "";
-    return `(async () => {\ntry {\n${preamble}${loadCore()}\n\n` +
+    return `(async () => {\ntry {\n${preamble}${relaySetup}` +
         `${wrapBundle(bundle, apiEntries)}\n} catch (__e) {\n` +
         `await log("PAYLOAD ERROR: " + __e.message);\n` +
         `await log(__e.stack);\n}\n})()`;

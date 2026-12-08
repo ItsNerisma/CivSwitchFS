@@ -65,5 +65,17 @@ const SVC_GetThreadCoreMask = sdk_base + 0x168b7cn; // x0=&out_core, x1=&out_mas
 var SVC_SetThreadCoreMask = 0n;
 const SVC_WaitSync = sdk_base + 0x168bf4n; // x0=&out_idx, x1=handles, w2=count, x3=timeout_ns
 
+/*
+ * Three wrappers recovered from the static dump of this build's SDK
+ * (`CivSwitchFS - Research/ghidra/nso/sdk_uncompressed.nso`): scan the image for the
+ * `svc #N` encodings, then subtract the 0x100-byte NSO header to get the runtime text
+ * offset. The mapping was validated on four wrappers already qualified on console
+ * (StartThread #0x09, ExitThread #0x0A, CloseHandle #0x16 and the #0x0F scan hit), and
+ * the probe verifies the instruction words back before it uses any of them.
+ */
+const SVC_SetThreadPriority = sdk_base + 0x168b74n; // svc #0x0D; ret (w0=handle, w1=priority 0..63)
+const SVC_GetThreadId = sdk_base + 0x168c74n; // str x0,[sp,-16]!; svc #0x25; ldr x2,[sp]; str x1,[x2]; add sp,#0x10; ret
+const SVC_SetThreadActivity = sdk_base + 0x168d0cn; // svc #0x32; ret (w0=handle, w1=activity: 0=Runnable, 1=Paused)
+
 // ----- nn::os thread manager list (for borrowing priority from live threads) -----
 const THREAD_MANAGER_PTR = sdk_base + 0xb22280n; // read64 -> manager; manager+0xF0 = list; +0x1D0 = sentinel

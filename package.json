@@ -7,6 +7,7 @@
   "scripts": {
     "build": "node tools/build.mjs",
     "persist": "node tools/persist.mjs",
+    "persist:probe": "node tools/persist-probe.mjs",
     "send": "node tools/send.mjs",
     "relay": "node tools/log-receiver.mjs",
     "check": "npm run lint && npm run format:check && node tools/check.mjs && npm run test",

@@ -571,6 +571,20 @@ checks find no unexpected changes.
 The ~75% success rate per wave reflects the probabilistic factors. The
 deterministic parts never fail.
 
+The near-deterministic alternative lives in another project. The
+[so1anum/ns2jb](https://gitlab.com/so1anum/ns2jb) fork stops betting on the
+size of the free run: it manufactures a one-page hole under the array,
+exhausts every short free extent with a measured pressure burst, saturates a
+complete class-51 span, and reads allocator state before each allocation so a
+wrong state aborts the run without writing a byte. One count stays unknown
+there: `f`, the free slots the previous wave left in the head class-51 slab.
+The fork recognises only a fixed set of clean entry states and stops on
+anything else, and it never sweeps `f`, so where the descriptor array starts
+still depends on that count. The internal `llm/ANALYSE-NS2JB-DETERMINISTE.md`
+note holds the full comparison with this payload, and
+`llm/resources/ns2jb-so1anum/` keeps the fork at the analysed commit
+`462ef1d`.
+
 ---
 
 ### When a wave fails

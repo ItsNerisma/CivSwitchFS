@@ -54,6 +54,22 @@ vendored here.
 Only the documented technique (reserved-gap allocator race) and publicly
 described behavior were used. No ns2jb source code is included.
 
+## ns2jb, so1anum fork
+
+- Project: [ns2jb, so1anum fork](https://gitlab.com/so1anum/ns2jb)
+- Author: so1anum ([GitLab profile](https://gitlab.com/so1anum))
+- Reference commit: `462ef1d`
+- License: no license file was present in the inspected checkout; this
+  describes that checkout, not necessarily the current state of the project
+
+This fork is the reference for the heap grooming and Stage 2 saturation that
+make the placement near-deterministic: it manufactures a single free page,
+removes the short free extents, saturates a complete class-51 span and checks
+allocator state with repeated memory reads before every allocation. The
+analysis of that path lives in the local `llm/ANALYSE-NS2JB-DETERMINISTE.md`
+note, against the checkout kept in `llm/resources/ns2jb-so1anum/`. No source
+code from the fork is vendored in this repository.
+
 ## CivSwitch MIT license text
 
 The CivSwitch projects are distributed under the MIT license:
