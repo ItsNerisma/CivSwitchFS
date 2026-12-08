@@ -22,8 +22,8 @@
  *   5 synchronizer  -0x20            one chunk, no page
  *   5c page filled  -0xFE0           127 children in the permanent's page
  *   5d page release release=~0xCFB0   the block, the fine burst and the parking go together
- *   6r span release back=~0x1AFE0    the held pages above P, freed at the chosen moment
- *   6 phase mix    lights to front  then one storage: the victim at P + 0x1000
+ *   6 phase mix    lights to front  the boot's residual only, the 6r term excluded
+ *   6r span release back=~0x1AFE0  between the crossing and the victim's open
  *   7 wave          sweep f=6..0               a class-42 page carved in the window
  *   7 trigger       reply=0x2eec02
  *   7 readback      aliased          the header landed at 0x1400000
@@ -132,6 +132,8 @@ const SETTLE_MS = 5;
 const RECOVERY_ATTEMPTS = 60;
 const RECOVERY_MS = 100;
 /* Attempts between two points of the recovery curve in the log. */
+const BOOT_SETTLE_MS = 0;
+const BOOT_SETTLE_SLICES = 0;
 const RECOVERY_LOG_EVERY = 10;
 /* Pages that may stay missing at the end of a run and still count as recovered. */
 const RECOVERY_SLACK = 0x10000;
@@ -247,6 +249,34 @@ const ENTRY_DRAIN_FLOOR_BYTES = 0x110000;
  * under the pause (it then measures our own transients, which is also the pause's proof).
  */
 const PAUSE_GAME_THREADS = false;
+
+/*
+ * The live drain window between the entry drain and the freeze. The accidental starved
+ * catch-up of log 191055 (6.5 s of game running between the drain and the pause) produced
+ * the only fast-boot crossing ever measured, need 44 at entry 371: the live game consumed
+ * the captured tail at our side before the freeze locked it in. The deliberate version
+ * keeps the benefit and loses the storm -- the window runs before anything is frozen, so
+ * the STATE-33 hang path cannot recur, and the finally-guarded freeze still follows. Zero
+ * restores the immediate freeze. The sample after the window measures what the game did
+ * to the free while it ran: a rise is its own frees landing, a fall is its consumption.
+ */
+const DRAIN_WINDOW_MS = 6000;
+
+/*
+ * The attribution probe: a non-destructive span-inventory measurement. It opens lights one
+ * at a time with a sample around each, counts the cached serves until the first front, then
+ * closes everything it opened in LIFO order -- the inventory returns, so consecutive probes
+ * measure the same baseline plus each step's own production, and the deltas between them
+ * attribute the refill. Run it unfrozen (PAUSE_GAME_THREADS=false): the live game's
+ * contribution at the menu is measured-nil (2026-12-09, -0xA0 over 6 s) against the ~90
+ * chunks under investigation, and an unfrozen probe run carries no long-freeze risk. The
+ * before-mix probe runs at cap 130 to read the full inventory the mix faces; the between-step
+ * probes cap at 24 because their question is the order of magnitude, not the exact count.
+ */
+const INVENTORY_PROBE = false;
+const INVENTORY_PROBE_STEP_CAP = 24;
+const INVENTORY_PROBE_MIX_CAP = 130;
+const INVENTORY_PROBE_HOLE_CAP = 130;
 /*
  * Apply the release ourselves (section 6.3): instead of yielding 60 ms so the game's traffic
  * triggers the parked page's return, open class-2 chunks until the counter reads the page
@@ -254,7 +284,7 @@ const PAUSE_GAME_THREADS = false;
  * page-hungry allocation applies it and ours qualify. The same reading gates the shot: no
  * page back inside the bound means the release failed and the wave is skipped.
  */
-const ADAPTIVE_RELEASE_KICK = false;
+const ADAPTIVE_RELEASE_KICK = true;
 /* The apply loop's budget: bursts of 4 opens, 24 at most. The 6a release gave 7 chunks back
  * to the class-2 freelist, and a few more cover whatever consumed them since. */
 const RELEASE_APPLY_BURST = 4;
@@ -275,7 +305,14 @@ const BULK_OBJECT_LIMIT = 480;
  * available to the class that wants them. 256 is the smallest value that has carried the
  * whole pipeline, and the hold it allows is the reference's own saturation scale.
  */
-const GROOM_TAIL_PAGES = 256;
+const GROOM_TAIL_PAGES = 292;
+/*
+ * 324 measured 2026-12-09: the frozen mix's need is the 6r return (~72 chunks, ours) plus the
+ * game's in-flight tail at freeze time (0 when the menu was waited out, ~30-40 when not,
+ * STATE-32/STATE-34). At 292 the unwaited regime sat exactly on the budget (104 needed against
+ * ~105); the extra 32 pages buy the mix ~18 more lights without touching the wave's safety
+ * floors, and the hold opens fewer lights for it, which shortens the frozen window.
+ */
 /* Below this the pipeline cannot finish; the hold stops the run instead of starving it. */
 const GROOM_FLOOR_BYTES = 0x8000;
 /* The fork hands back seven class-2 chunks between reserving the page and opening the span. */
@@ -323,6 +360,80 @@ export async function run() {
 
         note("setup: reader session and packet " + hex(packet));
 
+        const arrival = sampleFree(readerSession, packet);
+
+        if (!arrival.ok) {
+            note("FATAL: arrival cmd 1009 " + arrival.stage + " (" + arrival.detail + ")");
+            return;
+        }
+
+        /*
+         * E1, arrival half: the U-curve anchor. The entry depth is a function of the time
+         * spent at the menu (deep right at boot while the aftermath allocates, shallow at
+         * ~1-2 minutes once it has drained, deep again past ~5 minutes when a periodic actor
+         * refills -- ALLOC-29's two points were the flanks, tonight's runs mapped the
+         * trough). The c-pair logged at arrival says which flank the send landed on; the
+         * settle below then aims for the trough on a schedule instead of the operator's
+         * watch.
+         */
+        note("arrival free=" + hex(arrival.free) +
+            " c4=" + hex(arrival.counters[4]) +
+            " c7=" + hex(arrival.counters[7]));
+        note("oracle a: " + arrival.counters.map(value => hex(value)).join(" "));
+
+        /*
+         * The arrival-regime advisory, from the same vector before the settle clears it.
+         * Arrival c7 tracks the boot's depth band on every instrumented run: 0x6-0x8 read
+         * entries 71-89, 0x9-0xa read 188-293, 0x10+ read 372 (2026-12-09). The 0xb-0xd band
+         * is noisy -- 0xc-0xd read 27-37 while 0xb read 19 to 117 -- so the note is advisory
+         * only: it predicts, the entry drain decides, and each run logs the pair that will
+         * one day justify a hard gate.
+         */
+        const arrivalC7 = Number(arrival.counters[7]);
+        let arrivalRegime;
+
+        if (arrivalC7 <= 0x8) {
+            arrivalRegime = "shallow-likely";
+        } else if (arrivalC7 >= 0x10) {
+            arrivalRegime = "deep-likely";
+        } else {
+            arrivalRegime = "noisy band";
+        }
+
+        note("arrival regime: c7=" + hex(arrivalC7) + " " + arrivalRegime);
+
+        /*
+         * E2: the pause experiment's ground. Gated on the experiment itself: with the pause
+         * disarmed the enumeration would spend svc traffic between the oracle anchors and
+         * dirty the settled vector with our own transients. The findings already carry the
+         * qualified thread list; the diagnostics come back with the pause.
+         */
+        if (PAUSE_GAME_THREADS) {
+            describePausePrimitives();
+        }
+
+        /*
+         * The settle: send the payload the moment the menu appears, and the probe waits
+         * itself into the U's trough. A fixed schedule replaces the operator's timing: the
+         * 2026-12-09 runs that hit the trough read 19-40 at the entry drain, the ones that
+         * sent late (or too early) read 125-372, and no human watch can hold that window
+         * reliably. Slices with a note each, so the relay shows progress and an aborted run
+         * says where it died. BOOT_SETTLE_MS = 0 disables the phase and restores the old
+         * behaviour.
+         */
+        for (let slice = 0; slice < BOOT_SETTLE_SLICES; slice++) {
+            await waitMs(BOOT_SETTLE_MS / BOOT_SETTLE_SLICES);
+
+            const tick = sampleFree(readerSession, packet);
+
+            if (tick.ok) {
+                note("oracle " + (slice + 1) + "s: " + tick.counters.map(value => hex(value)).join(" "));
+            } else {
+                note("settle " + (slice + 1) + "/" + BOOT_SETTLE_SLICES + " sample failed " +
+                    tick.stage + " (" + tick.detail + ")");
+            }
+        }
+
         const entry = sampleFree(readerSession, packet);
 
         if (!entry.ok) {
@@ -334,22 +445,13 @@ export async function run() {
             " expected page charge=" + hex(EXPECTED_PAGE_BYTES));
 
         /*
-         * E1: the entry state predictor. Counter #7 followed the boot regime on the
-         * reference boots (0x9 at an immediate launch, 0x66 after five minutes of menu,
-         * ALLOC-29) while the free counter stayed blind. Logged from the entry sample the
-         * pipeline already takes, so runs accumulate the correlation with the mix's boundary
-         * without a single extra IPC.
+         * E1, settled half: the same pair after the settle, next to the arrival line. The
+         * difference between the two is the settle's whole visible effect on the game's
+         * state; the entry drain's crossing a few seconds later is its verdict.
          */
-        note("entry state: c4=" + hex(entry.counters[4]) +
-            " c7=" + hex(entry.counters[7]) +
-            " free-blind=yes (ALLOC-29)");
-
-        /*
-         * E2: the pause experiment's ground, before any grooming can fail the run. The
-         * wrapper words are the runtime half of the static qualification, the thread list is
-         * the pause set, and the self id proves the exclusion before anything is paused.
-         */
-        describePausePrimitives();
+        note("settled state: c4=" + hex(entry.counters[4]) +
+            " c7=" + hex(entry.counters[7]));
+        note("oracle s: " + entry.counters.map(value => hex(value)).join(" "));
 
         /*
          * Chaining runs is what this guard is for: the heap hands its pages back late, so a
@@ -812,6 +914,54 @@ function saturateSpanClass(readerSession, packet, arena, label, floorBytes, maxL
  * the boundary's lazy overhead return, so a small positive reading is the recycle's
  * shape and a page-sized one means the slab went back to the buddy.
  */
+/*
+ * The span-inventory measurement. Each light is sampled before and after its open so the
+ * serve is classified like the mix does; the first front closes the loop and everything is
+ * released in reverse order, which puts the consumed chunks back on the free stack. The
+ * returned count is the inventory the mix would face if it ran from this exact state.
+ */
+function probeSpanInventory(label, readerSession, packet, arena, cap) {
+    const lights = [];
+    let fronts = 0;
+
+    for (let i = 0; i < cap && fronts === 0; i++) {
+        const before = sampleFree(readerSession, packet);
+
+        if (before.ok && before.free - LIGHT_BYTES_ESTIMATE < MIX_FINE_FLOOR_BYTES) {
+            note("PIPELINE: probe " + label + " hit the free floor at " + i +
+                " lights, free=" + hex(before.free));
+            break;
+        }
+
+        const opened = openDomainCommand(arena.session, arena.root, LIGHT_CMD, packet);
+
+        if (!opened.ok) {
+            note("PIPELINE: probe " + label + " open failed result=" + hex(opened.result));
+            break;
+        }
+
+        const after = sampleFree(readerSession, packet);
+        const delta = before.ok && after.ok ? before.free - after.free : null;
+        const cost = classifyTargetCost(delta, LIGHT_BYTES_ESTIMATE);
+
+        if (cost === "front") {
+            fronts = fronts + 1;
+        }
+
+        lights.push({session: arena.session, object: opened.object});
+    }
+
+    for (let i = lights.length - 1; i >= 0; i--) {
+        closeDomainObjectNow(lights[i].session, lights[i].object, packet);
+    }
+
+    note("probe " + label + ": inventory=" + (fronts > 0 ? lights.length - 1 : lights.length) +
+        (fronts > 0 ? " front@cap" : (lights.length >= cap ? " cap" : " bottom")) +
+        " closed=" + lights.length);
+
+    return lights.length;
+}
+
 function nameVictim(readerSession, packet, arena, boundaryLight) {
     closeDomainObjectNow(boundaryLight.session, boundaryLight.object, packet);
 
@@ -2629,6 +2779,12 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
              */
             call_rop(GADGET_MEMCPY, prepared.triggerSource + BigInt(TRIGGER_AIM),
                      prepared.triggerHeaderTemplate, BigInt(prepared.triggerHeaderBytes));
+            /*
+             * A refused attempt blanked the path's head so the kernel would refuse the copy;
+             * the `/` of the `/..\` prefix comes back here, one write, before anything arms
+             * the next shot.
+             */
+            write8(prepared.triggerSource, 0x2Fn);
         }
 
         /*
@@ -2699,22 +2855,51 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
         }
 
         /*
-         * Fire the instant every guard has been handed to the service. The bytes are payload
-         * memory, so this loop costs the file system nothing; FIRE_POLL_NS bounds how late
-         * the copy can leave after the last send.
+         * Fire the instant every guard has been handed to the service -- and only while the
+         * window is still open. The launch bytes alone said nothing about the guards'
+         * handlers: on half the attempts of the frozen run they had already completed
+         * (parked=0/2, STATE-33), so the copy left without a dose and the shot was spent for
+         * nothing. The refusal reads what the window itself exposes, payload memory only: a
+         * guard's completion byte set means its chunks have already gone back, and the
+         * commit's completion byte set means the save mutex is no longer held to park anyone.
+         * Refused attempts do not fire: the path's head is blanked first, so the kernel
+         * refuses the empty path before it allocates, the trigger worker completes for a
+         * clean join, and the sweep's decision logic treats the attempt as a miss. The
+         * window between this check and the trigger's own sample is the signal latency, not
+         * the whole choreography; the post-attempt witness still audits what fired.
          */
         let fireLaunched = 0;
         let fireAttempts = 0;
+        let fireReason = "";
 
         for (; fireAttempts < FIRE_POLL_SLICES; fireAttempts++) {
             fireLaunched = countLaunched(prepared.signal, GATE_GUARD_LAUNCHED_BASE,
                                          WAVE_GUARDS);
 
             if (fireLaunched === WAVE_GUARDS) {
+                const guardDone = countLaunched(prepared.signal, DONE_GUARD_BASE, WAVE_GUARDS);
+                const commitDone = prepared.commit
+                    ? Number(read8(prepared.signal + BigInt(DONE_COMMIT))) & 0xff : 0;
+
+                if (guardDone > 0) {
+                    fireReason = "guard-completed";
+                } else if (commitDone !== 0) {
+                    fireReason = "hold-closed";
+                }
+
                 break;
             }
 
             call_rop(F_Sleep, FIRE_POLL_NS);
+        }
+
+        if (fireLaunched !== WAVE_GUARDS && !fireReason) {
+            fireReason = "guards-never-launched";
+        }
+
+        if (fireReason) {
+            write8(prepared.triggerSource, 0n);
+            note("7 fire gate: refused (" + fireReason + "), the shot is not spent");
         }
 
         call_rop(F_SignalToAddress, prepared.signal + BigInt(FIRE_GATE), 1n, 0n, 0x7FFFFFFFn);
@@ -3083,516 +3268,40 @@ async function runGroomingPipeline(readerSession, packet) {
 
     last = sampleFree(readerSession, packet);
 
-    await step("0b drain", last,
-               "lights=" + (preDrain.boundary ? entryLights.length - 1 : entryLights.length) +
-        " crossing=" + (preDrain.boundary ? "yes" : "none"));
-
     /*
-     * The plan, computed from the reading the drain left. It is logged before anything else
-     * allocates, so a run that goes wrong still shows which volumes the heap asked for.
+     * Fire-and-forget, never awaited: an awaited log here yields the thread to the game loop,
+     * and on a deep boot the yield became a 6.5 s starved catch-up that put the freeze in the
+     * middle of an allocation storm (STATE-33, log 191055). The line still prints; nobody
+     * waits for it.
      */
-    const plan = planGroom(last.free);
+    note(describeStep("0b drain", last, last,
+                      "lights=" + (preDrain.boundary ? entryLights.length - 1 : entryLights.length) +
+        " crossing=" + (preDrain.boundary ? "yes" : "none")));
 
-    note("0 plan pages=" + plan.pagesFree + " slack=" + hex(plan.slack) +
-        " align=" + plan.alignObjects + " span=" + plan.spanPages +
-        " keep=" + plan.keepPages +
-        " target=" + hex(TARGET_BYTES_ESTIMATE));
+    if (DRAIN_WINDOW_MS > 0 && PAUSE_GAME_THREADS) {
+        await waitMs(DRAIN_WINDOW_MS);
 
-    /*
-     * Armed here, before the shaping: every session clone costs 0x1c0 in the FS heap, and
-     * paying for the guards' and drainers' between step 6 and the release would land inside
-     * the window the wave is about to measure.
-     */
-    const armed = preparePlacementWave(readerSession);
-    let wave = null;
+        const windowAfter = sampleFree(readerSession, packet);
 
-    if (armed.ok) {
-        wave = armed;
-        note("wave armed: guards=" + armed.guards.length +
-            " drainers=" + armed.drainers.length +
-            " signal=" + hex(armed.signal) +
-            " mountObjId=" + armed.mountObjId +
-            " armCommit=0x" + (armed.armCommit >>> 0).toString(16) +
-            "/" + armed.armCommitMs + "ms scheduling=" +
-            armed.guards[0].worker.scheduling.priority + "," +
-            armed.guards[1].worker.scheduling.priority + "," +
-            armed.trigger.scheduling.priority + "/core" + armed.scheduling.core +
-            " blocks=" + armed.dirtyWrites);
-    } else {
-        note("PIPELINE: solver wave unavailable (" + armed.stage +
-            ": " + armed.detail + ")");
+        note("0c window: " + DRAIN_WINDOW_MS + "ms live, free " + hex(last.free) +
+            " -> " + (windowAfter.ok ? hex(windowAfter.free) : "?"));
+        last = windowAfter;
     }
 
     /*
-     * The 5e pricing loop is gone. It opened and closed eight objects of the target class, and
-     * those eight are exactly the free chunks the ten targets kept reusing -- measured as
-     * 0x1b20 ten times over, never a page among them. Pricing is measured in place now, on the
-     * allocations themselves, so nothing has to be opened just to be thrown away.
-     */
-
-    /* 1. Conditioning: eight light objects, eight heavy ones, then one exchange. */
-    /*
-     * The lights are cmd 2 on the same root, measured at 0x1C48 against the reference's
-     * 0x1DA0. They share the heavy objects' class, which is the point: this step consumes the
-     * remainder of a partial class-51 span, and a class-2 burst cannot do that.
-     */
-    const light = [];
-
-    for (let index = 0; index < ORDER.light; index++) {
-        const opened = openDomainCommand(arena.session, arena.root, LIGHT_CMD, packet);
-
-        if (!opened.ok) {
-            note("PIPELINE: light " + index + " failed (result=" + hex(opened.result) + ")");
-            break;
-        }
-
-        light.push(opened.object);
-    }
-
-    const heavy = [];
-
-    for (let index = 0; index < ORDER.heavy; index++) {
-        const storage = openContentStorage(readerSession);
-
-        if (storage) {
-            heavy.push(storage);
-        }
-    }
-
-    if (light.length !== ORDER.light || heavy.length !== ORDER.heavy) {
-        note("PIPELINE: conditioning failed (light=" + light.length +
-            " heavy=" + heavy.length + ")");
-        light.forEach(object => closeDomainObjectNow(arena.session, object, packet));
-        heavy.forEach(handle => closeHandle(handle));
-        return;
-    }
-
-    const conditioned = sampleFree(readerSession, packet);
-
-    await step("1 conditioning", conditioned, "light=" + light.length +
-        " heavy=" + heavy.length);
-    last = conditioned;
-
-    /* One exchange: a heavy slot becomes a light one, the fork's phase lever. */
-    closeHandle(heavy.pop());
-
-    const exchanged = sampleFree(readerSession, packet);
-
-    await step("1b exchange", exchanged);
-    last = exchanged;
-
-    /* 2. Population: eight 0xD0 groups and eleven class-2 parking pages. */
-    const groups = [];
-
-    for (let index = 0; index < ORDER.groups; index++) {
-        const group = openReservationGroup(readerSession, packet, ORDER.groupObjects);
-
-        if (!group.ok) {
-            note("PIPELINE: group " + index + " failed (" + group.error + ")");
-            groups.forEach(item => closeReservationGroup(item, true, packet));
-            light.forEach(object => closeDomainObjectNow(arena.session, object, packet));
-            heavy.forEach(handle => closeHandle(handle));
-            return;
-        }
-
-        groups.push(group);
-    }
-
-    const population = sampleFree(readerSession, packet);
-
-    await step("2 groups", population, "groups=" + groups.length +
-        " objects=" + groups.length * ORDER.groupObjects);
-    last = population;
-
-    const parking = [];
-
-    for (let index = 0; index < ORDER.parkingPages; index++) {
-        const page = openBurst(arena, packet, PAGE_OBJECTS);
-
-        if (!page.ok) {
-            note("PIPELINE: parking page " + index + " failed (" + page.detail + ")");
-            parking.forEach(item => releaseBurst(item, packet));
-            groups.forEach(item => closeReservationGroup(item, true, packet));
-            light.forEach(object => closeDomainObjectNow(arena.session, object, packet));
-            heavy.forEach(handle => closeHandle(handle));
-            return;
-        }
-
-        parking.push(page);
-    }
-
-    const parked = sampleFree(readerSession, packet);
-
-    await step("2b parking", parked, "pages=" + parking.length);
-    last = parked;
-
-    /* 3. The hole: one uninterrupted burst, released at once, then a 33-object edge. */
-    const hole = openBurst(arena, packet, ORDER.holePages * PAGE_OBJECTS + ORDER.holeTail);
-
-    if (!hole.ok) {
-        note("PIPELINE: hole burst failed (" + hole.detail + ")");
-        return;
-    }
-
-    const holeHeld = sampleFree(readerSession, packet);
-
-    await step("3 hole held", holeHeld, "objects=" + hole.objects.length);
-    last = holeHeld;
-
-    releaseBurst(hole, packet);
-
-    const holeReleased = sampleFree(readerSession, packet);
-
-    await step("3b hole released", holeReleased);
-    last = holeReleased;
-
-    const edge = openBurst(arena, packet, ORDER.holeTail);
-
-    if (!edge.ok) {
-        note("PIPELINE: hole edge failed (" + edge.detail + ")");
-        return;
-    }
-
-    const edged = sampleFree(readerSession, packet);
-
-    await step("3c hole edge", edged, "objects=" + edge.objects.length);
-    last = edged;
-
-    /*
-     * 4. The hold. Everything above the pages we mean to keep is consumed and kept alive, so
-     * that when the synchronizer asks for P there is exactly one free extent left and P is
-     * carved at its base. Everything the span will need sits directly above P, and no medium
-     * block exists anywhere else for the allocator to prefer: it is the only block there is.
-     *
-     * cmd 2 is the lever for this, not the class-2 burst. It costs 0x1B48 (1.7 pages) per
-     * object and a session holds 499 of them, which is 851 pages -- the whole heap. The
-     * class-2 burst caps at 14307 objects, 112 pages, so it can never do this job.
-     */
-    const beforeHold = sampleFree(readerSession, packet);
-    /*
-     * Only the span's own pages are kept. The commit does not need page cache here: its 1 MiB
-     * of blocks is allocated when the file is created, in the ordinary phase, and the 56
-     * in-wave writes only touch blocks that already exist -- they measured 0x7C0, not 256
-     * pages. Keeping less is what lets the hold reach the cmd 2 cap, which is the saturation
-     * the reference gets from its 35 heavy storages.
-     */
-    const keepPages = 1 + plan.spanPages + GROOM_TAIL_PAGES;
-    const keepBytes = keepPages * EXPECTED_PAGE_BYTES;
-    const holdBytes = beforeHold.ok ? Math.max(0, beforeHold.free - keepBytes) : 0;
-    const bulkObjects = Math.min(Math.floor(holdBytes / BULK_OBJECT_BYTES), BULK_OBJECT_LIMIT);
-    const remainBytes = holdBytes - bulkObjects * BULK_OBJECT_BYTES;
-    const fineObjects = Math.max(0, Math.min(Math.floor(remainBytes / 0x20), PAGE_OBJECTS));
-
-    note("4 plan: free=" + (beforeHold.ok ? hex(beforeHold.free) : "?") +
-        " keep=" + keepPages + " pages hold=" + hex(holdBytes) +
-        " bulk=" + bulkObjects + " fine=" + fineObjects);
-
-    const hold = [];
-    const bulkScheduling = borrowThreadScheduling();
-
-    if (bulkObjects > 0 && bulkScheduling) {
-        const bulkEntries = await batchOpenLights(arena, bulkObjects, bulkScheduling);
-
-        for (const light of bulkEntries) {
-            hold.push(light);
-        }
-    } else {
-        for (let index = 0; index < bulkObjects; index++) {
-            const opened = openDomainCommand(arena.session, arena.root, LIGHT_CMD, packet);
-
-            if (!opened.ok) {
-                note("PIPELINE: hold " + index + " failed result=" + hex(opened.result));
-                break;
-            }
-
-            hold.push({session: arena.session, object: opened.object});
-        }
-    }
-
-    const fine = fineObjects > 0 ? openBurst(arena, packet, fineObjects) : null;
-    let held = sampleFree(readerSession, packet);
-
-    /*
-     * A floor, because the hold is the one step that can starve everything after it: below it
-     * the reservation burst dies part way and the run is wasted. Better a line in the log than
-     * a console that has to be power cycled.
-     */
-    if (held.ok && held.free < GROOM_FLOOR_BYTES) {
-        note("FATAL: hold left " + hex(held.free) + " below the floor " +
-            hex(GROOM_FLOOR_BYTES) + "; the groom would starve the wave.");
-
-        return;
-    }
-
-    await step("4 hold", held, "bulk=" + hold.length + "/" + bulkObjects +
-        " fine=" + (fine?.ok ? fine.objects.length : 0) + "/" + fineObjects +
-        " keep=" + hex(keepBytes));
-    last = held;
-
-    /*
-     * The conditioning storages stay open. Closing them is what hands the target class its
-     * free chunks back: eight of them plus the four from the calibration are exactly the dozen
-     * the ten targets happily reuse, measured as 0x1b20 every time. Kept alive, their chunks
-     * are occupied, so the targets have to carve pages from the frontier -- which is the whole
-     * condition for the span to sit where the aim expects it.
-     */
-    /*
-     * 5. Page P. The synchronizer opens 255 objects, keeps the one at index 127 and retires
-     * its neighbours, so the permanent object sits in the first fresh page whatever the
-     * prior-hole phase was.
-     */
-    /*
-     * P plus the span's pages, in one burst. The permanent keeps index 255 inside the first
-     * page; everything else is retired, which leaves P full once the children arrive and the
-     * span's pages free directly above it.
-     */
-    const synchronizerObjects = PAGE_OBJECTS * (1 + plan.spanPages);
-
-    note("5 reservation burst: objects=" + synchronizerObjects +
-        " pages=" + (1 + plan.spanPages) + " permanent=" + ORDER.synchronizerPermanent);
-
-    /*
-     * Two bursts, two sessions. P's page opens on the arena: its temporaries retire at
-     * 5b, its permanent holds the page to the wave. The span's pages open on a session of
-     * their own, because the fork's release is one CloseObject de groupe -- the owner's
-     * handle -- and the session's teardown is what can hand the emptied pages back to the
-     * central heap. Closing the objects one by one measurably does not: 3328 individual
-     * closes returned one page out of twenty-six (back=0x1080, 2026-12-08).
-     */
-    const synchronizer = openBurst(arena, packet, PAGE_OBJECTS);
-
-    if (!synchronizer.ok) {
-        note("PIPELINE: synchronizer failed (" + synchronizer.detail + ")");
-        return;
-    }
-
-    const spanArena = createArena(packet);
-
-    if (!spanArena) {
-        note("PIPELINE: span session could not be opened");
-        return;
-    }
-
-    const spanBurst = openBurst(spanArena, packet, PAGE_OBJECTS * plan.spanPages);
-
-    if (!spanBurst.ok) {
-        note("PIPELINE: span burst failed (" + spanBurst.detail + ")");
-        closeHandle(spanArena.session);
-        return;
-    }
-
-    const synchronizerHeld = sampleFree(readerSession, packet);
-
-    await step("5 synchronizer held", synchronizerHeld,
-               "objects=" + synchronizer.objects.length);
-    last = synchronizerHeld;
-
-    /*
-     * Only P's own temporaries retire here. The span's pages above P -- every object the
-     * burst opened past its first page -- stay held until step 6r, right before the mix: a
-     * page the aim needs carvable is never left free and hoped for, it is held and released
-     * at the moment the only legitimate client is in flight. The freed run then sits at the
-     * free list's head, the freshest thing the allocator can serve, and the span's carve
-     * takes P + 0x1000 the same way the guards' chunks take P after the wave's release:
-     * by freshness, not by best-fit luck.
-     */
-    let retired = 0;
-
-    for (let index = 0; index < PAGE_OBJECTS; index++) {
-        if (index === ORDER.synchronizerPermanent) {
-            continue;
-        }
-
-        if (closeDomainObjectNow(synchronizer.session,
-                                 synchronizer.objects[index], packet) === 0) {
-            retired++;
-        }
-    }
-
-    const pageP = sampleFree(readerSession, packet);
-
-    await step("5b page P", pageP, "retired=" + retired + "/" + (PAGE_OBJECTS - 1) +
-        " held=" + spanBurst.objects.length +
-        " permanent=" + hex(synchronizer.objects[ORDER.synchronizerPermanent]));
-    last = pageP;
-
-    /*
-     * 5c. Fill the page. The permanent sits in the first fresh page with 127 free slots
-     * around it; these children are what make the page full, so no later class-2 allocation
-     * can split it. A fill that costs more than 127 chunks means the children carved another
-     * page, which is the synchronizer missing its target.
-     */
-    /* One allocation first: it says whether the 127 free slots of the permanent's page are
-     * still reachable, before the fill of 127 hides the answer inside a page charge. */
-    const single = openBurst(arena, packet, 1);
-    const singleRead = sampleFree(readerSession, packet);
-
-    await step("5c0 single", singleRead, "cost=" +
-        (pageP.ok && singleRead.ok ? hex(pageP.free - singleRead.free) : "?"));
-
-    const children = openPageChildren(arena.session, arena.root, packet,
-                                      ORDER.synchronizerFill);
-
-    if (!children.ok) {
-        note("PIPELINE: page fill failed (" + children.detail + ")");
-        return;
-    }
-
-    const filled = sampleFree(readerSession, packet);
-    const fillBytes = filled.ok && singleRead.ok ? singleRead.free - filled.free : null;
-    const fillExpected = ORDER.synchronizerFill * 0x20;
-
-    await step("5c page filled", filled, "children=" + children.objects.length +
-        " expected=" + hex(fillExpected) +
-        (fillBytes === null ? "" : fillBytes === fillExpected ? " exact" : " MISMATCH"));
-    last = filled;
-
-    /*
-     * 6. The fork's releaseTargetParking: seven class-2 chunks go back right before the span
-     * opens, no earlier. It is not about freeing memory, it is about the shape of the class-2
-     * arena at the moment the span asks for room.
-     */
-    const gaveBack = [];
-
-    for (let index = 0; index < TARGET_PARKING_RELEASE; index++) {
-        const page = parking[parking.length - 1];
-
-        if (!page || page.objects.length === 0) {
-            break;
-        }
-
-        const object = page.objects.pop();
-
-        if (closeDomainObjectNow(page.session, object, packet) === 0) {
-            gaveBack.push(object);
-        }
-    }
-
-    const unparked = sampleFree(readerSession, packet);
-
-    await step("6a parking release", unparked, "chunks=" + gaveBack.length + "/" +
-        TARGET_PARKING_RELEASE);
-    last = unparked;
-
-    /*
-     * 6. The late phase mix and the victim. The slab spawn takes P for the path class; then
-     * the mix crosses the span class's boundary while the hole is the only free run below
-     * the wave's slack, and the storage that follows the crossing is the victim at P + 0x1000,
-     * by construction. The fork's target-saturation phase did the same crossing with 4
-     * lights and 35 heavies held across the placement (so1anum stage2-target-saturation.cjs):
-     * the mix consumes the class's current-span remainder so the next allocation forces a
-     * fresh span, and the fresh span carves the hole because nothing else is free below it.
-     * Our heavies cap at ten a session, so the mix is lights -- they share the span class
-     * and one session holds 499 of them. Nothing is released between the parking and this
-     * point, as before: a chunk handed back is a chunk the class could serve instead.
-     */
-    const targets = [];
-    const mixLights = [];
-
-    /*
-     * The pair that once produced a page carve in the guards' dose: fill the old slab with six
-     * file opens, then one more path request that has to carve. Measured then as 0x1d20 (page
-     * plus four chunks plus a transient) and 0x16c0 (page plus one rename). Both runs fired and
-     * both read `original`, but their header carried no alias at all, so that verdict said
-     * nothing about the geometry. Now it does.
-     */
-    const slabFill = [];
-    const slabHandles = [];
-
-    for (const path of wave ? wave.waveFillPaths : []) {
-        const handle = ipcOpenFile(wave.commitHandle, path, 2);
-
-        if (handle) {
-            slabFill.push(path);
-            slabHandles.push(handle);
-        }
-    }
-
-    const slabSource = allocPage(PATH_BYTES + 0x100);
-    const slabSpawned = slabSource ? spawnPathSlab(packet, slabSource) : "no-buffer";
-    const slabSample = sampleFree(readerSession, packet);
-
-    /*
-     * The wave opens the same six files again for the real fill, and a write open on a file
-     * this session already holds is refused. The page carve the spawn just measured is all
-     * step 6 is for, so the handles go back once the sample is taken.
-     */
-    slabHandles.forEach(handle => closeHandle(handle));
-
-    note("6 slab: fill=" + slabFill.length + "/" + (wave ? wave.waveFillPaths.length : 0) +
-        " spawn=" + slabSpawned +
-        " free=" + hex(slabSample.ok ? slabSample.free : 0));
-
-    /*
-     * 6r. The span release: the pages above P go back now, held since the burst. The freed
-     * run is the freshest thing in the allocator's list, the mix's crossing light carves
-     * the fresh span out of its head, and the victim takes the position the crossing
-     * vacates -- the guards-and-trigger law of P, one level up.
-     *
-     * One handle close does the whole release: the span session's teardown destroys its
-     * 3328 objects and their pages in a single pass, the fork's CloseObject de groupe.
-     * The individual closes measurably do not return the pages (back=0x1080 against
-     * ~0x1A000 held, 2026-12-08); the teardown is the last untested path. The wake single
-     * and the settle give the accounting a moment after it, and the back reading says
-     * whether the pages reached the central heap.
-     */
-    const beforeSpanRelease = sampleFree(readerSession, packet);
-
-    /*
-     * The teardown frees the memory asynchronously: the counter read 0x1080 of ~0x1A000
-     * within a 5 ms settle (2026-12-08) while the cleanup's full recovery, seconds later,
-     * proved everything had been released -- the session close itself works, and its
-     * return value means something else than the svc result. Poll for the return instead
-     * of trusting one settle: the mix's tail is funded by these pages coming back, and the
-     * crossing must fire after they are central, or it carves the general region instead.
-     */
-    const spanCloseReturn = Number(closeHandle(spanArena.session)) >>> 0;
-    const wakeSingle = openBurst(arena, packet, 1);
-
-    let spanBack = null;
-    let spanPolls = 0;
-    let spanReleased = sampleFree(readerSession, packet);
-
-    for (let poll = 0; poll < 8; poll++) {
-        await waitMs(10);
-        spanPolls++;
-
-        spanReleased = sampleFree(readerSession, packet);
-        const back = beforeSpanRelease.ok && spanReleased.ok ?
-            spanReleased.free - beforeSpanRelease.free : null;
-
-        if (spanBack !== null && back === spanBack) {
-            break;
-        }
-
-        spanBack = back;
-    }
-
-    await step("6r span release", spanReleased,
-               "session=0x" + spanCloseReturn.toString(16) +
-        " wake=" + (wakeSingle.ok ? "open" : "failed") +
-        " polls=" + spanPolls +
-        (spanBack === null ? "" : " back=" + hex(spanBack)));
-    last = spanReleased;
-
-    /*
-     * 6. The late drain, the only one the wave will see. The coarse batches eat the bulk at
-     * the transport's rate -- sixty-four opens per native frame, one sample per batch -- and
-     * the fine phase that follows hunts the boundary at the exact per-light granularity.
-     * Both phases' lights join the same held list, and the anchor, opened the instant the
-     * boundary is found, joins them too: it holds the boundary's slab alive through the
-     * recycle.
-     */
-    /*
-     * E3: the pause experiment's window. The freeze starts here, after the span release's
-     * polls and seconds before the victim, so the mix hunts a boundary that stands still
-     * (STATE-30) and no page returns under P before the shot. The finally is the only exit:
-     * a pause leaked past an exception would leave the game frozen behind the payload. With
-     * the pause on, ADAPTIVE_RELEASE_KICK must be on too: a paused game issues no traffic,
-     * so the old yields would never apply the release.
+     * E3: the pause experiment's window. The freeze starts the instant the entry drain has
+     * crossed: the arena stands empty, and nothing refills it while the game is frozen, so
+     * the late mix inherits the drained state instead of the ~80 chunks the pipeline used to
+     * let the game put back (STATE-31: the mix's boundary follows the reflux, and it moves on
+     * its own while the budget moves with the free counter -- escalating the keep against
+     * that unbounded tail lost twice). The finally is the only exit: a pause leaked past an
+     * exception or an early return would leave the game frozen behind the payload. With the
+     * pause on, ADAPTIVE_RELEASE_KICK must be on too: a paused game issues no traffic, so
+     * the old yields would never apply the release.
      */
     let fired;
     let pausedGame = null;
+    let resumedGame = false;
 
     if (PAUSE_GAME_THREADS) {
         const threads = listGameThreads();
@@ -3604,8 +3313,16 @@ async function runGroomingPipeline(readerSession, packet) {
                 " paused=" + pausedGame.paused.length +
                 " failures=" + pausedGame.failures.length +
                 " self=0x" + selfTid.toString(16));
+
+            for (const failure of pausedGame.failures) {
+                note("pause-fail: handle=0x" + failure.handle.toString(16) +
+                    " stage=" + failure.stage +
+                    " rc=0x" + failure.rc.toString(16) +
+                    " prio=" + failure.priority +
+                    " core=" + failure.core);
+            }
         } else {
-            note("pause: the thread list is unavailable, the late phase runs unpaused");
+            note("pause: the thread list is unavailable, the pipeline runs unpaused");
         }
     }
 
@@ -3617,6 +3334,479 @@ async function runGroomingPipeline(readerSession, packet) {
     let pin = null;
 
     try {
+
+        /*
+         * The plan, computed from the reading the drain left. It is logged before anything else
+         * allocates, so a run that goes wrong still shows which volumes the heap asked for.
+         */
+        const plan = planGroom(last.free);
+
+        note("0 plan pages=" + plan.pagesFree + " slack=" + hex(plan.slack) +
+            " align=" + plan.alignObjects + " span=" + plan.spanPages +
+            " keep=" + plan.keepPages +
+            " target=" + hex(TARGET_BYTES_ESTIMATE));
+
+        /*
+         * Armed here, before the shaping: every session clone costs 0x1c0 in the FS heap, and
+         * paying for the guards' and drainers' between step 6 and the release would land inside
+         * the window the wave is about to measure.
+         */
+        const armed = preparePlacementWave(readerSession);
+        let wave = null;
+
+        if (armed.ok) {
+            wave = armed;
+            note("wave armed: guards=" + armed.guards.length +
+                " drainers=" + armed.drainers.length +
+                " signal=" + hex(armed.signal) +
+                " mountObjId=" + armed.mountObjId +
+                " armCommit=0x" + (armed.armCommit >>> 0).toString(16) +
+                "/" + armed.armCommitMs + "ms scheduling=" +
+                armed.guards[0].worker.scheduling.priority + "," +
+                armed.guards[1].worker.scheduling.priority + "," +
+                armed.trigger.scheduling.priority + "/core" + armed.scheduling.core +
+                " blocks=" + armed.dirtyWrites);
+        } else {
+            note("PIPELINE: solver wave unavailable (" + armed.stage +
+                ": " + armed.detail + ")");
+        }
+
+        /*
+         * The 5e pricing loop is gone. It opened and closed eight objects of the target class, and
+         * those eight are exactly the free chunks the ten targets kept reusing -- measured as
+         * 0x1b20 ten times over, never a page among them. Pricing is measured in place now, on the
+         * allocations themselves, so nothing has to be opened just to be thrown away.
+         */
+
+        /* 1. Conditioning: eight light objects, eight heavy ones, then one exchange. */
+        /*
+         * The lights are cmd 2 on the same root, measured at 0x1C48 against the reference's
+         * 0x1DA0. They share the heavy objects' class, which is the point: this step consumes the
+         * remainder of a partial class-51 span, and a class-2 burst cannot do that.
+         */
+        const light = [];
+
+        for (let index = 0; index < ORDER.light; index++) {
+            const opened = openDomainCommand(arena.session, arena.root, LIGHT_CMD, packet);
+
+            if (!opened.ok) {
+                note("PIPELINE: light " + index + " failed (result=" + hex(opened.result) + ")");
+                break;
+            }
+
+            light.push(opened.object);
+        }
+
+        const heavy = [];
+
+        for (let index = 0; index < ORDER.heavy; index++) {
+            const storage = openContentStorage(readerSession);
+
+            if (storage) {
+                heavy.push(storage);
+            }
+        }
+
+        if (light.length !== ORDER.light || heavy.length !== ORDER.heavy) {
+            note("PIPELINE: conditioning failed (light=" + light.length +
+                " heavy=" + heavy.length + ")");
+            light.forEach(object => closeDomainObjectNow(arena.session, object, packet));
+            heavy.forEach(handle => closeHandle(handle));
+            return;
+        }
+
+        const conditioned = sampleFree(readerSession, packet);
+
+        await step("1 conditioning", conditioned, "light=" + light.length +
+            " heavy=" + heavy.length);
+        last = conditioned;
+
+        /* One exchange: a heavy slot becomes a light one, the fork's phase lever. */
+        closeHandle(heavy.pop());
+
+        const exchanged = sampleFree(readerSession, packet);
+
+        await step("1b exchange", exchanged);
+        last = exchanged;
+
+        /* 2. Population: eight 0xD0 groups and eleven class-2 parking pages. */
+        const groups = [];
+
+        for (let index = 0; index < ORDER.groups; index++) {
+            const group = openReservationGroup(readerSession, packet, ORDER.groupObjects);
+
+            if (!group.ok) {
+                note("PIPELINE: group " + index + " failed (" + group.error + ")");
+                groups.forEach(item => closeReservationGroup(item, true, packet));
+                light.forEach(object => closeDomainObjectNow(arena.session, object, packet));
+                heavy.forEach(handle => closeHandle(handle));
+                return;
+            }
+
+            groups.push(group);
+        }
+
+        const population = sampleFree(readerSession, packet);
+
+        await step("2 groups", population, "groups=" + groups.length +
+            " objects=" + groups.length * ORDER.groupObjects);
+        last = population;
+
+        const parking = [];
+
+        for (let index = 0; index < ORDER.parkingPages; index++) {
+            const page = openBurst(arena, packet, PAGE_OBJECTS);
+
+            if (!page.ok) {
+                note("PIPELINE: parking page " + index + " failed (" + page.detail + ")");
+                parking.forEach(item => releaseBurst(item, packet));
+                groups.forEach(item => closeReservationGroup(item, true, packet));
+                light.forEach(object => closeDomainObjectNow(arena.session, object, packet));
+                heavy.forEach(handle => closeHandle(handle));
+                return;
+            }
+
+            parking.push(page);
+        }
+
+        const parked = sampleFree(readerSession, packet);
+
+        await step("2b parking", parked, "pages=" + parking.length);
+        last = parked;
+
+        /* 3. The hole: one uninterrupted burst, released at once, then a 33-object edge. */
+        const hole = openBurst(arena, packet, ORDER.holePages * PAGE_OBJECTS + ORDER.holeTail);
+
+        if (!hole.ok) {
+            note("PIPELINE: hole burst failed (" + hole.detail + ")");
+            return;
+        }
+
+        const holeHeld = sampleFree(readerSession, packet);
+
+        await step("3 hole held", holeHeld, "objects=" + hole.objects.length);
+        last = holeHeld;
+
+        releaseBurst(hole, packet);
+
+        const holeReleased = sampleFree(readerSession, packet);
+
+        await step("3b hole released", holeReleased);
+
+        if (INVENTORY_PROBE) {
+            probeSpanInventory("after-hole-release", readerSession, packet, arena,
+                               INVENTORY_PROBE_HOLE_CAP);
+        }
+
+        last = holeReleased;
+
+        const edge = openBurst(arena, packet, ORDER.holeTail);
+
+        if (!edge.ok) {
+            note("PIPELINE: hole edge failed (" + edge.detail + ")");
+            return;
+        }
+
+        const edged = sampleFree(readerSession, packet);
+
+        await step("3c hole edge", edged, "objects=" + edge.objects.length);
+        last = edged;
+
+        /*
+         * 4. The hold. Everything above the pages we mean to keep is consumed and kept alive, so
+         * that when the synchronizer asks for P there is exactly one free extent left and P is
+         * carved at its base. Everything the span will need sits directly above P, and no medium
+         * block exists anywhere else for the allocator to prefer: it is the only block there is.
+         *
+         * cmd 2 is the lever for this, not the class-2 burst. It costs 0x1B48 (1.7 pages) per
+         * object and a session holds 499 of them, which is 851 pages -- the whole heap. The
+         * class-2 burst caps at 14307 objects, 112 pages, so it can never do this job.
+         */
+        const beforeHold = sampleFree(readerSession, packet);
+        /*
+         * Only the span's own pages are kept. The commit does not need page cache here: its 1 MiB
+         * of blocks is allocated when the file is created, in the ordinary phase, and the 56
+         * in-wave writes only touch blocks that already exist -- they measured 0x7C0, not 256
+         * pages. Keeping less is what lets the hold reach the cmd 2 cap, which is the saturation
+         * the reference gets from its 35 heavy storages.
+         */
+        const keepPages = 1 + plan.spanPages + GROOM_TAIL_PAGES;
+        const keepBytes = keepPages * EXPECTED_PAGE_BYTES;
+        const holdBytes = beforeHold.ok ? Math.max(0, beforeHold.free - keepBytes) : 0;
+        const bulkObjects = Math.min(Math.floor(holdBytes / BULK_OBJECT_BYTES), BULK_OBJECT_LIMIT);
+        const remainBytes = holdBytes - bulkObjects * BULK_OBJECT_BYTES;
+        const fineObjects = Math.max(0, Math.min(Math.floor(remainBytes / 0x20), PAGE_OBJECTS));
+
+        note("4 plan: free=" + (beforeHold.ok ? hex(beforeHold.free) : "?") +
+            " keep=" + keepPages + " pages hold=" + hex(holdBytes) +
+            " bulk=" + bulkObjects + " fine=" + fineObjects);
+
+        const hold = [];
+        const bulkScheduling = borrowThreadScheduling();
+
+        if (bulkObjects > 0 && bulkScheduling) {
+            const bulkEntries = await batchOpenLights(arena, bulkObjects, bulkScheduling);
+
+            for (const light of bulkEntries) {
+                hold.push(light);
+            }
+        } else {
+            for (let index = 0; index < bulkObjects; index++) {
+                const opened = openDomainCommand(arena.session, arena.root, LIGHT_CMD, packet);
+
+                if (!opened.ok) {
+                    note("PIPELINE: hold " + index + " failed result=" + hex(opened.result));
+                    break;
+                }
+
+                hold.push({session: arena.session, object: opened.object});
+            }
+        }
+
+        const fine = fineObjects > 0 ? openBurst(arena, packet, fineObjects) : null;
+        let held = sampleFree(readerSession, packet);
+
+        /*
+         * A floor, because the hold is the one step that can starve everything after it: below it
+         * the reservation burst dies part way and the run is wasted. Better a line in the log than
+         * a console that has to be power cycled.
+         */
+        if (held.ok && held.free < GROOM_FLOOR_BYTES) {
+            note("FATAL: hold left " + hex(held.free) + " below the floor " +
+                hex(GROOM_FLOOR_BYTES) + "; the groom would starve the wave.");
+
+            return;
+        }
+
+        await step("4 hold", held, "bulk=" + hold.length + "/" + bulkObjects +
+            " fine=" + (fine?.ok ? fine.objects.length : 0) + "/" + fineObjects +
+            " keep=" + hex(keepBytes));
+        last = held;
+
+        /*
+         * The conditioning storages stay open. Closing them is what hands the target class its
+         * free chunks back: eight of them plus the four from the calibration are exactly the dozen
+         * the ten targets happily reuse, measured as 0x1b20 every time. Kept alive, their chunks
+         * are occupied, so the targets have to carve pages from the frontier -- which is the whole
+         * condition for the span to sit where the aim expects it.
+         */
+        /*
+         * 5. Page P. The synchronizer opens 255 objects, keeps the one at index 127 and retires
+         * its neighbours, so the permanent object sits in the first fresh page whatever the
+         * prior-hole phase was.
+         */
+        /*
+         * P plus the span's pages, in one burst. The permanent keeps index 255 inside the first
+         * page; everything else is retired, which leaves P full once the children arrive and the
+         * span's pages free directly above it.
+         */
+        const synchronizerObjects = PAGE_OBJECTS * (1 + plan.spanPages);
+
+        note("5 reservation burst: objects=" + synchronizerObjects +
+            " pages=" + (1 + plan.spanPages) + " permanent=" + ORDER.synchronizerPermanent);
+
+        /*
+         * Two bursts, two sessions. P's page opens on the arena: its temporaries retire at
+         * 5b, its permanent holds the page to the wave. The span's pages open on a session of
+         * their own, because the fork's release is one CloseObject de groupe -- the owner's
+         * handle -- and the session's teardown is what can hand the emptied pages back to the
+         * central heap. Closing the objects one by one measurably does not: 3328 individual
+         * closes returned one page out of twenty-six (back=0x1080, 2026-12-08).
+         */
+        const synchronizer = openBurst(arena, packet, PAGE_OBJECTS);
+
+        if (!synchronizer.ok) {
+            note("PIPELINE: synchronizer failed (" + synchronizer.detail + ")");
+            return;
+        }
+
+        const spanArena = createArena(packet);
+
+        if (!spanArena) {
+            note("PIPELINE: span session could not be opened");
+            return;
+        }
+
+        const spanBurst = openBurst(spanArena, packet, PAGE_OBJECTS * plan.spanPages);
+
+        if (!spanBurst.ok) {
+            note("PIPELINE: span burst failed (" + spanBurst.detail + ")");
+            closeHandle(spanArena.session);
+            return;
+        }
+
+        const synchronizerHeld = sampleFree(readerSession, packet);
+
+        await step("5 synchronizer held", synchronizerHeld,
+                   "objects=" + synchronizer.objects.length);
+        last = synchronizerHeld;
+
+        /*
+         * Only P's own temporaries retire here. The span's pages above P -- every object the
+         * burst opened past its first page -- stay held until step 6r, right before the mix: a
+         * page the aim needs carvable is never left free and hoped for, it is held and released
+         * at the moment the only legitimate client is in flight. The freed run then sits at the
+         * free list's head, the freshest thing the allocator can serve, and the span's carve
+         * takes P + 0x1000 the same way the guards' chunks take P after the wave's release:
+         * by freshness, not by best-fit luck.
+         */
+        let retired = 0;
+
+        for (let index = 0; index < PAGE_OBJECTS; index++) {
+            if (index === ORDER.synchronizerPermanent) {
+                continue;
+            }
+
+            if (closeDomainObjectNow(synchronizer.session,
+                                     synchronizer.objects[index], packet) === 0) {
+                retired++;
+            }
+        }
+
+        const pageP = sampleFree(readerSession, packet);
+
+        if (INVENTORY_PROBE) {
+            probeSpanInventory("after-hold-sync", readerSession, packet, arena,
+                               INVENTORY_PROBE_STEP_CAP);
+        }
+
+        await step("5b page P", pageP, "retired=" + retired + "/" + (PAGE_OBJECTS - 1) +
+            " held=" + spanBurst.objects.length +
+            " permanent=" + hex(synchronizer.objects[ORDER.synchronizerPermanent]));
+        last = pageP;
+
+        /*
+         * 5c. Fill the page. The permanent sits in the first fresh page with 127 free slots
+         * around it; these children are what make the page full, so no later class-2 allocation
+         * can split it. A fill that costs more than 127 chunks means the children carved another
+         * page, which is the synchronizer missing its target.
+         */
+        /* One allocation first: it says whether the 127 free slots of the permanent's page are
+         * still reachable, before the fill of 127 hides the answer inside a page charge. */
+        const single = openBurst(arena, packet, 1);
+        const singleRead = sampleFree(readerSession, packet);
+
+        await step("5c0 single", singleRead, "cost=" +
+            (pageP.ok && singleRead.ok ? hex(pageP.free - singleRead.free) : "?"));
+
+        const children = openPageChildren(arena.session, arena.root, packet,
+                                          ORDER.synchronizerFill);
+
+        if (!children.ok) {
+            note("PIPELINE: page fill failed (" + children.detail + ")");
+            return;
+        }
+
+        const filled = sampleFree(readerSession, packet);
+        const fillBytes = filled.ok && singleRead.ok ? singleRead.free - filled.free : null;
+        const fillExpected = ORDER.synchronizerFill * 0x20;
+
+        if (INVENTORY_PROBE) {
+            probeSpanInventory("after-page-P", readerSession, packet, arena,
+                               INVENTORY_PROBE_STEP_CAP);
+        }
+
+        await step("5c page filled", filled, "children=" + children.objects.length +
+            " expected=" + hex(fillExpected) +
+            (fillBytes === null ? "" : fillBytes === fillExpected ? " exact" : " MISMATCH"));
+        last = filled;
+
+        /*
+         * 6. The fork's releaseTargetParking: seven class-2 chunks go back right before the span
+         * opens, no earlier. It is not about freeing memory, it is about the shape of the class-2
+         * arena at the moment the span asks for room.
+         */
+        const gaveBack = [];
+
+        for (let index = 0; index < TARGET_PARKING_RELEASE; index++) {
+            const page = parking[parking.length - 1];
+
+            if (!page || page.objects.length === 0) {
+                break;
+            }
+
+            const object = page.objects.pop();
+
+            if (closeDomainObjectNow(page.session, object, packet) === 0) {
+                gaveBack.push(object);
+            }
+        }
+
+        const unparked = sampleFree(readerSession, packet);
+
+        await step("6a parking release", unparked, "chunks=" + gaveBack.length + "/" +
+            TARGET_PARKING_RELEASE);
+        last = unparked;
+
+        if (INVENTORY_PROBE) {
+            probeSpanInventory("after-parking-release", readerSession, packet, arena,
+                               INVENTORY_PROBE_STEP_CAP);
+        }
+
+        /*
+         * 6. The late phase mix and the victim. The slab spawn takes P for the path class; then
+         * the mix crosses the span class's boundary while the hole is the only free run below
+         * the wave's slack, and the storage that follows the crossing is the victim at P + 0x1000,
+         * by construction. The fork's target-saturation phase did the same crossing with 4
+         * lights and 35 heavies held across the placement (so1anum stage2-target-saturation.cjs):
+         * the mix consumes the class's current-span remainder so the next allocation forces a
+         * fresh span, and the fresh span carves the hole because nothing else is free below it.
+         * Our heavies cap at ten a session, so the mix is lights -- they share the span class
+         * and one session holds 499 of them. Nothing is released between the parking and this
+         * point, as before: a chunk handed back is a chunk the class could serve instead.
+         */
+        const targets = [];
+        const mixLights = [];
+
+        /*
+         * The pair that once produced a page carve in the guards' dose: fill the old slab with six
+         * file opens, then one more path request that has to carve. Measured then as 0x1d20 (page
+         * plus four chunks plus a transient) and 0x16c0 (page plus one rename). Both runs fired and
+         * both read `original`, but their header carried no alias at all, so that verdict said
+         * nothing about the geometry. Now it does.
+         */
+        const slabFill = [];
+        const slabHandles = [];
+
+        for (const path of wave ? wave.waveFillPaths : []) {
+            const handle = ipcOpenFile(wave.commitHandle, path, 2);
+
+            if (handle) {
+                slabFill.push(path);
+                slabHandles.push(handle);
+            }
+        }
+
+        const slabSource = allocPage(PATH_BYTES + 0x100);
+        const slabSpawned = slabSource ? spawnPathSlab(packet, slabSource) : "no-buffer";
+        const slabSample = sampleFree(readerSession, packet);
+
+        /*
+         * The wave opens the same six files again for the real fill, and a write open on a file
+         * this session already holds is refused. The page carve the spawn just measured is all
+         * step 6 is for, so the handles go back once the sample is taken.
+         */
+        slabHandles.forEach(handle => closeHandle(handle));
+
+        note("6 slab: fill=" + slabFill.length + "/" + (wave ? wave.waveFillPaths.length : 0) +
+            " spawn=" + slabSpawned +
+            " free=" + hex(slabSample.ok ? slabSample.free : 0));
+
+
+
+        /*
+         * 6. The late drain, the only one the wave will see. The coarse batches eat the bulk at
+         * the transport's rate -- sixty-four opens per native frame, one sample per batch -- and
+         * the fine phase that follows hunts the boundary at the exact per-light granularity.
+         * Both phases' lights join the same held list, and the anchor, opened the instant the
+         * boundary is found, joins them too: it holds the boundary's slab alive through the
+         * recycle.
+         */
+        if (INVENTORY_PROBE) {
+            probeSpanInventory("before-mix", readerSession, packet, arena,
+                               INVENTORY_PROBE_MIX_CAP);
+        }
+
         const coarseScheduling = borrowThreadScheduling();
         const coarseEntries = coarseScheduling ?
             await coarseDrainLights(arena, readerSession, packet, coarseScheduling,
@@ -3636,6 +3826,64 @@ async function runGroomingPipeline(readerSession, packet) {
         if (mixed.anchor) {
             mixLights.push(mixed.anchor);
         }
+
+        /*
+         * 6r. The span release, after the crossing this time. The mix's inventory is this
+         * release: the 27 pages come back as ~9 fresh slabs, ~72 span chunks the mix would
+         * otherwise re-open one by one, the invariant ~99 of every frozen run at keep 292
+         * (2026-12-09, logs 210238/210450 side by side: entry 49 and 52, window and none,
+         * the same floor-stopped 99). Freed here instead, they become the buddy's freshest
+         * run, and under the freeze the victim is that run's first legitimate carver:
+         * nothing else runs to take its head. The victim's span carves the released run's
+         * head, which places it at P + 0x1000 by freshness -- the guards-and-trigger law of
+         * P, one level up.
+         *
+         * One handle close does the whole release: the span session's teardown destroys its
+         * 3328 objects and their pages in a single pass, the fork's CloseObject de groupe.
+         * The individual closes measurably do not return the pages (back=0x1080 against
+         * ~0x1A000 held, 2026-12-08); the teardown is the last untested path. The wake single
+         * and the settle give the accounting a moment after it, and the back reading says
+         * whether the pages reached the central heap.
+         */
+        const beforeSpanRelease = sampleFree(readerSession, packet);
+
+        /*
+         * The teardown frees the memory asynchronously: the counter read 0x1080 of ~0x1A000
+         * within a 5 ms settle (2026-12-08) while the cleanup's full recovery, seconds later,
+         * proved everything had been released -- the session close itself works, and its
+         * return value means something else than the svc result. Poll for the return instead
+         * of trusting one settle: the victim's span is funded by these pages coming back,
+         * and its open must land after they are central, or it carves the general region
+         * instead.
+         */
+        const spanCloseReturn = Number(closeHandle(spanArena.session)) >>> 0;
+        const wakeSingle = openBurst(arena, packet, 1);
+
+        let spanBack = null;
+        let spanPolls = 0;
+        let spanReleased = sampleFree(readerSession, packet);
+
+        for (let poll = 0; poll < 8; poll++) {
+            await waitMs(10);
+            spanPolls++;
+
+            spanReleased = sampleFree(readerSession, packet);
+            const back = beforeSpanRelease.ok && spanReleased.ok ?
+                spanReleased.free - beforeSpanRelease.free : null;
+
+            if (spanBack !== null && back === spanBack) {
+                break;
+            }
+
+            spanBack = back;
+        }
+
+        await step("6r span release", spanReleased,
+                   "session=0x" + spanCloseReturn.toString(16) +
+            " wake=" + (wakeSingle.ok ? "open" : "failed") +
+            " polls=" + spanPolls +
+            (spanBack === null ? "" : " back=" + hex(spanBack)));
+        last = spanReleased;
 
         /*
          * The boundary goes to the recycle, not the held list: nameVictim closes it and the
@@ -3725,74 +3973,89 @@ async function runGroomingPipeline(readerSession, packet) {
         }
 
         last = fired.last;
-    } finally {
-        if (pausedGame && pausedGame.paused.length > 0) {
+
+        /*
+         * The explicit resume: the wave's readback is the last step that needs the game
+         * frozen. The cleanup's closes below run on the live game, and the reconciliation
+         * after the finally needs it outright ("recovery needs the game to run"). The
+         * finally keeps the guard for any exit that skips this point.
+         */
+        if (PAUSE_GAME_THREADS && pausedGame && pausedGame.paused.length > 0) {
             const resumed = resumeGameThreads(pausedGame);
+            resumedGame = true;
             note("resume: threads=" + pausedGame.paused.length +
+                " failures=" + resumed.failures.length);
+        }
+
+        note("PIPELINE summary: entry=" + hex(last.free) +
+            " targets=" + targets.length + " permanent=" +
+            hex(synchronizer.objects[ORDER.synchronizerPermanent]));
+
+        /*
+         * Every handle this pipeline opened is released here, newest first, so a second run
+         * starts from the state the first one found.
+         */
+        hold.forEach(item => closeDomainObjectNow(item.session, item.object, packet));
+        /* The victim and the mix's lights are domain objects on the arena's table, never raw handles. */
+        targets.forEach(entry => closeDomainObjectNow(entry.session, entry.object, packet));
+        mixLights.forEach(light => closeDomainObjectNow(light.session, light.object, packet));
+        entryLights.forEach(light => closeDomainObjectNow(light.session, light.object, packet));
+        releaseBurst(fired.kick, packet);
+        releaseBurst(pin, packet);
+        releaseBurst(fine, packet);
+        releaseBurst(single, packet);
+        releaseBurst(edge, packet);
+        releaseBurst(synchronizer, packet);
+        parking.forEach(item => releaseBurst(item, packet));
+        groups.forEach(item => closeReservationGroup(item, true, packet));
+        light.forEach(object => closeDomainObjectNow(arena.session, object, packet));
+
+        if (wave) {
+            /* A guard or drainer never cloned at wave time still carries its handle = 1
+             * placeholder, and handle 1 belongs to whoever owns it: closing a stranger's handle
+             * would free a live object. Only real clones pass. */
+            wave.guards.forEach(guard => {
+                if (guard.handle > 1) {
+                    closeHandle(guard.handle);
+                }
+            });
+            wave.drainers.forEach(drainer => {
+                if (drainer.handle > 1) {
+                    closeHandle(drainer.handle);
+                }
+            });
+
+            if (wave.padHandle) {
+                closeHandle(wave.padHandle);
+                wave.padHandle = 0;
+            }
+
+            closeHandle(wave.triggerHandle);
+            closeHandle(wave.candidate);
+
+            if (wave.commitFile) {
+                closeHandle(wave.commitFile);
+                wave.commitFile = 0;
+            }
+
+            if (wave.commitHandle) {
+                ipcDeleteDirectoryRecursively(wave.commitHandle, WAVE_DIR);
+                ipcCommit(wave.commitHandle);
+                closeHandle(wave.commitHandle);
+            }
+        }
+
+        closeHandle(arena.session);
+        await waitMs(SETTLE_MS);
+    } finally {
+        if (PAUSE_GAME_THREADS && pausedGame && !resumedGame && pausedGame.paused.length > 0) {
+            const resumed = resumeGameThreads(pausedGame);
+            resumedGame = true;
+            note("resume-guard: threads=" + pausedGame.paused.length +
                 " failures=" + resumed.failures.length);
         }
     }
 
-    note("PIPELINE summary: entry=" + hex(last.free) +
-        " targets=" + targets.length + " permanent=" +
-        hex(synchronizer.objects[ORDER.synchronizerPermanent]));
-
-    /*
-     * Every handle this pipeline opened is released here, newest first, so a second run
-     * starts from the state the first one found.
-     */
-    hold.forEach(item => closeDomainObjectNow(item.session, item.object, packet));
-    /* The victim and the mix's lights are domain objects on the arena's table, never raw handles. */
-    targets.forEach(entry => closeDomainObjectNow(entry.session, entry.object, packet));
-    mixLights.forEach(light => closeDomainObjectNow(light.session, light.object, packet));
-    entryLights.forEach(light => closeDomainObjectNow(light.session, light.object, packet));
-    releaseBurst(fired.kick, packet);
-    releaseBurst(pin, packet);
-    releaseBurst(fine, packet);
-    releaseBurst(single, packet);
-    releaseBurst(edge, packet);
-    releaseBurst(synchronizer, packet);
-    parking.forEach(item => releaseBurst(item, packet));
-    groups.forEach(item => closeReservationGroup(item, true, packet));
-    light.forEach(object => closeDomainObjectNow(arena.session, object, packet));
-
-    if (wave) {
-        /* A guard or drainer never cloned at wave time still carries its handle = 1
-         * placeholder, and handle 1 belongs to whoever owns it: closing a stranger's handle
-         * would free a live object. Only real clones pass. */
-        wave.guards.forEach(guard => {
-            if (guard.handle > 1) {
-                closeHandle(guard.handle);
-            }
-        });
-        wave.drainers.forEach(drainer => {
-            if (drainer.handle > 1) {
-                closeHandle(drainer.handle);
-            }
-        });
-
-        if (wave.padHandle) {
-            closeHandle(wave.padHandle);
-            wave.padHandle = 0;
-        }
-
-        closeHandle(wave.triggerHandle);
-        closeHandle(wave.candidate);
-
-        if (wave.commitFile) {
-            closeHandle(wave.commitFile);
-            wave.commitFile = 0;
-        }
-
-        if (wave.commitHandle) {
-            ipcDeleteDirectoryRecursively(wave.commitHandle, WAVE_DIR);
-            ipcCommit(wave.commitHandle);
-            closeHandle(wave.commitHandle);
-        }
-    }
-
-    closeHandle(arena.session);
-    await waitMs(SETTLE_MS);
 
     /*
      * Compared to a floor, not to the exact entry value: a few pages stay missing after every

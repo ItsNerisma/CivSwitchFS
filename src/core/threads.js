@@ -386,7 +386,8 @@ function pauseGameThreads(threads, selfTid) {
         var rc = call_rop(SVC_GetThreadId, idBuf, BigInt(handle));
 
         if (rc !== 0n) {
-            failures.push({handle: handle, stage: "id", rc: Number(rc) >>> 0});
+            failures.push({handle: handle, stage: "id", rc: Number(rc) >>> 0,
+                priority: threads[i].priority, core: threads[i].core});
             continue;
         }
 
@@ -399,7 +400,8 @@ function pauseGameThreads(threads, selfTid) {
         var pauseRc = call_rop(SVC_SetThreadActivity, BigInt(handle), 1n);
 
         if (pauseRc !== 0n) {
-            failures.push({handle: handle, stage: "pause", rc: Number(pauseRc) >>> 0});
+            failures.push({handle: handle, stage: "pause", rc: Number(pauseRc) >>> 0,
+                priority: threads[i].priority, core: threads[i].core});
             continue;
         }
 
