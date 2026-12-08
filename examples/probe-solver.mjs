@@ -12,6 +12,7 @@
  * What the log must show, in order:
  *
  *   0 recount       free=0x3A15C0    the boot state, stable after a reboot
+ *   0b drain        lights to front the span class's arena, emptied at the entry
  *   1 conditioning  -0x1DB20         8 cmd 2 and 8 cmd 200, first-run value
  *   2 groups        -0x17250         8 groups of 59 class-13 objects
  *   2b parking      -0xAFE0          11 class-2 pages
@@ -21,6 +22,7 @@
  *   5 synchronizer  -0x20            one chunk, no page
  *   5c page filled  -0xFE0           127 children in the permanent's page
  *   5d page release release=~0xCFB0   the block, the fine burst and the parking go together
+ *   6r span release back=~0x1AFE0    the held pages above P, freed at the chosen moment
  *   6 phase mix    lights to front  then one storage: the victim at P + 0x1000
  *   7 wave          sweep f=6..0               a class-42 page carved in the window
  *   7 trigger       reply=0x2eec02
@@ -196,6 +198,21 @@ const WAVE_FREE_FLOOR_BYTES = 0x80000;
  */
 const LIGHT_BYTES_ESTIMATE = 0x1C48;
 const PHASE_MIX_MAX_LIGHTS = 150;
+/*
+ * The entry drain's guards, in lights. The span class's arena measured ~270 chunks
+ * (2026-12-08) and each light is one chunk if the classes are shared, so the drain expects
+ * its crossing near 270. The floor leaves the pipeline's untrimmable rooms standing: the
+ * hold cannot give up what the burst, the parking and the wave's own working room need.
+ */
+const ENTRY_DRAIN_MAX_LIGHTS = 480;
+/*
+ * 0x170000 measured 2026-12-08: at 0x110000 the drain ate the hold's whole budget
+ * (bulk=0/0), the wave started at base=0x93870 instead of the historical ~0xF46A0, and the
+ * sweep froze on its fourth attempt at the service's working floor. At 0x170000 the drain
+ * takes ~315 lights, the hold keeps a small pinning budget of its own, the late mix
+ * inherits only the tail, and the wave's base lands back near its historical value.
+ */
+const ENTRY_DRAIN_FLOOR_BYTES = 0x170000;
 /*
  * The hold population. cmd 2 costs 0x1B48 and a session holds 499 of them (measured, the
  * 500th fails with 0xdbdabe02); 480 leaves margin. The commit's own block cache has to stay
@@ -2558,8 +2575,33 @@ async function runGroomingPipeline(readerSession, packet) {
     note("0 recount free=" + hex(last.free) + " arena root=" + hex(arena.root));
 
     /*
-     * The plan, computed from the entry reading. It is logged before anything allocates, so a
-     * run that goes wrong still shows which volumes the heap asked for.
+     * 0b. The entry drain, in lights. The span class serves its own arena before it takes
+     * pages, and that arena carried ~270 chunks (measured 2026-12-08): every span-class open
+     * is served from it and never reaches the run the aim needs. The drain empties it here,
+     * where the heap can afford ~2 MiB held. It runs in lights because one session carries
+     * 499 of them, so the session ceiling that stopped the 13:40 storage drain (27 arenas,
+     * then the freeze after the arm) never comes into play. The first light that charges
+     * pages marks the arena's end; from there every span-class allocation carves fresh, and
+     * the leftovers the grooming itself creates are all the late mix has to clean at step 6.
+     */
+    const preDrain = saturateSpanClass(readerSession, packet, arena, "0b",
+                                       ENTRY_DRAIN_FLOOR_BYTES, ENTRY_DRAIN_MAX_LIGHTS);
+
+    const entryLights = preDrain.entries.slice();
+
+    if (preDrain.boundary) {
+        entryLights.push(preDrain.boundary);
+    }
+
+    last = sampleFree(readerSession, packet);
+
+    await step("0b drain", last,
+               "lights=" + (preDrain.boundary ? entryLights.length - 1 : entryLights.length) +
+        " crossing=" + (preDrain.boundary ? "yes" : "none"));
+
+    /*
+     * The plan, computed from the reading the drain left. It is logged before anything else
+     * allocates, so a run that goes wrong still shows which volumes the heap asked for.
      */
     const plan = planGroom(last.free);
 
@@ -2825,9 +2867,18 @@ async function runGroomingPipeline(readerSession, packet) {
                "objects=" + synchronizer.objects.length);
     last = synchronizerHeld;
 
+    /*
+     * Only P's own temporaries retire here. The span's pages above P -- every object the
+     * burst opened past its first page -- stay held until step 6r, right before the mix: a
+     * page the aim needs carvable is never left free and hoped for, it is held and released
+     * at the moment the only legitimate client is in flight. The freed run then sits at the
+     * free list's head, the freshest thing the allocator can serve, and the span's carve
+     * takes P + 0x1000 the same way the guards' chunks take P after the wave's release:
+     * by freshness, not by best-fit luck.
+     */
     let retired = 0;
 
-    for (let index = 0; index < synchronizer.objects.length; index++) {
+    for (let index = 0; index < PAGE_OBJECTS; index++) {
         if (index === ORDER.synchronizerPermanent) {
             continue;
         }
@@ -2838,10 +2889,12 @@ async function runGroomingPipeline(readerSession, packet) {
         }
     }
 
+    const spanHeld = synchronizer.objects.slice(PAGE_OBJECTS);
+
     const pageP = sampleFree(readerSession, packet);
 
-    await step("5b page P", pageP, "retired=" + retired + "/" +
-        (synchronizerObjects - 1) +
+    await step("5b page P", pageP, "retired=" + retired + "/" + (PAGE_OBJECTS - 1) +
+        " held=" + spanHeld.length +
         " permanent=" + hex(synchronizer.objects[ORDER.synchronizerPermanent]));
     last = pageP;
 
@@ -2952,6 +3005,42 @@ async function runGroomingPipeline(readerSession, packet) {
         " spawn=" + slabSpawned +
         " free=" + hex(slabSample.ok ? slabSample.free : 0));
 
+    /*
+     * 6r. The span release: the pages above P go back now, held since the burst. The freed
+     * run is the freshest thing in the allocator's list, the mix's crossing light carves
+     * the fresh span out of its head, and the victim takes the position the crossing
+     * vacates -- the guards-and-trigger law of P, one level up.
+     *
+     * The class-2 arena releases an emptied page lazily, at its next allocation: closing
+     * 3328 objects returned one page and left twenty-five pending (measured 2026-12-08,
+     * back=0x1080 against ~0x1A000 held). One class-2 open after the closes is the wake
+     * trigger -- the same single that step 5c0 always was -- and the settle lets the
+     * accounting pass hand the pages back before the mix asks for them.
+     */
+    const beforeSpanRelease = sampleFree(readerSession, packet);
+
+    let releasedSpan = 0;
+
+    for (const object of spanHeld) {
+        if (closeDomainObjectNow(synchronizer.session, object, packet) === 0) {
+            releasedSpan++;
+        }
+    }
+
+    const wakeSingle = openBurst(arena, packet, 1);
+
+    await waitMs(SETTLE_MS);
+
+    const spanReleased = sampleFree(readerSession, packet);
+    const spanBack = beforeSpanRelease.ok && spanReleased.ok ?
+        spanReleased.free - beforeSpanRelease.free : null;
+
+    await step("6r span release", spanReleased,
+               "objects=" + releasedSpan + "/" + spanHeld.length +
+        " wake=" + (wakeSingle.ok ? "open" : "failed") +
+        (spanBack === null ? "" : " back=" + hex(spanBack)));
+    last = spanReleased;
+
     const mixed = saturateSpanClass(readerSession, packet, arena, "6",
                                     WAVE_FREE_FLOOR_BYTES, PHASE_MIX_MAX_LIGHTS);
 
@@ -3051,6 +3140,7 @@ async function runGroomingPipeline(readerSession, packet) {
     /* The victim and the mix's lights are domain objects on the arena's table, never raw handles. */
     targets.forEach(entry => closeDomainObjectNow(entry.session, entry.object, packet));
     mixLights.forEach(light => closeDomainObjectNow(light.session, light.object, packet));
+    entryLights.forEach(light => closeDomainObjectNow(light.session, light.object, packet));
     releaseBurst(fired.kick, packet);
     releaseBurst(pin, packet);
     releaseBurst(fine, packet);
