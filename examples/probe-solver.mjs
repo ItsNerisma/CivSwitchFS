@@ -370,7 +370,19 @@ const ENTRY_DRAIN_FLOOR_BYTES = 0x110000;
  * room above MIX_FINE_FLOOR_BYTES: the drain certifies to ~470 lights, the window keeps its
  * floor, and a flat refusal at the new cap is the first honest reading of "past the band".
  */
-const EARLY_ENTRY_DRAIN_FLOOR_BYTES = 0x9E000;
+/*
+ * ...and 0x94000 covers the crest. The five flat refusals of log 183456-184130 measured the
+ * standing stock at the cap's edge: every drain stopped at exactly 440 lights, the floor's
+ * own bound, so the stock sits at ~441-475 -- a crest of 1-35 lights, not a mountain (the
+ * treadmill decoded it: the flats re-ate our own returns, the slots drained on the boot's
+ * first run). Each light of cap costs 7 KB of the window's room, but a CERTIFIED crossing
+ * leaves a remainder of ~0, so the front comes at ~5-25 lights and the wave's gate still
+ * reads 0.49-0.55 Mo free. The hold-cure was measured dead first: holding a light buys 192
+ * bytes of net headroom (0x1C48 of certification saved for 0x1B48 of budget spent), so the
+ * ~35-light crest would need ~730 held lights -- the game's allocations are the only
+ * profitable ones because they are paid outside our window.
+ */
+const EARLY_ENTRY_DRAIN_FLOOR_BYTES = 0x94000;
 /*
  * The deep-entry retry, measured by the resend cure (ALLOC-56: a deep refusal at 17:58:40
  * crossed at 145 lights one resend later on the same boot). The cure's agent is the game's
@@ -388,7 +400,7 @@ const EARLY_ENTRY_DRAIN_FLOOR_BYTES = 0x9E000;
  * 180638: deep, deep, a crossing at 200, deep again), and each cycle is one more
  * trough-shot.
  */
-const EARLY_DEEP_RETRIES = 2;
+const EARLY_DEEP_RETRIES = 3;
 const EARLY_DEEP_RETRY_EAT_MS = 3000;
 /*
  * The poll's bound: the recycled budget lands in the FS's batch pass, so the retry waits
