@@ -4146,6 +4146,14 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step}) {
         windowLightsEaten += mini.entries.length;
 
         if (!mini.boundary) {
+            floorStopsInARow++;
+
+            if (floorStopsInARow >= EARLY_WINDOW_FLOOR_BUDGET) {
+                note("e" + pass + " window: two floor passes without a front -- the supply outlasts the drill;" +
+                    " bailing to keep the next entry's poison under its cap");
+                break;
+            }
+
             note("e" + pass + " window: the fine phase spent " + mini.entries.length +
                 " lights without a front" +
                 (mini.entries.length === EARLY_FINE_MAX_LIGHTS ? ", the cap" : "") +
