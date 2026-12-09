@@ -257,15 +257,14 @@ const COARSE_TAIL_BYTES = 0x20000;
 const MIX_FINE_FLOOR_BYTES = WAVE_FREE_FLOOR_BYTES + 0x6000;
 const MIX_FINE_MAX_LIGHTS = 256;
 /*
- * The victim fill's runaway guard. What the fill drains is the resistant thread's
- * re-deposit during the mix's own hunt and the 6r (measured 2026-12-09: ~20 chunks/s across
- * the ~1.2 s between the crossing and the fill, so ~26-46 chunks) plus the mix's fresh-span
- * leftovers (~6). The first frozen run with a crossed mix stopped the fill at a cap of 24
- * with the free still 0x15cb0 above its floor, one deposit away from the front. The free
- * floor is the real stop; the cap sits well above the expected need and lets the floor
- * decide.
+ * The victim fill's runaway guard. The fill races the resistant thread's deposit: it drains
+ * at ~74 lights/s (one open per 13.5 ms) while the deposit runs at R chunks/s, so touching
+ * the bottom costs D * 74/(74-R) lights for a depth D -- and R measured 20/s on one boot
+ * family and ~50/s on another (2026-12-09, log 123041: the fill needed ~66 lights, its floor
+ * budget was 87, and a cap of 64 cut it at the line). The cap must sit above the race's worst
+ * cost or it cuts wins, not runaways; the free floor stays the real stop.
  */
-const FILL_MAX_LIGHTS = 64;
+const FILL_MAX_LIGHTS = 128;
 /*
  * The entry drain's guards, in lights. The span class's arena measured ~270 chunks
  * (2026-12-08) and each light is one chunk if the classes are shared, so the drain expects
