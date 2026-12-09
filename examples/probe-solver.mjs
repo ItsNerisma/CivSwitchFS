@@ -297,14 +297,14 @@ const ENTRY_DRAIN_FLOOR_BYTES = 0x110000;
  */
 const PAUSE_GAME_THREADS = true;
 /*
- * The freeze lead: the boot aftermath is still ALLOCATING at arrival, and its allocations
- * consume free chunks -- the unfrozen drains crossed at 133-150 while the frozen one paid
- * the raw arrival depth (249). Letting the game live one and a half seconds before the
- * pause hands the drain back a shallower arena; whatever the unwind frees in that window
- * cannot outlast the pause that follows, and the log's lead line shows the free trend for
- * the replay.
+ * The freeze lead, zeroed: the 1.5 s version bought the drain ~110 lights (139-157 against
+ * 249) but handed the mix the resistant thread caught mid-unwind -- its frees kept landing
+ * through the frozen pipeline and the mix burned 213-214 cached lights without a front
+ * (ALLOC-39, two boots). Without the lead the same thread is caught mid-allocation and the
+ * mix faces only ~74 chunks. The lead stays coded: re-arm it only with the resistant
+ * thread handled (paused earlier or starved by priority), never to subsidize the drain.
  */
-const FREEZE_LEAD_MS = 1500;
+const FREEZE_LEAD_MS = 0;
 
 /*
  * The attribution probe: a non-destructive span-inventory measurement. It opens lights one
