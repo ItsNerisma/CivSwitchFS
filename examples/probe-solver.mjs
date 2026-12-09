@@ -348,16 +348,17 @@ const ENTRY_DRAIN_MAX_LIGHTS = 480;
 const ENTRY_DRAIN_FLOOR_BYTES = 0x110000;
 /*
  * The deep-entry retry, measured by the resend cure (ALLOC-56: a deep refusal at 17:58:40
- * crossed at 145 lights ten seconds later on the same boot). The cure's agent is the game
- * itself -- between the sends its own long-lived allocations ate ~230 recycled chunks, the
- * one incinerator the payload cannot be, because every close of ours returns. The retry
- * reproduces the resend inside the run: close the failed drain's lights, hand the threads
- * back for the measured gap, let the menu's churn eat the recycled stock, then re-freeze
- * and re-certify. A refusal after the retry keeps the exit's advice: the boot needs the
- * longer gap of a resend.
+ * crossed at 145 lights one resend later on the same boot). The cure's agent is the game's
+ * catch-up storm: the deep drain froze it ~5-6 s, the resend's unfrozen window was 3.9 s
+ * (17:58:46.000 to 17:58:49.913, measured in the logs), and the starved threads' burst ate
+ * ~230 recycled chunks in those seconds (STATE-33 measured the same storm as a hazard; here
+ * it is the incinerator, the one the payload cannot be -- every close of ours returns). The
+ * wait matches the measured window plus the storm's tail, no more: cutting it shorter would
+ * re-freeze the game mid-storm (STATE-33's hazard), and a refusal after the retry keeps the
+ * exit's advice -- that boot needs the longer gap of a resend.
  */
 const EARLY_DEEP_RETRIES = 1;
-const EARLY_DEEP_RETRY_WAIT_MS = 15000;
+const EARLY_DEEP_RETRY_WAIT_MS = 5000;
 /*
  * The pause experiment (llm/RECHERCHE-COURSE-GROOMING.md section 6): freeze every nn::os game
  * thread for the late mix and the wave, so the class-51 arena stops refilling (~10 chunks/s,
@@ -4277,14 +4278,14 @@ async function runGroomingPipeline(readerSession, packet) {
                                      ENTRY_DRAIN_FLOOR_BYTES, ENTRY_DRAIN_MAX_LIGHTS);
 
     for (let deepRetry = 1; !preDrain.boundary && deepRetry <= EARLY_DEEP_RETRIES; deepRetry++) {
-        /* The failed drain's lights go back and the game gets its threads: its own
-         * long-lived allocations are the only incinerator (every close of ours returns).
-         * The wait reproduces the resend's measured gap in-run. */
+        /* The failed drain's lights go back and the game gets its threads: the freeze's
+         * starved catch-up is the only incinerator (every close of ours returns), and its
+         * burst is front-loaded in the first seconds. */
         preDrain.entries.forEach(light => closeDomainObjectNow(light.session, light.object, packet));
 
         if (PAUSE_GAME_THREADS && pausedGame && pausedGame.paused.length > 0) {
             resumeGameThreads(pausedGame);
-            note("resume (deep retry " + deepRetry + "): the game runs " +
+            note("resume (deep retry " + deepRetry + "): the catch-up storm runs " +
                  (EARLY_DEEP_RETRY_WAIT_MS / 1000) + " s to eat the recycled stock");
         }
 
