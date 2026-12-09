@@ -279,24 +279,15 @@ const ENTRY_DRAIN_FLOOR_BYTES = 0x110000;
  * under the pause (it then measures our own transients, which is also the pause's proof).
  */
 /*
- * Off for the save-settle protocol: the freeze hung three runs at native-thread steps when
- * the game still carried a cancelled save attempt (ALLOC-35), and the settled regime reads
- * ~zero reflux in the 0c windows -- the freeze may not even be needed there. Re-arm only with
- * a diagnosis of the arming hang in hand.
+ * The freeze, at arrival: the storm that kills the late mix is the game's own frees -- the
+ * cancel's unwind still returning chunks to the span class's free list while the pipeline
+ * runs (measured >= 198 chunks across four boots, ALLOC-38). Freezing before the entry drain
+ * stops both directions: the drain measures the arrival depth frozen, the arena stays exactly
+ * as empty as the drain leaves it, and the mix crosses against silence. The hang gamble is
+ * accepted -- four occurrences, cause unknown, gates ruled out; a dead run costs a reboot,
+ * a live one reaches the sweep.
  */
-const PAUSE_GAME_THREADS = false;
-
-/*
- * The live drain window between the entry drain and the freeze. The accidental starved
- * catch-up of log 191055 (6.5 s of game running between the drain and the pause) produced
- * the only fast-boot crossing ever measured, need 44 at entry 371: the live game consumed
- * the captured tail at our side before the freeze locked it in. The deliberate version
- * keeps the benefit and loses the storm -- the window runs before anything is frozen, so
- * the STATE-33 hang path cannot recur, and the finally-guarded freeze still follows. Zero
- * restores the immediate freeze. The sample after the window measures what the game did
- * to the free while it ran: a rise is its own frees landing, a fall is its consumption.
- */
-const DRAIN_WINDOW_MS = 6000;
+const PAUSE_GAME_THREADS = true;
 
 /*
  * The attribution probe: a non-destructive span-inventory measurement. It opens lights one
@@ -3370,53 +3361,16 @@ async function runGroomingPipeline(readerSession, packet) {
      * crossing costs ~2.7 MiB of opens and the entry is the last moment the free budget
      * can pay that, before the hold and the burst take the headroom.
      */
-    const preDrain = saturateSpanClass(readerSession, packet, arena, "0b",
-                                       ENTRY_DRAIN_FLOOR_BYTES, ENTRY_DRAIN_MAX_LIGHTS);
-
-    const entryLights = preDrain.entries.slice();
-
-    if (preDrain.boundary) {
-        entryLights.push(preDrain.boundary);
-    }
-
-    last = sampleFree(readerSession, packet);
-
     /*
-     * Fire-and-forget, never awaited: an awaited log here yields the thread to the game loop,
-     * and on a deep boot the yield became a 6.5 s starved catch-up that put the freeze in the
-     * middle of an allocation storm (STATE-33, log 191055). The line still prints; nobody
-     * waits for it.
+     * The freeze, at arrival (the operator's call, 2026-12-09): the storm the late mix fights
+     * is the game's own frees -- the cancel's unwind still handing chunks back to the span
+     * class while the pipeline runs. Freezing before the entry drain stops both directions:
+     * the drain measures the arrival depth frozen, nothing refills behind it, and the mix
+     * crosses against silence. Every exit must resume -- the finally is the last resort, the
+     * deep-boot exit and the readback resume explicitly -- and with the pause on,
+     * ADAPTIVE_RELEASE_KICK must be on too: a paused game issues no traffic, so nothing else
+     * applies the release.
      */
-    note(describeStep("0b drain", last, last,
-                      "lights=" + (preDrain.boundary ? entryLights.length - 1 : entryLights.length) +
-        " crossing=" + (preDrain.boundary ? "yes" : "none")));
-
-    if (DRAIN_WINDOW_MS > 0 && PAUSE_GAME_THREADS) {
-        await waitMs(DRAIN_WINDOW_MS);
-
-        const windowAfter = sampleFree(readerSession, packet);
-
-        note("0c window: " + DRAIN_WINDOW_MS + "ms live, free " + hex(last.free) +
-            " -> " + (windowAfter.ok ? hex(windowAfter.free) : "?"));
-        last = windowAfter;
-    }
-
-    /*
-     * The deep-boot verdict. A drain that stopped without a boundary measured an arena the
-     * entry budget cannot empty (>= 373 chunks, logs 090219 and 092008), and the audit's
-     * deep-boot ledger says nothing after this point recovers it: the mix would inherit the
-     * deep arena with a ~31-light budget and no crossing can happen. Stop before the freeze
-     * and the shaping, release what the drain holds, and say the next step out loud -- this
-     * boot is a reboot, not a retry.
-     */
-    if (!preDrain.boundary) {
-        note("DEEP BOOT: the entry drain spent " + entryLights.length +
-            " lights without a front; the arena is past the budget. Reboot and resend.");
-        entryLights.forEach(light => closeDomainObjectNow(light.session, light.object, packet));
-        closeHandle(arena.session);
-        return;
-    }
-
     /*
      * E3: the pause experiment's window. The freeze starts the instant the entry drain has
      * crossed: the arena stands empty, and nothing refills it while the game is frozen, so
@@ -3453,6 +3407,54 @@ async function runGroomingPipeline(readerSession, packet) {
         } else {
             note("pause: the thread list is unavailable, the pipeline runs unpaused");
         }
+    }
+
+    const preDrain = saturateSpanClass(readerSession, packet, arena, "0b",
+                                       ENTRY_DRAIN_FLOOR_BYTES, ENTRY_DRAIN_MAX_LIGHTS);
+
+    const entryLights = preDrain.entries.slice();
+
+    if (preDrain.boundary) {
+        entryLights.push(preDrain.boundary);
+    }
+
+    last = sampleFree(readerSession, packet);
+
+    /*
+     * Fire-and-forget, never awaited: an awaited log here yields the thread to the game loop,
+     * and on a deep boot the yield became a 6.5 s starved catch-up that put the freeze in the
+     * middle of an allocation storm (STATE-33, log 191055). The line still prints; nobody
+     * waits for it.
+     */
+    note(describeStep("0b drain", last, last,
+                      "lights=" + (preDrain.boundary ? entryLights.length - 1 : entryLights.length) +
+        " crossing=" + (preDrain.boundary ? "yes" : "none")));
+
+    /*
+     * The deep-boot verdict. A drain that stopped without a boundary measured an arena the
+     * entry budget cannot empty (>= 373 chunks, logs 090219 and 092008), and the audit's
+     * deep-boot ledger says nothing after this point recovers it: the mix would inherit the
+     * deep arena with a ~31-light budget and no crossing can happen. Stop before the freeze
+     * and the shaping, release what the drain holds, and say the next step out loud -- this
+     * boot is a reboot, not a retry.
+     */
+    if (!preDrain.boundary) {
+        note("DEEP BOOT: the entry drain spent " + entryLights.length +
+            " lights without a front; the arena is past the budget. Reboot and resend.");
+
+        /* The freeze precedes the drain now, so this exit must hand the game back itself:
+         * the shared finally below never runs on this path. */
+        if (PAUSE_GAME_THREADS && pausedGame && pausedGame.paused.length > 0) {
+            const resumedDeep = resumeGameThreads(pausedGame);
+
+            resumedGame = true;
+            note("resume: threads=" + pausedGame.paused.length +
+                " failures=" + resumedDeep.failures.length);
+        }
+
+        entryLights.forEach(light => closeDomainObjectNow(light.session, light.object, packet));
+        closeHandle(arena.session);
+        return;
     }
 
     /*
