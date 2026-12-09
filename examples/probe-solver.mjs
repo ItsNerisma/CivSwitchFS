@@ -198,15 +198,22 @@ const LIGHT_CMD = 2;
 const EARLY_VICTIM = true;
 
 /*
- * The victim window's shape. The coarse drains the lake in frames (ALLOC-53's route: the
- * serial spoon measured dead, 576 lights without a front); the fine phase that follows is
- * serial and eats what the release returns plus the faucet's refill -- its cap covers both
- * with margin, and its floor is the late mix's own, so the wave's slack survives the window
- * whatever the cache holds.
+ * The victim window's shape, from ALLOC-56's series. The hold pays the lake on its way to
+ * the keep, so what survives for the window is the lake's REMAINDER -- ~160-480 chunks
+ * across the measured boots, the game's churn refilling it between chained runs -- plus
+ * each failed pass's landing curve (the closes return over ~2 s, the next pass races the
+ * curve's tail, and the fronts at 20-78 are that race won mid-pass). A cap-160 pass
+ * stops before the remainder is gone: 165508 drained 348 of ~400 in three passes, one
+ * pass short of the front, and 165822 capped three times against a remainder past 480
+ * (a 199-light crossing had eaten the budget first, leaving the hold only 0x5b7d0). The
+ * cap now sits past the floor's own room (~195 lights above the wave's floor), so the
+ * floor is the real guard and the cap only bounds a pass's serial seconds; a healthy
+ * pass stops at its front long before either, and the front's own lights cost the keep
+ * a fraction of the cap.
  */
 const EARLY_VICTIM_ATTEMPTS = 3;
 const EARLY_WINDOW_SETTLE_MS = 1000;
-const EARLY_FINE_MAX_LIGHTS = 160;
+const EARLY_FINE_MAX_LIGHTS = 400;
 /* The faucet can put a chunk on the freelist's head between the boundary and the anchor
  * (measured: the coin flip lost at ~40 chunks a second, log 162916) -- two extra holders
  * give the boundary's span three chances to survive its close. */
