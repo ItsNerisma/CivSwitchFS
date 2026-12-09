@@ -298,7 +298,9 @@ const ENTRY_DRAIN_FLOOR_BYTES = 0x110000;
  * accepted -- four occurrences, cause unknown, gates ruled out; a dead run costs a reboot,
  * a live one reaches the sweep.
  */
-const PAUSE_GAME_THREADS = true;
+/* Off for the echo-curve build: the probes were designed for the unfrozen regime (the game's
+ * menu contribution measured nil, and an unfrozen run carries no long-freeze risk). */
+const PAUSE_GAME_THREADS = false;
 /*
  * The freeze lead, zeroed: the 1.5 s version bought the drain ~110 lights (139-157 against
  * 249) but handed the mix the resistant thread caught mid-unwind -- its frees kept landing
@@ -320,7 +322,17 @@ const FREEZE_LEAD_MS = 0;
  * before-mix probe runs at cap 130 to read the full inventory the mix faces; the between-step
  * probes cap at 24 because their question is the order of magnitude, not the exact count.
  */
-const INVENTORY_PROBE = false;
+/*
+ * THE ECHO-CURVE BUILD (2026-12-09, ALLOC-46): the probes are armed and the freeze is off --
+ * this build is the diagnostic run, not a hunt. Seven depth readings (after the entry drain,
+ * after the conditioning, after the groups, then the existing after-hole-release,
+ * after-hold-sync, after-page-P and before-mix) draw the deferred echo's landing curve: a
+ * bounded late burst says a post-burst re-drain can win, a continuous growth says only a
+ * slimmer pipeline can. The probes open and close their lights, so the depth they read is
+ * the stock as it stood. After the run, flip INVENTORY_PROBE back to false and
+ * PAUSE_GAME_THREADS back to true.
+ */
+const INVENTORY_PROBE = true;
 const INVENTORY_PROBE_STEP_CAP = 24;
 const INVENTORY_PROBE_MIX_CAP = 130;
 const INVENTORY_PROBE_HOLE_CAP = 130;
@@ -3892,6 +3904,11 @@ async function runGroomingPipeline(readerSession, packet) {
                       "lights=" + (preDrain.boundary ? entryLights.length - 1 : entryLights.length) +
         " crossing=" + (preDrain.boundary ? "yes" : "none")));
 
+    if (INVENTORY_PROBE) {
+        probeSpanInventory("after-entry-drain", readerSession, packet, arena,
+                           INVENTORY_PROBE_STEP_CAP);
+    }
+
     /*
      * The deep-boot verdict. A drain that stopped without a boundary measured an arena the
      * entry budget cannot empty (>= 373 chunks, logs 090219 and 092008), and the audit's
@@ -4001,6 +4018,11 @@ async function runGroomingPipeline(readerSession, packet) {
         await step("1 conditioning", conditioned, "light=" + light.length);
         last = conditioned;
 
+        if (INVENTORY_PROBE) {
+            probeSpanInventory("after-conditioning", readerSession, packet, arena,
+                               INVENTORY_PROBE_STEP_CAP);
+        }
+
         /*
          * One exchange, the fork's phase lever on our emitter: the last conditioning light
          * closes, its chunk goes back to the head of the span class's free list.
@@ -4088,6 +4110,11 @@ async function runGroomingPipeline(readerSession, packet) {
             " mode=" + (openedParallel ? "frames-parallel" :
             (groupScheduling ? "frames" : "serial")));
         last = population;
+
+        if (INVENTORY_PROBE) {
+            probeSpanInventory("after-groups", readerSession, packet, arena,
+                               INVENTORY_PROBE_STEP_CAP);
+        }
 
         const parking = [];
 
