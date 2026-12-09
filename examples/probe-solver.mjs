@@ -3026,9 +3026,12 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
         const commitTickBefore = prepared.commit
             ? readFrameResult(prepared.commit.frame, prepared.commit.tickBefore) : 0n;
 
-        function describeDoneTicks(workers, prefix) {
-            return workers.map((worker, index) => {
-                const tick = readFrameResult(worker.frame, worker.tickDone);
+        function describeDoneTicks(handlers, prefix) {
+            return handlers.map((handler, index) => {
+                /* The frame lives on the handler's worker, not on the handler itself: the
+                 * first version read worker.frame off the guard objects and crashed the
+                 * sweep's first attempt (log 104702, undefined + BigInt). */
+                const tick = readFrameResult(handler.worker.frame, handler.tickDone);
 
                 if (!(tick > 0n) || !(tick > commitTickBefore)) {
                     return prefix + index + ":?";
