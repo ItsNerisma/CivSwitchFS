@@ -1904,10 +1904,15 @@ function preparePlacementWave(readerSession) {
             waveMarkDone(started),
             waveMarkDone(signal + BigInt(GATE_GUARD_LAUNCHED_BASE + index * 8)),
             waveSend(packet),
-            waveMarkDone(done)
+            waveMarkDone(done),
+            /* The handler's completion, sampled in this frame's own clock: the tick runs
+             * right after the rename's reply, so the sweep line can place every guard
+             * against the commit's write burst and the trigger's copy. */
+            waveTick()
         ], [4], waveScheduling(scheduling, GUARD_PRIORITY_BASE + index));
 
-        guards.push({index, handle, source, destination, packet, started, done, worker});
+        guards.push({index, handle, source, destination, packet, started, done, worker,
+            tickDone: 6});
     }
 
     /*
@@ -1959,11 +1964,16 @@ function preparePlacementWave(readerSession) {
             waveMarkDone(started),
             waveMarkDone(signal + BigInt(GATE_DRAINER_LAUNCHED_BASE + index * 8)),
             waveSend(packet),
-            waveMarkDone(done)
+            waveMarkDone(done),
+            /* Same completion tick as the guards: the drainers launch first, so their
+             * handlers have the longest window to complete before the trigger's copy --
+             * the tick is what says whether the f this drainer was meant to spend survived
+             * the choreography or went back to the free list. */
+            waveTick()
         ], [4], waveScheduling(scheduling, GUARD_PRIORITY_BASE + index));
 
         drainers.push({index, short, handle, source, destination, packet, sourceBytes,
-            destinationBytes, started, done, worker});
+            destinationBytes, started, done, worker, tickDone: 6});
     }
 
     /*
@@ -2998,6 +3008,32 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
             accounting: prepared.trigger.accountingSendIndexes.map(index =>
                 Number(readFrameResult(prepared.trigger.frame, index)) >>> 0)
         } : null;
+        /*
+         * Per-handler completion, in the commit's clock. Each armed worker's frame ends with a
+         * tick sampled after its rename's reply; printed relative to the burst's start, the
+         * numbers say which race a lost drainer lost: a completion under holdUs finished while
+         * the writes still ran (the queue never held it), one past holdUs only lost to the
+         * hold's length. The guards bracket the trigger's copy, so their completions give the
+         * copy's arrival window too.
+         */
+        const commitTickBefore = prepared.commit
+            ? readFrameResult(prepared.commit.frame, prepared.commit.tickBefore) : 0n;
+
+        function describeDoneTicks(workers, prefix) {
+            return workers.map((worker, index) => {
+                const tick = readFrameResult(worker.frame, worker.tickDone);
+
+                if (!(tick > 0n) || !(tick > commitTickBefore)) {
+                    return prefix + index + ":?";
+                }
+
+                return prefix + index + ":" +
+                    Math.round(ticksToUs(tick - commitTickBefore));
+            }).join(",");
+        }
+
+        const attemptDoneTicks = describeDoneTicks(attemptDrainers, "d") + "," +
+            describeDoneTicks(waveGuards, "g");
         const joined = active.map(worker => {
             const rc = waitRawThread(worker.handle, 2000000000n, prepared.waitBuf);
 
@@ -3067,6 +3103,7 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
             "charges=" + reported.map(charge =>
                 charge === null ? "?" : signedHex(charge)).join(","),
             "holdUs=" + (hold * 200),
+            "doneUs=" + attemptDoneTicks,
             attemptCommit
                 ? "w1=0x" + attemptCommit.firstWrite.toString(16) +
                 " wN=0x" + attemptCommit.lastWrite.toString(16) +
