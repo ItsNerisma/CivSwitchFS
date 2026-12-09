@@ -73,6 +73,21 @@ function failure(stage, detail) {
  * guard the solver applies: a reply that names an offset outside the packet is refused, not
  * dereferenced.
  */
+/* One line per sample: every class counter that moved since the previous sample, in hex. */
+function describeCounterMovers(previous, current) {
+    const parts = [];
+
+    for (let index = 0; index < Math.min(previous.length, current.length); index++) {
+        const moved = current[index] - previous[index];
+
+        if (moved !== 0) {
+            parts.push("c" + index + (moved > 0 ? "+" : "") + moved.toString(16));
+        }
+    }
+
+    return parts.join(",");
+}
+
 function sampleFree(session, packet) {
     prepPacket(packet, 4, 8, [[16, CMIF_MAGIC], [24, MEMORY_REPORT_CMD]]);
 
@@ -138,6 +153,24 @@ export async function run() {
 
         note("baseline free=" + baseline.free.toString(16));
 
+        /*
+         * The class counters, the deposit's real instrument: a cached chunk's move never
+         * touches the page-native free counter, so a frozen window can read FLAT while the
+         * class-51 cache fills. Every class counter that moves under immobility names the
+         * actor's allocation family live (F79's table: the list query churns 3/4/20, the
+         * header reader fills the buddy, a log writer's span-class transients return through
+         * the deferred queue and land as cached 51s).
+         */
+        const baselineCounters = readAllocationCounters(session, packet);
+        let lastCounters = baselineCounters;
+        let prevCounters = baselineCounters;
+
+        if (baselineCounters === null) {
+            note("class counters unavailable: the idle window reads the free counter only");
+        } else {
+            note("baseline classes=" + baselineCounters.map(value => value.toString(16)).join(","));
+        }
+
         const threads = listGameThreads();
         const selfTid = getCurrentThreadId();
 
@@ -184,8 +217,23 @@ export async function run() {
 
             curve.push(sample.free);
 
+            let movers = "";
+
+            if (baselineCounters !== null) {
+                const counters = readAllocationCounters(session, packet);
+
+                if (counters === null) {
+                    movers = "read-failed";
+                } else {
+                    movers = describeCounterMovers(prevCounters, counters);
+                    prevCounters = counters;
+                    lastCounters = counters;
+                }
+            }
+
             note("idle " + index + ": free=" + sample.free.toString(16) +
-                " delta=" + (sample.free - baseline.free).toString(16));
+                " delta=" + (sample.free - baseline.free).toString(16) +
+                (movers ? " classes=" + movers : ""));
         }
 
         const resumed = resumeGameThreads(pausedGame);
@@ -216,6 +264,24 @@ export async function run() {
             note("curve: " + curve.map(value => value.toString(16)).join(","));
         }
 
+        if (baselineCounters !== null && lastCounters !== null) {
+            const seconds = curve.length * SAMPLE_MS / 1000;
+            const lines = [];
+
+            for (let index = 0; index < Math.min(baselineCounters.length, lastCounters.length); index++) {
+                const moved = lastCounters[index] - baselineCounters[index];
+
+                if (moved !== 0) {
+                    lines.push("c" + index + "=" + (moved > 0 ? "+" : "") +
+                        moved.toString(16) +
+                        (seconds > 0 ? " ~" + Math.round(Math.abs(moved) / seconds) + "/s" : ""));
+                }
+            }
+
+            note("class verdict: " + (lines.length > 0 ? lines.join("  ") :
+                "no class counter moved -- the frozen window is class-silent, the deposit is not fed live"));
+        }
+
         /*
          * The thaw sample, one second later: the game's own traffic resumes, and the contrast
          * with the frozen window is the probe's control.
@@ -226,6 +292,14 @@ export async function run() {
         if (thaw.ok) {
             note("thaw free=" + thaw.free.toString(16) +
                 " delta-from-baseline=" + (thaw.free - baseline.free).toString(16));
+
+            if (baselineCounters !== null) {
+                const thawCounters = readAllocationCounters(session, packet);
+
+                if (thawCounters !== null) {
+                    note("thaw classes=" + thawCounters.map(value => value.toString(16)).join(","));
+                }
+            }
         }
 
         note("Probe complete.");
