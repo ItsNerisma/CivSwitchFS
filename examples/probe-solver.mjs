@@ -215,7 +215,14 @@ const EARLY_VICTIM = true;
  * 174833's three drilling passes stopped just short of the front.
  */
 const EARLY_VICTIM_ATTEMPTS = 4;
-const EARLY_WINDOW_SETTLE_MS = 1000;
+/* The spins are the adaptive settle: the batch pass lands on its own ~5 s cadence, and a
+ * 400 ms spin polls it without spending an attempt. The loop's bound grew to four spins
+ * per attempt to cover the cadence. */
+const EARLY_WINDOW_SETTLE_MS = 400;
+/* A pass spends only once the free has recovered this much above the floor: less means the
+ * landing is still in flight and the pass would eat it mid-flight (log 194623, the
+ * e2/e3/e4 treadmill passes). */
+const EARLY_PASS_RECOVER_BYTES = 0x60000;
 const EARLY_FINE_MAX_LIGHTS = 400;
 /* The faucet can put a chunk on the freelist's head between the boundary and the anchor
  * (measured: the coin flip lost at ~40 chunks a second, log 162916) -- two extra holders
@@ -4108,15 +4115,22 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step}) {
      * the loop may run more passes than it spends attempts -- the recycled returns are the
      * fine phase's runway, and the outer bound keeps the settle loop finite.
      */
-    for (let pass = 1; pass <= EARLY_VICTIM_ATTEMPTS * 2 && spentAttempts < EARLY_VICTIM_ATTEMPTS && !victim; pass++) {
+    for (let pass = 1; pass <= EARLY_VICTIM_ATTEMPTS * 4 && spentAttempts < EARLY_VICTIM_ATTEMPTS && !victim; pass++) {
         await waitMs(EARLY_WINDOW_SETTLE_MS);
 
-        /* The pass's start free, against the previous pass's floor-stop: a recovery near
-         * the full room says the supply is topped up faster than we drill -- the refill
-         * race, or a poisoned head (ALLOC-59's law: a missed window returns ~2x the
-         * drain's cap onto the LIFO and the next entry caps forever); a recovery near the
-         * landed half says the remainder is real and the drill is advancing. */
+        /* The pass's start free, against the previous pass's floor-stop. The returns land
+         * in the FS's batch pass (~5 s, not with the closes), so a pass that starts at the
+         * floor would eat the landing MID-PASS and recycle it -- the measured treadmill:
+         * only the first pass drills (~196 slots, the full room), the later ones ~120
+         * (log 194623: e2/e3/e4 all started at 0x7f4f0, the floor itself). A pass that has
+         * not recovered spins for free instead: no attempt spent, no gross to poison the
+         * next entry with, and the spent pass that follows drills the full room. */
         const passStart = sampleFree(readerSession, packet);
+
+        if (passStart.ok && passStart.free < MIX_FINE_FLOOR_BYTES + EARLY_PASS_RECOVER_BYTES) {
+            note("e" + pass + " spin: the batch pass has not landed yet, no attempt spent");
+            continue;
+        }
 
         note("e" + pass + " start free=" + (passStart.ok ? hex(passStart.free) : "?"));
 
