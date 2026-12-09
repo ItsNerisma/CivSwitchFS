@@ -4408,13 +4408,16 @@ async function runGroomingPipeline(readerSession, packet) {
      * deep-boot ledger says nothing after this point recovers it: the mix would inherit the
      * deep arena with a ~31-light budget and no crossing can happen. Stop before the freeze
      * and the shaping, release what the drain holds, and say the next step out loud. The
-     * advice is to RESEND, not reboot: the lake re-bakes between sends (measured, ALLOC-56 --
-     * a deep refusal crossed at 145 lights and ran the whole chain ten seconds later on the
-     * same boot); only a second consecutive refusal says the boot itself is spent.
+     * advice is honest about the two regimes the logs measured: the in-run retry and the
+     * resend both cure the fresh-ish boot (ALLOC-56: a refusal crossed at 145 one gap later
+     * -- the storm ate the recycled head down to its last ~142), but an idle menu's storm is
+     * THIN (log 175722: the re-drain re-ate the full recycled 372 and never touched the
+     * slots), and a boot refused twice is past every in-run lever -- the reboot resets the
+     * lake to the fresh ~400.
      */
     if (!preDrain.boundary) {
         note("DEEP BOOT: the entry drain spent " + entryLights.length +
-            " lights without a front; the arena is past the budget. Resend as-is: the lake re-bakes between runs.");
+            " lights without a front; the arena is past the budget. Resend once; a second refusal means the boot's churn is past the in-run cure -- reboot.");
 
         /* The freeze precedes the drain now, so this exit must hand the game back itself:
          * the shared finally below never runs on this path. */
