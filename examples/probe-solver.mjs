@@ -207,6 +207,10 @@ const EARLY_VICTIM = true;
 const EARLY_VICTIM_ATTEMPTS = 3;
 const EARLY_WINDOW_SETTLE_MS = 1000;
 const EARLY_FINE_MAX_LIGHTS = 160;
+/* The faucet can put a chunk on the freelist's head between the boundary and the anchor
+ * (measured: the coin flip lost at ~40 chunks a second, log 162916) -- two extra holders
+ * give the boundary's span three chances to survive its close. */
+const EARLY_ANCHOR_EXTRAS = 2;
 
 /*
  * The conditioning is lights-only: the eight storages the fork's shape opened cost ~0.31 s
@@ -4009,15 +4013,29 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step}) {
      * as long as its eaters hold it.
      */
     let victim = null;
+    let spentAttempts = 0;
 
-    for (let attempt = 1; attempt <= EARLY_VICTIM_ATTEMPTS && !victim; attempt++) {
+    /*
+     * A floor-declined pass costs only the settle: the previous pass's closes are still
+     * flying back (measured: the returns take ~2 s, the flat free of log 162916's e2), so
+     * the loop may run more passes than it spends attempts -- the recycled returns are the
+     * fine phase's runway, and the outer bound keeps the settle loop finite.
+     */
+    for (let pass = 1; pass <= EARLY_VICTIM_ATTEMPTS * 2 && spentAttempts < EARLY_VICTIM_ATTEMPTS && !victim; pass++) {
         await waitMs(EARLY_WINDOW_SETTLE_MS);
 
-        const mini = saturateSpanClass(readerSession, packet, arena, "e" + attempt,
+        const mini = saturateSpanClass(readerSession, packet, arena, "e" + pass,
                                        MIX_FINE_FLOOR_BYTES, EARLY_FINE_MAX_LIGHTS);
 
+        if (!mini.boundary && mini.entries.length === 0) {
+            note("e" + pass + " window: the floor declines every open (the returns still in flight); settle continues, no attempt spent");
+            continue;
+        }
+
+        spentAttempts++;
+
         if (!mini.boundary) {
-            note("e" + attempt + " window: the fine phase spent " + mini.entries.length +
+            note("e" + pass + " window: the fine phase spent " + mini.entries.length +
                 " lights without a front" +
                 (mini.entries.length === EARLY_FINE_MAX_LIGHTS ? ", the cap" : "") +
                 "; the lights go back, settle and re-mini");
@@ -4029,6 +4047,29 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step}) {
             continue;
         }
 
+        /*
+         * The multi-anchor: the faucet can put a chunk on the freelist's head between the
+         * boundary and the anchor's open (measured: the coin flip lost at ~40 chunks a
+         * second, log 162916), and the first anchor then eats the faucet's chunk instead
+         * of the boundary's span's next slot -- the close kills the span and the recycle
+         * reads "check". The extra holders eat whatever else lands and take the span's next
+         * slots: any holder keeps the span alive through the boundary's close.
+         */
+        const anchors = [mini.anchor];
+
+        for (let extra = 0; extra < EARLY_ANCHOR_EXTRAS; extra++) {
+            const opened = openDomainCommand(arena.session, arena.root, LIGHT_CMD, packet);
+
+            if (opened.ok) {
+                anchors.push({session: arena.session, object: opened.object});
+            }
+        }
+
+        if (anchors.length < 2) {
+            note("e" + pass + " window: only " + anchors.length +
+                " holders, the span's survival rides the single anchor");
+        }
+
         const named = await nameVictim(readerSession, packet, arena, mini.boundary);
 
         if (named.ok && named.delta !== null && named.delta > 0 && named.delta < 0x2000) {
@@ -4036,32 +4077,35 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step}) {
                 mixLights.push(light);
             }
 
-            mixLights.push(mini.anchor);
+            for (const anchor of anchors) {
+                mixLights.push(anchor);
+            }
+
             victim = named.entry;
-            note("e" + attempt + " VICTIM RECYCLED: the boundary's chunk 0 at P+0x1000 is hers");
+            note("e" + pass + " VICTIM RECYCLED: the boundary's chunk 0 at P+0x1000 is hers");
             break;
         }
 
         if (named.ok) {
-            /* The recycle's gate: a page-sized reading says the anchor missed and the
+            /* The recycle's gate: a page-sized reading says every holder missed and the
              * boundary's slab went back to the buddy -- this victim is not at P+0x1000. */
             closeDomainObjectNow(arena.session, named.entry.object, packet);
-            note("e" + attempt + " window: the recycle read delta=" +
+            note("e" + pass + " window: the recycle read delta=" +
                 (named.delta === null ? "?" : signedHex(named.delta)) +
                 " (the slab went back, not a recycle); the lights go back, settle and re-mini");
         } else {
-            note("e" + attempt + " window: the victim open failed; the lights go back, settle and re-mini");
+            note("e" + pass + " window: the victim open failed; the lights go back, settle and re-mini");
         }
 
         for (const light of mini.entries) {
             closeDomainObjectNow(light.session, light.object, packet);
         }
 
-        /* The anchor's close kills the boundary's span (the boundary is already closed by
-         * the recycle), so its pages join the head and the next attempt re-carves the same
+        /* The anchors' closes kill the boundary's span (the boundary is already closed by
+         * the recycle), so its pages join the head and the next pass re-carves the same
          * run -- the geometry re-derives instead of drifting upward. */
-        if (mini.anchor) {
-            closeDomainObjectNow(mini.anchor.session, mini.anchor.object, packet);
+        for (const anchor of anchors) {
+            closeDomainObjectNow(anchor.session, anchor.object, packet);
         }
     }
 
