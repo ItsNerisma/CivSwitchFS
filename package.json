@@ -22,6 +22,8 @@
     "example:heap-poisoner": "node tools/send.mjs --entry examples/heap-poisoner.mjs",
     "example:probe-solver": "node tools/send.mjs --entry examples/probe-solver.mjs",
     "example:freeze-idle": "node tools/send.mjs --entry examples/probe-freeze-idle.mjs",
+    "example:rom-object": "node tools/send.mjs --entry examples/probe-rom-object.mjs",
+    "example:rom-object:logs": "node tools/send.mjs --save-logs --entry examples/probe-rom-object.mjs",
     "example:freeze-idle:logs": "node tools/send.mjs --save-logs --entry examples/probe-freeze-idle.mjs",
     "example:probe-solver:logs": "node tools/send.mjs --save-logs --entry examples/probe-solver.mjs",
     "lint": "node tools/lint-globals.mjs --check && oxlint --deny-warnings && node tools/lint-predicates.mjs",
