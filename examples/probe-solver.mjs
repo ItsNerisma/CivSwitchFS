@@ -209,9 +209,12 @@ const EARLY_VICTIM = true;
  * cap now sits past the floor's own room (~195 lights above the wave's floor), so the
  * floor is the real guard and the cap only bounds a pass's serial seconds; a healthy
  * pass stops at its front long before either, and the front's own lights cost the keep
- * a fraction of the cap.
+ * a fraction of the cap. The floor-bound passes drill ~180 chunks into the lake and the
+ * later ones only ~96 (the returns refill the head), so the attempts rose to four
+ * (eight passes counting the free ones): the churned chained lakes run ~550-600, and
+ * 174833's three drilling passes stopped just short of the front.
  */
-const EARLY_VICTIM_ATTEMPTS = 3;
+const EARLY_VICTIM_ATTEMPTS = 4;
 const EARLY_WINDOW_SETTLE_MS = 1000;
 const EARLY_FINE_MAX_LIGHTS = 400;
 /* The faucet can put a chunk on the freelist's head between the boundary and the anchor
@@ -312,6 +315,16 @@ const FILL_MAX_LIGHTS = 128;
  */
 const VICTIM_HANDOFF_SETTLE_MS = 600;
 /*
+ * The take loop's bound. The head's top decides what the victim gets, and the faucet can
+ * land a deposit on it in the IPC gap between the boundary's close and the open -- the dust
+ * cover cannot prevent that, it runs before the close. The failed take's close returns its
+ * chunk DEFERRED, so the head underneath is untouched and chunk 0 stays on top: the next
+ * take gets it. Three takes bound the loop; the misfire readings (0x2c40 x3, 0x63a0, 0x8100,
+ * logs 174741/174815) all sit outside the clean band, and the one clean take (0x140, 165849)
+ * never needed a second.
+ */
+const VICTIM_TAKE_ATTEMPTS = 3;
+/*
  * The entry drain's guards, in lights. The span class's arena measured ~270 chunks
  * (2026-12-08) and each light is one chunk if the classes are shared, so the drain expects
  * its crossing near 270. The floor leaves the pipeline's untrimmable rooms standing: the
@@ -359,6 +372,15 @@ const ENTRY_DRAIN_FLOOR_BYTES = 0x110000;
  */
 const EARLY_DEEP_RETRIES = 1;
 const EARLY_DEEP_RETRY_WAIT_MS = 5000;
+/*
+ * The closes' returns land in the FS's batch pass, not with the close itself: the first
+ * retry fired its drain at the floor (lights=0, logs 174801/174853) though the storm had
+ * done its work -- the recycled budget was still in flight. The poll waits for the counter
+ * to climb back above the drain's floor before re-freezing, bounded in time.
+ */
+const EARLY_DEEP_RETRY_RECOVER_BYTES = 0x200000;
+const EARLY_DEEP_RETRY_POLL_MS = 10000;
+const EARLY_DEEP_RETRY_POLL_STEP_MS = 500;
 /*
  * The pause experiment (llm/RECHERCHE-COURSE-GROOMING.md section 6): freeze every nn::os game
  * thread for the late mix and the wave, so the class-51 arena stops refilling (~10 chunks/s,
@@ -1516,22 +1538,46 @@ async function nameVictim(readerSession, packet, arena, boundaryLight) {
 
     closeDomainObjectNow(boundaryLight.session, boundaryLight.object, packet);
 
-    const before = sampleFree(readerSession, packet);
-    const opened = openDomainCommand(arena.session, arena.root, HEAVY_CMD, packet);
+    /* The take loop: each open reads the head's top, and the reading's band is the verdict.
+     * A take outside the clean band caught the faucet's deposit -- it landed on top of
+     * chunk 0 after the close, in the IPC gap the cover cannot cover. The failed take's
+     * close is deferred: it does not touch the head, so chunk 0 is still the top underneath
+     * and the next take gets it. A fresh reading (0x8100) says chunk 0 never landed at all:
+     * every take carves, the loop gives up, and the pass-level retry re-derives the span. */
+    let victim = null;
+    let delta = null;
 
-    if (!opened.ok) {
-        note("PIPELINE: victim open failed result=" + hex(opened.result) +
-            " transport=" + hex(opened.transport));
-        return {ok: false, entry: null, delta: null};
+    for (let take = 1; take <= VICTIM_TAKE_ATTEMPTS; take++) {
+        const before = sampleFree(readerSession, packet);
+        const opened = openDomainCommand(arena.session, arena.root, HEAVY_CMD, packet);
+
+        if (!opened.ok) {
+            note("PIPELINE: victim open failed result=" + hex(opened.result) +
+                " transport=" + hex(opened.transport));
+            return {ok: false, entry: null, delta: null};
+        }
+
+        const after = sampleFree(readerSession, packet);
+        const takeDelta = before.ok && after.ok ? after.free - before.free : null;
+
+        note("6 victim take " + take + ": delta=" +
+            (takeDelta === null ? "?" : signedHex(takeDelta)) +
+            " recycled=" + (takeDelta !== null && takeDelta > 0 && takeDelta < 0x2000 ? "yes" : "check"));
+
+        if (takeDelta !== null && takeDelta > 0 && takeDelta < 0x2000) {
+            victim = {session: arena.session, object: opened.object};
+            delta = takeDelta;
+            break;
+        }
+
+        closeDomainObjectNow(arena.session, opened.object, packet);
     }
 
-    const after = sampleFree(readerSession, packet);
-    const delta = before.ok && after.ok ? after.free - before.free : null;
+    if (!victim) {
+        return {ok: true, entry: null, delta};
+    }
 
-    note("6 victim: delta=" + (delta === null ? "?" : signedHex(delta)) +
-        " recycled=" + (delta !== null && delta > 0 && delta < 0x2000 ? "yes" : "check"));
-
-    return {ok: true, entry: {session: arena.session, object: opened.object}, delta};
+    return {ok: true, entry: victim, delta};
 }
 
 function hex(value) {
@@ -4092,8 +4138,13 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step}) {
 
         if (named.ok) {
             /* The recycle's gate: a page-sized reading says every holder missed and the
-             * boundary's slab went back to the buddy -- this victim is not at P+0x1000. */
-            closeDomainObjectNow(arena.session, named.entry.object, packet);
+             * boundary's slab went back to the buddy -- this victim is not at P+0x1000.
+             * The take loop already closed its failed takes, so there is nothing to free
+             * here unless the open itself failed. */
+            if (named.entry) {
+                closeDomainObjectNow(arena.session, named.entry.object, packet);
+            }
+
             note("e" + pass + " window: the recycle read delta=" +
                 (named.delta === null ? "?" : signedHex(named.delta)) +
                 " (the slab went back, not a recycle); the lights go back, settle and re-mini");
@@ -4290,6 +4341,21 @@ async function runGroomingPipeline(readerSession, packet) {
         }
 
         await waitMs(EARLY_DEEP_RETRY_WAIT_MS);
+
+        /* The storm runs unfrozen through the poll too: the returns' batch pass decides when
+         * the budget is back, and the drain below needs the room more than the exact moment. */
+        let recovered = sampleFree(readerSession, packet);
+        let pollSpent = 0;
+
+        while (recovered.ok && pollSpent < EARLY_DEEP_RETRY_POLL_MS &&
+               recovered.free < ENTRY_DRAIN_FLOOR_BYTES + EARLY_DEEP_RETRY_RECOVER_BYTES) {
+            await waitMs(EARLY_DEEP_RETRY_POLL_STEP_MS);
+            pollSpent += EARLY_DEEP_RETRY_POLL_STEP_MS;
+            recovered = sampleFree(readerSession, packet);
+        }
+
+        note("0b retry: the recycled budget read " + (recovered.ok ? hex(recovered.free) : "?") +
+             " after " + (EARLY_DEEP_RETRY_WAIT_MS + pollSpent) + " ms");
 
         if (PAUSE_GAME_THREADS) {
             const retryThreads = listGameThreads();
