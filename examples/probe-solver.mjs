@@ -1347,8 +1347,15 @@ function saturateSpanClass(readerSession, packet, arena, label, floorBytes, maxL
         const delta = before.ok && after.ok ? before.free - after.free : null;
         const cost = classifyTargetCost(delta, LIGHT_BYTES_ESTIMATE);
 
-        note(label + " mix " + entries.length + ": delta=" +
-            (delta === null ? "?" : signedHex(delta)) + " " + cost);
+        /*
+         * Only the interesting serves get a line: a cached serve is the common case (the
+         * stock's bulk, hundreds per run) and drowns the front and the between readings the
+         * placement actually turns on. The counts still reach the step summaries.
+         */
+        if (cost !== "cached") {
+            note(label + " mix " + entries.length + ": delta=" +
+                (delta === null ? "?" : signedHex(delta)) + " " + cost);
+        }
 
         const light = {session: arena.session, object: opened.object};
 
