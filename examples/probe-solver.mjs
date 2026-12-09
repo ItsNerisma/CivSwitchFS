@@ -333,14 +333,16 @@ const BULK_OBJECT_LIMIT = 480;
  * available to the class that wants them. 256 is the smallest value that has carried the
  * whole pipeline, and the hold it allows is the reference's own saturation scale.
  *
- * 324 covered the 84-87 lights needs of the console-reboot boots (2026-12-09), but the
- * game-only-reboot regime reads bigger: its boot aftermath puts back 102-105+ chunks while
- * the pipeline runs, four boots in a row, all floor-stopped mid-hunt. 420 buys the mix +54
- * lights of budget, headroom to ~156, without touching the wave's floors; a floor-stop at
- * the new budget would say the storm is bigger still and the pipeline's duration, not its
- * budget, is the next lever.
+ * 324 covered the 84-87 lights needs of the console-reboot boots, then 420 the 130-light
+ * crossing of the first game-only-reboot run -- but the tail-420 boots still floor-stopped
+ * at ~135: the fresh game's boot storm puts back 100-150+ chunks during the pipeline, and
+ * the budget sits inside that distribution (measured 2026-12-09: one crossing at 130, two
+ * floor-stops past 135). 480 attacks the storm twice at once: +87 lights of mix budget,
+ * and a hold ~1.3 s shorter (each kept light is one the hold no longer opens at 13.5 ms of
+ * serialized work), so the storm has less pipeline to refill. The hold stays positive on
+ * the shallowest boot measured (~77 lights) and the wave's floors are untouched.
  */
-const GROOM_TAIL_PAGES = 420;
+const GROOM_TAIL_PAGES = 480;
 /*
  * 324 measured 2026-12-09: the frozen mix's need is the 6r return (~72 chunks, ours) plus the
  * game's in-flight tail at freeze time (0 when the menu was waited out, ~30-40 when not,
