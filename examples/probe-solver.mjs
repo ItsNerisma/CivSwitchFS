@@ -4292,12 +4292,14 @@ async function runGroomingPipeline(readerSession, packet) {
      * entry budget cannot empty (>= 373 chunks, logs 090219 and 092008), and the audit's
      * deep-boot ledger says nothing after this point recovers it: the mix would inherit the
      * deep arena with a ~31-light budget and no crossing can happen. Stop before the freeze
-     * and the shaping, release what the drain holds, and say the next step out loud -- this
-     * boot is a reboot, not a retry.
+     * and the shaping, release what the drain holds, and say the next step out loud. The
+     * advice is to RESEND, not reboot: the lake re-bakes between sends (measured, ALLOC-56 --
+     * a deep refusal crossed at 145 lights and ran the whole chain ten seconds later on the
+     * same boot); only a second consecutive refusal says the boot itself is spent.
      */
     if (!preDrain.boundary) {
         note("DEEP BOOT: the entry drain spent " + entryLights.length +
-            " lights without a front; the arena is past the budget. Reboot and resend.");
+            " lights without a front; the arena is past the budget. Resend as-is: the lake re-bakes between runs.");
 
         /* The freeze precedes the drain now, so this exit must hand the game back itself:
          * the shared finally below never runs on this path. */
