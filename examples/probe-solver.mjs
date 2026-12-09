@@ -132,9 +132,31 @@ const SETTLE_MS = 5;
 const RECOVERY_ATTEMPTS = 60;
 const RECOVERY_MS = 100;
 /* Attempts between two points of the recovery curve in the log. */
-const BOOT_SETTLE_MS = 0;
-const BOOT_SETTLE_SLICES = 0;
 const RECOVERY_LOG_EVERY = 10;
+/*
+ * The trough gate. The menu's depth follows a U curve in time (deep right at boot while
+ * the aftermath allocates, shallow at one to two minutes once it has drained, deep again
+ * past five minutes when a periodic actor refills), and arrival c7 predicts the band on
+ * every instrumented run: 0x6-0x8 read entries 71-89, 0x9-0xa read 188-293, 0x10+ read 372.
+ * The probe polls c7 fast enough to catch the shallow window the moment it opens, logs the
+ * curve once a second so a replay shows its shape, and hands the pipeline the first sample
+ * that reads the shallow band. The wait is bounded: a boot that never reaches the band
+ * launches anyway with its depth logged, because the drain and mix floors already refuse
+ * what they cannot fund.
+ */
+const TROUGH_POLL_MS = 250;
+const TROUGH_LOG_EVERY_MS = 1000;
+const TROUGH_LAUNCH_C7_MAX = 0x8;
+/*
+ * Disabled: neither a quiet poll nor the arrival band predicts the arena level (ALLOC-34,
+ * ALLOC-35), and the operator's settle timing after the cancelled save attempt is now the
+ * controlled variable -- a payload-side wait on top of it only muddies that clock. The code
+ * stays for a future protocol that wants the arrival burst waited out; the drain remains
+ * the level oracle either way, and the deep-boot exit answers the level in ~6 s.
+ */
+const TROUGH_GATE_ENABLED = false;
+const TROUGH_QUIET_POLLS = 8;
+const TROUGH_WAIT_MAX_MS = 180000;
 /* Pages that may stay missing at the end of a run and still count as recovered. */
 const RECOVERY_SLACK = 0x10000;
 /*
@@ -248,6 +270,12 @@ const ENTRY_DRAIN_FLOOR_BYTES = 0x110000;
  * the run matrix benches one variable at a time, and the wave's churn line changes meaning
  * under the pause (it then measures our own transients, which is also the pause's proof).
  */
+/*
+ * Off for the save-settle protocol: the freeze hung three runs at native-thread steps when
+ * the game still carried a cancelled save attempt (ALLOC-35), and the settled regime reads
+ * ~zero reflux in the 0c windows -- the freeze may not even be needed there. Re-arm only with
+ * a diagnosis of the arming hang in hand.
+ */
 const PAUSE_GAME_THREADS = false;
 
 /*
@@ -305,7 +333,7 @@ const BULK_OBJECT_LIMIT = 480;
  * available to the class that wants them. 256 is the smallest value that has carried the
  * whole pipeline, and the hold it allows is the reference's own saturation scale.
  */
-const GROOM_TAIL_PAGES = 292;
+const GROOM_TAIL_PAGES = 324;
 /*
  * 324 measured 2026-12-09: the frozen mix's need is the 6r return (~72 chunks, ours) plus the
  * game's in-flight tail at freeze time (0 when the menu was waited out, ~30-40 when not,
@@ -373,7 +401,7 @@ export async function run() {
          * ~1-2 minutes once it has drained, deep again past ~5 minutes when a periodic actor
          * refills -- ALLOC-29's two points were the flanks, tonight's runs mapped the
          * trough). The c-pair logged at arrival says which flank the send landed on; the
-         * settle below then aims for the trough on a schedule instead of the operator's
+         * gate below then hunts the trough on a schedule instead of the operator's
          * watch.
          */
         note("arrival free=" + hex(arrival.free) +
@@ -413,24 +441,52 @@ export async function run() {
         }
 
         /*
-         * The settle: send the payload the moment the menu appears, and the probe waits
-         * itself into the U's trough. A fixed schedule replaces the operator's timing: the
-         * 2026-12-09 runs that hit the trough read 19-40 at the entry drain, the ones that
-         * sent late (or too early) read 125-372, and no human watch can hold that window
-         * reliably. Slices with a note each, so the relay shows progress and an aborted run
-         * says where it died. BOOT_SETTLE_MS = 0 disables the phase and restores the old
-         * behaviour.
+         * The trough gate, disabled for the save-settle protocol: the operator's settle
+         * timing is the controlled variable now, and a payload-side wait would sit on top
+         * of it. With the flag back on, the loop only waits out the arrival burst -- quiet
+         * polls never said shallow (the 092008 boot was silent ten seconds and still deep).
          */
-        for (let slice = 0; slice < BOOT_SETTLE_SLICES; slice++) {
-            await waitMs(BOOT_SETTLE_MS / BOOT_SETTLE_SLICES);
+        let troughLaunched = false;
 
-            const tick = sampleFree(readerSession, packet);
+        if (!TROUGH_GATE_ENABLED) {
+            note("trough gate disabled: the operator's settle timing is the protocol; the drain is the level oracle");
+        } else {
+            let troughC7 = Number(arrival.counters[7]);
+            let troughPolls = 0;
+            let troughQuietPolls = 0;
 
-            if (tick.ok) {
-                note("oracle " + (slice + 1) + "s: " + tick.counters.map(value => hex(value)).join(" "));
-            } else {
-                note("settle " + (slice + 1) + "/" + BOOT_SETTLE_SLICES + " sample failed " +
-                    tick.stage + " (" + tick.detail + ")");
+            while (!troughLaunched && troughPolls * TROUGH_POLL_MS < TROUGH_WAIT_MAX_MS) {
+                await waitMs(TROUGH_POLL_MS);
+                troughPolls++;
+
+                const tick = sampleFree(readerSession, packet);
+
+                if (tick.ok) {
+                    troughC7 = Number(tick.counters[7]);
+                }
+
+                if (tick.ok && troughC7 <= TROUGH_LAUNCH_C7_MAX) {
+                    troughQuietPolls++;
+                } else {
+                    troughQuietPolls = 0;
+                }
+
+                if (tick.ok && troughQuietPolls >= TROUGH_QUIET_POLLS) {
+                    note("trough gate: c7=" + hex(troughC7) + " free=" + hex(tick.free) +
+                        " after " + (troughPolls * TROUGH_POLL_MS / 1000) + "s (" +
+                        troughQuietPolls + "/" + TROUGH_QUIET_POLLS + " quiet polls), launching");
+                    troughLaunched = true;
+                } else if (troughPolls % (TROUGH_LOG_EVERY_MS / TROUGH_POLL_MS) === 0) {
+                    note("trough wait " + (troughPolls * TROUGH_POLL_MS / 1000) + "s: c7=" +
+                        hex(troughC7) + " free=" + hex(tick.ok ? tick.free : 0) +
+                        " quiet=" + troughQuietPolls + "/" + TROUGH_QUIET_POLLS +
+                        (tick.ok ? "" : " sample failed " + tick.stage));
+                }
+            }
+
+            if (!troughLaunched) {
+                note("trough wait ended at " + (TROUGH_WAIT_MAX_MS / 1000) + "s with c7=" +
+                    hex(troughC7) + "; launching anyway, the floors will guard a deep boot");
             }
         }
 
@@ -3286,6 +3342,22 @@ async function runGroomingPipeline(readerSession, packet) {
         note("0c window: " + DRAIN_WINDOW_MS + "ms live, free " + hex(last.free) +
             " -> " + (windowAfter.ok ? hex(windowAfter.free) : "?"));
         last = windowAfter;
+    }
+
+    /*
+     * The deep-boot verdict. A drain that stopped without a boundary measured an arena the
+     * entry budget cannot empty (>= 373 chunks, logs 090219 and 092008), and the audit's
+     * deep-boot ledger says nothing after this point recovers it: the mix would inherit the
+     * deep arena with a ~31-light budget and no crossing can happen. Stop before the freeze
+     * and the shaping, release what the drain holds, and say the next step out loud -- this
+     * boot is a reboot, not a retry.
+     */
+    if (!preDrain.boundary) {
+        note("DEEP BOOT: the entry drain spent " + entryLights.length +
+            " lights without a front; the arena is past the budget. Reboot and resend.");
+        entryLights.forEach(light => closeDomainObjectNow(light.session, light.object, packet));
+        closeHandle(arena.session);
+        return;
     }
 
     /*
