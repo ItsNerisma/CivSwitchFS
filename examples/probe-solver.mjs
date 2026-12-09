@@ -13,7 +13,8 @@
  *
  *   0 recount       free=0x3A15C0    the boot state, stable after a reboot
  *   0b drain        lights to front the span class's arena, emptied at the entry
- *   1 conditioning  -0x1DB20         8 cmd 2 and 8 cmd 200, first-run value
+ *   1 conditioning  lights-only       forty lights (was 8+8: the storages cost 2.5 s of
+ *                                    serialized opens for the same ~32 span chunks)
  *   2 groups        -0x17250         8 groups of 59 class-13 objects
  *   2b parking      -0xAFE0          11 class-2 pages
  *   3 hole held     -0xF420          1953 class-2 objects, then released
@@ -183,9 +184,16 @@ const LIGHT_CMD = 2;
  * sizes are ours, because every class they rely on was measured on this build: cmd 400 is
  * 0x20, cmd 1200 is 0xD0, a content storage is 0x1B30.
  */
+/*
+ * The conditioning is lights-only: the eight storages the fork's shape opened cost ~0.31 s
+ * of serialized server work each for the ~32 span chunks they held, and a light holds the
+ * same chunk at 13.5 ms (the step's own point is that they share the class). Forty lights
+ * hold what eight lights plus eight storages used to hold, and the storm's window is two
+ * seconds shorter for it (measured 2026-12-09: conditioning 2.58 s of a 7.7 s exposure).
+ */
 const ORDER = {
-    light: 8,
-    heavy: 8,
+    light: 40,
+    heavy: 0,
     groups: 8,
     groupObjects: 59,
     parkingPages: 11,
@@ -3499,11 +3507,11 @@ async function runGroomingPipeline(readerSession, packet) {
          * allocations themselves, so nothing has to be opened just to be thrown away.
          */
 
-        /* 1. Conditioning: eight light objects, eight heavy ones, then one exchange. */
         /*
-         * The lights are cmd 2 on the same root, measured at 0x1C48 against the reference's
-         * 0x1DA0. They share the heavy objects' class, which is the point: this step consumes the
-         * remainder of a partial class-51 span, and a class-2 burst cannot do that.
+         * 1. Conditioning: forty lights on the arena root. They share the span class -- the
+         * step's point -- so they consume the remainder of a partial class-51 span the same
+         * way the eight storages did, one chunk each at 13.5 ms instead of four chunks at
+         * ~310 ms. The storm has two fewer seconds of pipeline to refill.
          */
         const light = [];
 
@@ -3518,32 +3526,22 @@ async function runGroomingPipeline(readerSession, packet) {
             light.push(opened.object);
         }
 
-        const heavy = [];
-
-        for (let index = 0; index < ORDER.heavy; index++) {
-            const storage = openContentStorage(readerSession);
-
-            if (storage) {
-                heavy.push(storage);
-            }
-        }
-
-        if (light.length !== ORDER.light || heavy.length !== ORDER.heavy) {
-            note("PIPELINE: conditioning failed (light=" + light.length +
-                " heavy=" + heavy.length + ")");
+        if (light.length !== ORDER.light) {
+            note("PIPELINE: conditioning failed (light=" + light.length + ")");
             light.forEach(object => closeDomainObjectNow(arena.session, object, packet));
-            heavy.forEach(handle => closeHandle(handle));
             return;
         }
 
         const conditioned = sampleFree(readerSession, packet);
 
-        await step("1 conditioning", conditioned, "light=" + light.length +
-            " heavy=" + heavy.length);
+        await step("1 conditioning", conditioned, "light=" + light.length);
         last = conditioned;
 
-        /* One exchange: a heavy slot becomes a light one, the fork's phase lever. */
-        closeHandle(heavy.pop());
+        /*
+         * One exchange, the fork's phase lever on our emitter: the last conditioning light
+         * closes, its chunk goes back to the head of the span class's free list.
+         */
+        closeDomainObjectNow(arena.session, light.pop(), packet);
 
         const exchanged = sampleFree(readerSession, packet);
 
@@ -3560,7 +3558,6 @@ async function runGroomingPipeline(readerSession, packet) {
                 note("PIPELINE: group " + index + " failed (" + group.error + ")");
                 groups.forEach(item => closeReservationGroup(item, true, packet));
                 light.forEach(object => closeDomainObjectNow(arena.session, object, packet));
-                heavy.forEach(handle => closeHandle(handle));
                 return;
             }
 
@@ -3583,7 +3580,6 @@ async function runGroomingPipeline(readerSession, packet) {
                 parking.forEach(item => releaseBurst(item, packet));
                 groups.forEach(item => closeReservationGroup(item, true, packet));
                 light.forEach(object => closeDomainObjectNow(arena.session, object, packet));
-                heavy.forEach(handle => closeHandle(handle));
                 return;
             }
 
