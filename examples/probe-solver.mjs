@@ -3870,17 +3870,25 @@ async function holdBelowKeep({arena, readerSession, packet, keepBytes, slotsLeft
  * that slab alive through the boundary's close, and the victim's open takes the boundary's
  * chunk back -- chunk 0, at P + 0x1000, the position the aim writes into (nameVictim's law).
  *
- * Here P is the synchronizer's page. The apparatus carves it at the buddy's head the moment
- * the crossing certified the class-51 cache empty; the commit's blocks and the arm's clones
- * carved below it and stay below it, and under the freeze the only class-51 page carve that
- * can follow is the mini's boundary -- so the boundary's slab IS the head, P + 0x1000. The
- * spawn's serial getentry is absent on purpose: outside the late chain's pre-dried context it
+ * THE ORDER, from ALLOC-55's law: the hold runs FIRST. The lake (~400 chunks, ~3 Mo, the
+ * same whatever the crossing) is a fixed tax on any chain that wants its edge crossed, and
+ * the window cannot pay it and keep the wave's slack -- but the hold pays it BY
+ * CONSTRUCTION, eating everything above the keep while doing its day job, the trim. The
+ * coarse frames and the front-batch release of the earlier shape are gone: the frames
+ * measured at the server's own ~70 lights a second (0.9 s per 64-light batch), so they
+ * bought JS-thread time, not throughput, and the hold owns the lake now.
+ *
+ * Here P is the synchronizer's page, carved at the head of what the hold left: the hold's
+ * lights ate cached chunks (no pages), so the head did not move, and under the freeze the
+ * only class-51 page carve that can follow the apparatus is the fine phase's boundary --
+ * its slab IS the head, P + 0x1000. The spawn's serial getentry is absent on purpose:
+ * outside the late chain's pre-dried context it
  * never carved (ALLOC-52, carve=0x0 movers empty, three boots).
  *
- * The window, from the probe's measurements: the first attempt opens against the state the
- * apparatus left (its seconds of class-2 IPC outlast the drain's sub-second echo), a miss
- * settles and re-minis, and the recycle's delta is the gate -- a page-sized reading says the
- * anchor missed and the boundary's slab went back to the buddy (nameVictim's "check"), so
+ * The window: each pass eats the supply -- the hold's echo plus the faucet -- with the
+ * settle's recycled returns metering the runway, the multi-anchor covers the faucet's coin
+ * flip at the boundary, and the recycle's delta is the gate -- a page-sized reading says
+ * every holder missed and the boundary's slab went back to the buddy (nameVictim's "check"), so
  * that victim closes and the window retries. The one hazard the freeze cannot remove is the
  * unpausable resistant thread carving between the apparatus and the boundary; the late chain
  * carried the same exposure across a longer window and its placement held, and the readback
@@ -3896,7 +3904,30 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step}) {
     let single = null;
     let children = null;
 
-    /* 5e. The apparatus page P, at the crossing's head. */
+    /*
+     * 4e. The hold FIRST, the lake's payment (ALLOC-55): eating everything above the keep
+     * is the hold's day job, and the lake (~400 chunks, whatever the crossing) is what it
+     * eats on the way down. The keep is the wave's own slack, unchanged until the wave is
+     * re-parametrized (REDESIGN §6). The hold's lights are cached serves -- no pages -- so
+     * the buddy's head does not move, and the apparatus below carves P at the head of
+     * what the hold left.
+     */
+    const holdKeepBytes = (GROOM_TAIL_PAGES + 1) * EXPECTED_PAGE_BYTES;
+    const held = await holdBelowKeep({arena, readerSession, packet, keepBytes: holdKeepBytes,
+        slotsLeft: BULK_OBJECT_LIMIT, label: "4e"});
+
+    if (!held.ok) {
+        return {ok: false, stage: "hold", detail: held.detail,
+            synchronizer: null, single: null, children: null, victim: null,
+            mixLights, hold: held.hold, fine: held.fine, last: held.held};
+    }
+
+    await step("4e hold", held.held, "bulk=" + held.hold.length + "/" + held.bulk +
+               " fine=" + (held.fine?.ok ? held.fine.objects.length : 0) + "/" + held.fineObjects +
+               " keep=" + hex(holdKeepBytes));
+    last = held.held;
+
+    /* 5e. The apparatus page P, at the head of what the hold left. */
     synchronizer = openBurst(arena, packet, PAGE_OBJECTS);
 
     if (!synchronizer.ok) {
@@ -3944,7 +3975,7 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step}) {
     if (!children.ok) {
         return {ok: false, stage: "children", detail: children.detail,
             synchronizer, single, children: null,
-            victim: null, mixLights, hold: [], fine: null, last};
+            victim: null, mixLights, hold: held.hold, fine: held.fine, last};
     }
 
     const filled = sampleFree(readerSession, packet);
@@ -3957,57 +3988,10 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step}) {
     last = filled;
 
     /*
-     * ec. The coarse, the lake's drain. The first three EARLY boots measured the lake
-     * (ALLOC-53): 576 serial lights, every one served cached, zero pages -- the lake is
-     * deeper than any serial spoon, and whatever refills it keeps pace with 74 lights a
-     * second. The frames eat at the transport's rate instead, ~640 lights a second, and
-     * the batch front says the lake went dry inside that batch.
-     */
-    const coarseScheduling = borrowThreadScheduling();
-    let coarseFront = false;
-
-    if (coarseScheduling) {
-        const coarse = await coarseDrainLights(arena, readerSession, packet, coarseScheduling,
-                                               MIX_FINE_FLOOR_BYTES, "ec");
-
-        for (const light of coarse.entries) {
-            mixLights.push(light);
-        }
-
-        coarseFront = coarse.front;
-    } else {
-        note("ec: no scheduling, the coarse phase is skipped, the fine window faces the lake alone");
-    }
-
-    /*
-     * The front batch's release, the geometry's pivot. The batch that fronted carved the
-     * lake's edge: k fresh spans starting at P + 0x1000, the position the aim writes into,
-     * and their only holders are that batch's own lights (the coarse's stop guarantees a
-     * full batch, so the last COARSE_BATCH_LIGHTS entries are exactly it). Closing them
-     * kills the k spans, their pages return to the buddy's head as the freshest run, and
-     * the fine phase's first carving light takes that run's head back: the boundary's chunk
-     * 0 at P + 0x1000, the released run's first page -- the 6r/fill law one level smaller,
-     * the coarse's own spans instead of a groomed span arena. Without a front there is
-     * nothing to release and the fine phase simply reports what it faced; the front batch's
-     * cached lights return their chunks either way, and the settle below covers the return.
-     */
-    if (coarseFront) {
-        const released = mixLights.splice(mixLights.length - COARSE_BATCH_LIGHTS, COARSE_BATCH_LIGHTS);
-
-        for (const light of released) {
-            closeDomainObjectNow(light.session, light.object, packet);
-        }
-
-        note("ec release: the front batch's " + released.length +
-            " lights closed, its carved spans go back to the head");
-    }
-
-    /*
-     * e1..eN. The fine phase, serial: it eats the release's returned chunks plus the
-     * faucet's refill, and its first front is the released run's head -- the boundary
-     * whose chunk 0 the recycle hands to the victim. Every attempt pays the settle now:
-     * the first covers the coarse's dust and the release's returns, the retries cover the
-     * previous attempt's closes. A failed attempt's lights go back -- their chunks
+     * e1..eN. The fine phase, serial: it eats the hold's echo plus the faucet's refill,
+     * and its first front is the boundary whose chunk 0 the recycle hands to the victim.
+     * Every pass pays the settle: the first covers the hold's dust, the retries cover the
+     * previous pass's closes. A failed pass's lights go back -- their chunks
      * re-enter the lake, the slots stay bounded, and the next settle absorbs the return;
      * a held attempt stays held through the wave, because the lake stays drained exactly
      * as long as its eaters hold it.
@@ -4110,34 +4094,24 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step}) {
     }
 
     if (!victim) {
-        /* The window missed on every attempt: a measured outcome, not a failure. The caller
-         * skips the wave (the aim would hit dead space) and the cleanup returns the boot. */
+        /* The window missed on every pass: a measured outcome, not a failure. The caller
+         * skips the wave (the aim would hit dead space) and the cleanup returns the boot.
+         * The sample is fresh, so the pin's bracket below reads the pin alone. */
+        const missed = sampleFree(readerSession, packet);
+
         return {ok: true, stage: "window", detail: "no front in " + EARLY_VICTIM_ATTEMPTS + " attempts",
-            synchronizer, single, children, victim: null, mixLights, hold: [], fine: null, last};
+            synchronizer, single, children, victim: null, mixLights,
+            hold: held.hold, fine: held.fine, last: missed.ok ? missed : last};
     }
 
-    /*
-     * 4e. The hold, the wave's slack (the design §6: unchanged until the wave is
-     * re-parametrized). The bulk yields the light slots the mini holds, and a shortfall
-     * only leaves free above the keep.
-     */
-    const holdKeepBytes = (GROOM_TAIL_PAGES + 1) * EXPECTED_PAGE_BYTES;
-    const held = await holdBelowKeep({arena, readerSession, packet, keepBytes: holdKeepBytes,
-        slotsLeft: BULK_OBJECT_LIMIT - mixLights.length, label: "4e"});
+    /* The post-window sample: the pipeline's wave gate and the pin's bracket both read
+     * from here, and the passes' consumption belongs above the wave's floor, not inside
+     * the pin's delta. */
+    const placed = sampleFree(readerSession, packet);
 
-    if (!held.ok) {
-        return {ok: false, stage: "hold", detail: held.detail,
-            synchronizer, single, children, victim: null,
-            mixLights, hold: held.hold, fine: held.fine, last: held.held};
-    }
-
-    await step("4e hold", held.held, "bulk=" + held.hold.length + "/" + held.bulk +
-               " fine=" + (held.fine?.ok ? held.fine.objects.length : 0) + "/" + held.fineObjects +
-               " keep=" + hex(holdKeepBytes));
-    last = held.held;
-
-    return {ok: true, stage: "placed", detail: "recycled at the mini's front",
-        synchronizer, single, children, victim, mixLights, hold: held.hold, fine: held.fine, last};
+    return {ok: true, stage: "placed", detail: "recycled at the fine front",
+        synchronizer, single, children, victim, mixLights, hold: held.hold, fine: held.fine,
+        last: placed.ok ? placed : last};
 }
 
 async function runGroomingPipeline(readerSession, packet) {
