@@ -298,9 +298,7 @@ const ENTRY_DRAIN_FLOOR_BYTES = 0x110000;
  * accepted -- four occurrences, cause unknown, gates ruled out; a dead run costs a reboot,
  * a live one reaches the sweep.
  */
-/* Off for the echo-curve build: the probes were designed for the unfrozen regime (the game's
- * menu contribution measured nil, and an unfrozen run carries no long-freeze risk). */
-const PAUSE_GAME_THREADS = false;
+const PAUSE_GAME_THREADS = true;
 /*
  * The freeze lead, zeroed: the 1.5 s version bought the drain ~110 lights (139-157 against
  * 249) but handed the mix the resistant thread caught mid-unwind -- its frees kept landing
@@ -322,17 +320,10 @@ const FREEZE_LEAD_MS = 0;
  * before-mix probe runs at cap 130 to read the full inventory the mix faces; the between-step
  * probes cap at 24 because their question is the order of magnitude, not the exact count.
  */
-/*
- * THE ECHO-CURVE BUILD (2026-12-09, ALLOC-46): the probes are armed and the freeze is off --
- * this build is the diagnostic run, not a hunt. Seven depth readings (after the entry drain,
- * after the conditioning, after the groups, then the existing after-hole-release,
- * after-hold-sync, after-page-P and before-mix) draw the deferred echo's landing curve: a
- * bounded late burst says a post-burst re-drain can win, a continuous growth says only a
- * slimmer pipeline can. The probes open and close their lights, so the depth they read is
- * the stock as it stood. After the run, flip INVENTORY_PROBE back to false and
- * PAUSE_GAME_THREADS back to true.
- */
-const INVENTORY_PROBE = true;
+/* The echo curve was read (2026-12-09, ALLOC-47): the lag is sub-second, the growth
+ * continuous -- the re-drain died by measurement, and the admission question goes to the
+ * drain's crossing count instead. The probes stay available for the next diagnostic. */
+const INVENTORY_PROBE = false;
 const INVENTORY_PROBE_STEP_CAP = 24;
 const INVENTORY_PROBE_MIX_CAP = 130;
 const INVENTORY_PROBE_HOLE_CAP = 130;
