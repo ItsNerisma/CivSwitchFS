@@ -4111,6 +4111,15 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step}) {
     for (let pass = 1; pass <= EARLY_VICTIM_ATTEMPTS * 2 && spentAttempts < EARLY_VICTIM_ATTEMPTS && !victim; pass++) {
         await waitMs(EARLY_WINDOW_SETTLE_MS);
 
+        /* The pass's start free, against the previous pass's floor-stop: a recovery near
+         * the full room says the supply is topped up faster than we drill -- the refill
+         * race, or a poisoned head (ALLOC-59's law: a missed window returns ~2x the
+         * drain's cap onto the LIFO and the next entry caps forever); a recovery near the
+         * landed half says the remainder is real and the drill is advancing. */
+        const passStart = sampleFree(readerSession, packet);
+
+        note("e" + pass + " start free=" + (passStart.ok ? hex(passStart.free) : "?"));
+
         const mini = saturateSpanClass(readerSession, packet, arena, "e" + pass,
                                        MIX_FINE_FLOOR_BYTES, EARLY_FINE_MAX_LIGHTS);
 
@@ -4121,16 +4130,6 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step}) {
 
         spentAttempts++;
         windowLightsEaten += mini.entries.length;
-
-        /* The pass's recovery tell: the free at this pass's start against the previous
-         * pass's floor-stop. A recovery near the full room says the supply is being topped
-         * up faster than we drill -- the refill race (or a poisoned head, ALLOC-59's law:
-         * a missed window returns ~2x the drain's cap onto the LIFO and the next entry
-         * caps forever); a recovery near the landed half says the remainder is real and
-         * the drill is advancing. */
-        const passStart = sampleFree(readerSession, packet);
-
-        note("e" + pass + " start free=" + (passStart.ok ? hex(passStart.free) : "?"));
 
         if (!mini.boundary) {
             note("e" + pass + " window: the fine phase spent " + mini.entries.length +
