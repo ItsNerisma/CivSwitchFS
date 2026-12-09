@@ -362,24 +362,27 @@ const ENTRY_DRAIN_FLOOR_BYTES = 0x110000;
 /*
  * The deep-entry retry, measured by the resend cure (ALLOC-56: a deep refusal at 17:58:40
  * crossed at 145 lights one resend later on the same boot). The cure's agent is the game's
- * catch-up storm: the deep drain froze it ~5-6 s, the resend's unfrozen window was 3.9 s
- * (17:58:46.000 to 17:58:49.913, measured in the logs), and the starved threads' burst ate
- * ~230 recycled chunks in those seconds (STATE-33 measured the same storm as a hazard; here
- * it is the incinerator, the one the payload cannot be -- every close of ours returns). The
- * wait matches the measured window plus the storm's tail, no more: cutting it shorter would
- * re-freeze the game mid-storm (STATE-33's hazard), and a refusal after the retry keeps the
- * exit's advice -- that boot needs the longer gap of a resend.
+ * catch-up storm, the one incinerator the payload cannot be -- every close of ours returns.
+ * The order the logs taught: the closes' returns land in the FS's batch pass (~5 s after
+ * the closes, not with them), and the storm can only eat what has LANDED -- the first
+ * attempt (log 175608) ran its storm while the chunks were still in flight and re-froze
+ * exactly when they landed, a kitchen swept before the food arrived. The sequence is:
+ * unfreeze, poll until the counter climbs back (the landing's own signal), THEN give the
+ * storm its seconds on the landed stock, then re-freeze and re-certify. The cure's measured
+ * overlap ate ~230 chunks in ~2.5 s of post-landing time at ~100 a second; three seconds
+ * bounds it. A refusal after the retry keeps the exit's advice -- that boot needs the
+ * longer gap of a resend.
  */
 const EARLY_DEEP_RETRIES = 1;
-const EARLY_DEEP_RETRY_WAIT_MS = 5000;
+const EARLY_DEEP_RETRY_EAT_MS = 3000;
 /*
- * The closes' returns land in the FS's batch pass, not with the close itself: the first
- * retry fired its drain at the floor (lights=0, logs 174801/174853) though the storm had
- * done its work -- the recycled budget was still in flight. The poll waits for the counter
- * to climb back above the drain's floor before re-freezing, bounded in time.
+ * The poll's bound: the recycled budget lands in the FS's batch pass, so the retry waits
+ * on the counter, not on a blind timer (the lights=0 re-drains of logs 174801/174853 fired
+ * with the budget still in flight). The threshold sits above the drain's floor by enough
+ * room for a re-baked crossing to be eaten.
  */
 const EARLY_DEEP_RETRY_RECOVER_BYTES = 0x200000;
-const EARLY_DEEP_RETRY_POLL_MS = 10000;
+const EARLY_DEEP_RETRY_POLL_MS = 12000;
 const EARLY_DEEP_RETRY_POLL_STEP_MS = 500;
 /*
  * The pause experiment (llm/RECHERCHE-COURSE-GROOMING.md section 6): freeze every nn::os game
@@ -4330,20 +4333,16 @@ async function runGroomingPipeline(readerSession, packet) {
 
     for (let deepRetry = 1; !preDrain.boundary && deepRetry <= EARLY_DEEP_RETRIES; deepRetry++) {
         /* The failed drain's lights go back and the game gets its threads: the freeze's
-         * starved catch-up is the only incinerator (every close of ours returns), and its
-         * burst is front-loaded in the first seconds. */
+         * starved catch-up is the only incinerator (every close of ours returns), but it can
+         * only eat what has landed -- so the poll comes first (the counter's climb IS the
+         * landing's signal) and the storm's seconds come after it, on the landed stock. */
         preDrain.entries.forEach(light => closeDomainObjectNow(light.session, light.object, packet));
 
         if (PAUSE_GAME_THREADS && pausedGame && pausedGame.paused.length > 0) {
             resumeGameThreads(pausedGame);
-            note("resume (deep retry " + deepRetry + "): the catch-up storm runs " +
-                 (EARLY_DEEP_RETRY_WAIT_MS / 1000) + " s to eat the recycled stock");
+            note("resume (deep retry " + deepRetry + "): the threads come back; the poll waits for the landing");
         }
 
-        await waitMs(EARLY_DEEP_RETRY_WAIT_MS);
-
-        /* The storm runs unfrozen through the poll too: the returns' batch pass decides when
-         * the budget is back, and the drain below needs the room more than the exact moment. */
         let recovered = sampleFree(readerSession, packet);
         let pollSpent = 0;
 
@@ -4354,8 +4353,12 @@ async function runGroomingPipeline(readerSession, packet) {
             recovered = sampleFree(readerSession, packet);
         }
 
-        note("0b retry: the recycled budget read " + (recovered.ok ? hex(recovered.free) : "?") +
-             " after " + (EARLY_DEEP_RETRY_WAIT_MS + pollSpent) + " ms");
+        note("0b retry: the recycled budget landed at " + (recovered.ok ? hex(recovered.free) : "?") +
+             " after " + pollSpent + " ms of poll");
+
+        await waitMs(EARLY_DEEP_RETRY_EAT_MS);
+
+        note("0b retry: the storm ate the landed stock for " + (EARLY_DEEP_RETRY_EAT_MS / 1000) + " s");
 
         if (PAUSE_GAME_THREADS) {
             const retryThreads = listGameThreads();
