@@ -1750,6 +1750,25 @@ function describeStep(label, before, after, remark) {
         (remark ? " " + remark : "");
 }
 
+/*
+ * Every class counter that moved between two readings, one compact hex line. The deposit the
+ * late mix pays will read as drops in the class-51 family (frees landing as cached chunks),
+ * and the step boundary that carries the drop names the step whose returns paid it.
+ */
+function describeClassMovers(previous, current) {
+    const parts = [];
+
+    for (let index = 0; index < Math.min(previous.length, current.length); index++) {
+        const moved = current[index] - previous[index];
+
+        if (moved !== 0) {
+            parts.push("c" + index + (moved > 0 ? "+" : "") + moved.toString(16));
+        }
+    }
+
+    return parts.join(",");
+}
+
 function signedHex(value) {
     if (!Number.isFinite(value)) {
         return "?";
@@ -3713,8 +3732,6 @@ function planGroom(entryFree) {
 }
 
 async function runGroomingPipeline(readerSession, packet) {
-    const step = (label, sample, remark) =>
-        log(describeStep(label, last, sample, remark));
     let last = sampleFree(readerSession, packet);
     const sampleEntry = last.ok ? last.free : 0;
 
@@ -3722,6 +3739,39 @@ async function runGroomingPipeline(readerSession, packet) {
         note("PIPELINE: entry read failed (" + last.detail + ")");
         return;
     }
+
+    /*
+     * The attribution instrument (ALLOC-45): the frozen window at rest is class-silent, so
+     * whatever the class-51 cache gains during the pipeline is the echo of our own steps --
+     * and the boundary where its counter drops names the step that paid it. A class-2 step
+     * (hole, sync, parking) has no business moving the 51-family counter: a drop there is
+     * the deposit landing, not consumption.
+     */
+    let classCounters = readAllocationCounters(readerSession, packet);
+
+    if (classCounters === null) {
+        note("class counters unavailable: the step boundaries read the free counter only");
+    } else {
+        note("class baseline: " + classCounters.map(value => value.toString(16)).join(","));
+    }
+
+    const step = (label, sample, remark) => {
+        let movers = "";
+
+        if (classCounters !== null) {
+            const counters = readAllocationCounters(readerSession, packet);
+
+            if (counters === null) {
+                movers = " classes=read-error";
+            } else {
+                const moved = describeClassMovers(classCounters, counters);
+                classCounters = counters;
+                movers = moved ? " classes=" + moved : "";
+            }
+        }
+
+        log(describeStep(label, last, sample, remark) + movers);
+    };
 
     const arena = createArena(packet);
 
