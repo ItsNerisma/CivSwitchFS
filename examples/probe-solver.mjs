@@ -24,6 +24,8 @@
  *   5c page filled  -0xFE0           127 children in the permanent's page
  *   5d page release release=~0xCFB0   the block, the fine burst and the parking go together
  *   6 phase mix    lights to front  the boot's residual only, the 6r term excluded
+ *   6f victim fill  lights to front  the front carves the released run's head:
+ *                                    its chunk 0 at P+0x1000 is the victim's array
  *   6r span release back=~0x1AFE0  between the crossing and the victim's open
  *   7 wave          sweep f=6..0               a class-42 page carved in the window
  *   7 trigger       reply=0x2eec02
@@ -254,6 +256,12 @@ const COARSE_TAIL_BYTES = 0x20000;
  */
 const MIX_FINE_FLOOR_BYTES = WAVE_FREE_FLOOR_BYTES + 0x6000;
 const MIX_FINE_MAX_LIGHTS = 256;
+/*
+ * The victim fill's runaway guard: the front should come within the mix's own leftovers
+ * (the fresh span's unused chunks) under the freeze -- a handful of lights, the count is
+ * auto-calibrated because the front names itself with its page charge.
+ */
+const FILL_MAX_LIGHTS = 24;
 /*
  * The entry drain's guards, in lights. The span class's arena measured ~270 chunks
  * (2026-12-08) and each light is one chunk if the classes are shared, so the drain expects
@@ -4028,17 +4036,40 @@ async function runGroomingPipeline(readerSession, packet) {
         last = spanReleased;
 
         /*
-         * The boundary goes to the recycle, not the held list: nameVictim closes it and the
-         * victim takes its chunk back. A failed recycle leaves the boundary open, so it joins
-         * the held list for the cleanup instead of leaking.
+         * 6f. The fill, now that the run exists. The mix's boundary is only the witness
+         * that the arena was empty: its slab carved above the span burst, pages too high,
+         * and recycling it would place the victim there while the aim writes at the
+         * released run's head (PLACE-19, confirmed by the frozen run of 2026-12-09: alive
+         * victim, healthy wave, original readback nine times over). The fill reopens
+         * against the released run instead: its first front carves the run's head -- the
+         * freshest block the buddy holds -- so the front light takes chunk 0 at P + 0x1000,
+         * and the recycle below hands that chunk to the victim's array.
          */
-        const named = mixed.boundary ? nameVictim(readerSession, packet, arena, mixed.boundary) : null;
+        const fill = saturateSpanClass(readerSession, packet, arena, "6f",
+                                       MIX_FINE_FLOOR_BYTES, FILL_MAX_LIGHTS);
+
+        for (const light of fill.entries) {
+            mixLights.push(light);
+        }
+
+        /* The witness boundary stays held: its chunk was never the placement. */
+        if (mixed.boundary) {
+            mixLights.push(mixed.boundary);
+        }
+
+        /*
+         * The victim, by recycle of the FILL's front chunk: nameVictim closes it, the
+         * fill's anchor keeps the fresh slab alive, and the heavy's open takes chunk 0
+         * back -- the victim's array lands exactly where the aim writes. A failed recycle
+         * leaves the fill's boundary open, so it joins the held list instead of leaking.
+         */
+        const named = fill.boundary ? nameVictim(readerSession, packet, arena, fill.boundary) : null;
         const victim = named && named.ok ? named.entry : null;
 
         if (named && named.ok) {
-            // the boundary was closed by the recycle
-        } else if (mixed.boundary) {
-            mixLights.push(mixed.boundary);
+            // the fill's boundary was closed by the recycle
+        } else if (fill.boundary) {
+            mixLights.push(fill.boundary);
         }
 
         if (victim) {
