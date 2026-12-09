@@ -360,6 +360,18 @@ const ENTRY_DRAIN_MAX_LIGHTS = 480;
  */
 const ENTRY_DRAIN_FLOOR_BYTES = 0x110000;
 /*
+ * The EARLY chain's own entry floor. 0x110000 was calibrated for the late chain, whose mix
+ * inherits the drain's tail and dies on ~31 lights -- but the early chain rides a certified
+ * crossing with the hold skipped (free < keep means nothing to eat) and the window facing a
+ * remainder of ~0: a lake in [373, ~470] holds 2.6-3.2 Mo, leaves 0.6-1.2 free, and the
+ * wave's gate (0x78000) still passes. The old floor refused that whole band blind -- "deep"
+ * only ever measured lake >= 372, the cap hiding everything above it (five flat refusals on
+ * logs 180410-181330 could have been 380 as well as 750). 0x9E000 sits one window-drill
+ * room above MIX_FINE_FLOOR_BYTES: the drain certifies to ~470 lights, the window keeps its
+ * floor, and a flat refusal at the new cap is the first honest reading of "past the band".
+ */
+const EARLY_ENTRY_DRAIN_FLOOR_BYTES = 0x9E000;
+/*
  * The deep-entry retry, measured by the resend cure (ALLOC-56: a deep refusal at 17:58:40
  * crossed at 145 lights one resend later on the same boot). The cure's agent is the game's
  * catch-up storm, the one incinerator the payload cannot be -- every close of ours returns.
@@ -4342,7 +4354,8 @@ async function runGroomingPipeline(readerSession, packet) {
     }
 
     let preDrain = saturateSpanClass(readerSession, packet, arena, "0b",
-                                     ENTRY_DRAIN_FLOOR_BYTES, ENTRY_DRAIN_MAX_LIGHTS);
+                                     EARLY_VICTIM ? EARLY_ENTRY_DRAIN_FLOOR_BYTES : ENTRY_DRAIN_FLOOR_BYTES,
+                                     ENTRY_DRAIN_MAX_LIGHTS);
 
     /* The attempts' light counts, for the exit's regime tell: a re-drain that eats the full
      * budget again says the storm shaved nothing (a standing lake), a shorter one says the
@@ -4394,7 +4407,8 @@ async function runGroomingPipeline(readerSession, packet) {
         }
 
         preDrain = saturateSpanClass(readerSession, packet, arena, "0b retry",
-                                     ENTRY_DRAIN_FLOOR_BYTES, ENTRY_DRAIN_MAX_LIGHTS);
+                                     EARLY_VICTIM ? EARLY_ENTRY_DRAIN_FLOOR_BYTES : ENTRY_DRAIN_FLOOR_BYTES,
+                                     ENTRY_DRAIN_MAX_LIGHTS);
         deepAttemptCounts.push(preDrain.entries.length);
     }
 
