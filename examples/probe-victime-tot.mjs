@@ -16,32 +16,38 @@
  *
  *   entry     free=0x3A15C0-ish   the boot state, waited for if the last run's pages linger
  *   pause     threads=N paused=N  the freeze: under it, only our IPC runs
- *   0a exhaust opens=N front=@K    the old class-42 slab dies BEFORE the window opens
+ *   0a census  24 opens, one delta line each -- the class-42 cadence, chunks vs pages
  *   0b drain  lights=N crossing   the class-51 cache emptied, the boundary and anchor held
- *   E1 spawn  carve=0x1000 getentry=0x202     P carved as the buddy's next page
- *   E1 victim delta=0x4B30-ish front           the fresh class-51 slab right above P
+ *   E1 spawn  carve/movers        P's carve, with the class counters as the mask detector
+ *   E1 victim delta/movers front           ALWAYS measured: the fresh heavy's real signature
  *   E2 retry  reject -> settle -> mini-drain -> respawn, only if a serve broke the window
  *   VERDICT   adjacency=held/broken crossing=N attempts=N
  *   cleanup   recovered=yes curve=...
  *
- * The exhaust is the measured lesson of the first five runs (2026-12-09, logs 151608 to
- * 151645): the design's spawn row assumed six fill opens force the getentry's carve, but in
- * the solver's chain those opens land after ~8000 volume opens that already ate the old
- * slab. The early chain has no volume, so the old slab still had room and the getentry served
- * a cached scratch instead of carving P (carve=0x0). Held file opens now consume the old
- * slab one chunk each before the drain; the first open that charges a page says the slab
- * just died, five more fill the fresh page, and the window's getentry is then the request
- * that carves P.
+ * The census is the measured lesson of the first six runs (logs 151608 to 152815): the
+ * design's spawn row assumed six fill opens force the getentry's carve, but in the solver's
+ * chain those opens land after ~8000 volume opens that already ate the old slab. The early
+ * chain has no volume, so the getentry served a cached scratch instead of carving P
+ * (carve=0x0) -- and the v2 exhaust's first open read 0x3c50, which is NOT a class-42 slab
+ * death (the 0x330 slab is one page, five chunks, HEAP-PLACEMENT-MODEL) but the first
+ * write-open's own initialization. The census therefore assumes nothing: it opens held
+ * files one by one and logs every delta, so the real cadence of the class-42 slab -- chunk
+ * serves, page carves, the racer's returns landing inside the brackets -- reads directly
+ * from the log, boot by boot.
  *
- * Two gates, both from the design's measurement discipline (rejectAllocatorInterference):
- * the spawn gate rejects a getentry that does not read as one fresh class-42 page, and the
- * victim gate rejects a serve that does not read as the heavy's fresh cost -- a hidden
- * service reads ~0x1B30 without pages (classifyTargetCost "cached"), and that chunk cannot be
- * the fresh slab's head at P+0x1000. A rejection costs one settle (the echo's sub-second lag)
- * plus a mini-drain of lights to the next front, then the attempt re-carves: PLACE-21's law,
- * applied at the window instead of the handoff. The mini-drain's cap is 64 lights because
- * the unpausable resistant thread deposits through the settle (measured: 32 lights never
- * re-crossed the front, two runs).
+ * Two readings decide the verdict, both from the design's measurement discipline
+ * (rejectAllocatorInterference): the spawn's carve must read as one fresh class-42 page --
+ * a masked carve shows in the class counters even when the free counter nets to zero --
+ * and the victim's serve must read as the heavy's fresh cost: a hidden service reads
+ * ~0x1B30 without pages (classifyTargetCost "cached"), and that chunk cannot be the fresh
+ * slab's head at P+0x1000. The victim is ALWAYS opened and measured: six runs produced
+ * zero victim readings because a spawn miss used to skip it, and the fresh heavy's real
+ * signature is the calibration this chain still lacks. The verdict says "held" only when
+ * both readings pass on the same attempt. A miss costs one settle (the echo's sub-second
+ * lag) plus a mini-drain of lights to the next front, then the attempt re-carves: PLACE-21's
+ * law, applied at the window instead of the handoff. The mini-drain's cap is 64 lights
+ * because the unpausable resistant thread deposits through the settle (measured: 32 lights
+ * never re-crossed the front, two runs).
  *
  * The deltas are the probe's whole claim, and their limit is said out loud: the counter reads
  * ONE delta per open, so the K-arrays' internal order (the design's risk 2) is not measurable
@@ -52,7 +58,7 @@
  * One boot, one measurement: a chained run inherits the previous run's returned chunks and
  * the resistant thread's deposits, and its drain then floor-stops deep (crossing 7 on the
  * fresh boot, 230 on the first chained one, 372 floor-stopped on the three after -- the same
- * five logs). Reboot between measurement runs or the crossing says nothing about the window.
+ * logs). Reboot between measurement runs or the crossing says nothing about the window.
  *
  * Read-only on the placement side: everything it opens is closed again newest first, the
  * scratch directory goes away with a commit, the game is resumed on every exit, and the
@@ -118,15 +124,15 @@ const TARGET_BYTES_ESTIMATE = 0x1B30;
  * exhaust's per-open classification turns on. */
 const SCRATCH_CHUNK_BYTES = 0x330;
 /*
- * The class-42 exhaust, the window's precondition (see the header): held file opens eat the
- * old path slab one chunk each, the first one that charges a page is the slab's death, and
- * the fills after it occupy the fresh page so the window's getentry has to carve. The bound
- * covers any plausible slab remainder; a boot that never fronts says so in the log and the
- * window's gate judges the unexhausted state anyway. Three spares absorb open failures.
+ * The class-42 census: held file opens, one bracketed line each. The bound covers a slab
+ * page (five chunks) several times over; a boot whose cadence never fronts in 24 opens
+ * says so in the log, and the window's readings judge the state anyway. Three spares absorb
+ * open failures. Fewer files than v2 on purpose: 72 creations right before the window put
+ * their own deferred scratch returns between the census and the spawn (measured +0x9e00
+ * landing during the v2 exhaust, log 152815).
  */
-const EXHAUST_MAX_OPENS = 64;
-const EXHAUST_FILL_AFTER_FRONT = 5;
-const EXHAUST_FILES = EXHAUST_MAX_OPENS + EXHAUST_FILL_AFTER_FRONT + 3;
+const EXHAUST_MAX_OPENS = 24;
+const EXHAUST_FILES = EXHAUST_MAX_OPENS + 3;
 /*
  * The entry drain, reused verbatim from the solver probe: the first light that charges pages
  * is the crossing, the cache's death certificate. The floor keeps the pipeline's untrimmable
@@ -355,58 +361,49 @@ async function runEarlyVictimProbe(readerSession, packet, entryFree) {
 
     try {
         /*
-         * 0a. The class-42 exhaust, the window's precondition. The solver's spawn measured a
+         * 0a. The class-42 census, the window's missing instrument. The solver's spawn measured a
          * page carve because ~8000 volume opens had already eaten the old path slab; the early
-         * chain has no volume, and the first probe measured what that means: the getentry
-         * served a cached scratch and carved nothing (carve=0x0, log 151608) -- without a carve
-         * there is no P and no adjacency to witness. Held file opens consume the old slab one
-         * chunk each; the first one whose delta charges a page is the slab's death, and the
-         * fills after it occupy the fresh page, so the window's getentry has to carve. Under
-         * the freeze the brackets read only our own IPC and the unpausable resistant thread.
+         * chain has no volume, and the probes measured what that means: the getentry served
+         * a cached scratch (carve=0x0), and the v2 exhaust fronted on its very first open
+         * with 0x3c50 -- the first write-open's own initialization, not a class-42 death (the
+         * 0x330 slab is one page, five chunks, HEAP-PLACEMENT-MODEL). This step therefore
+         * assumes nothing: held file opens, one bracketed delta line each, and the cadence --
+         * chunk serves, page carves, the racer's returns landing in the brackets -- reads
+         * from the log. Under the freeze the brackets read only our own IPC and the
+         * unpausable resistant thread.
          */
         const exhaustHandles = [];
-        let exhaustCursor = sampleFree(readerSession, packet);
-        let exhaustFront = -1;
-        let exhaustIndex = 0;
+        let censusCursor = sampleFree(readerSession, packet);
+        let censusFronts = 0;
+        let censusIndex = 0;
 
-        while (exhaustIndex < EXHAUST_MAX_OPENS && exhaustFront < 0 && exhaustCursor.ok) {
-            const handle = ipcOpenFile(saveClone, exhaustPaths[exhaustIndex], 2);
+        while (censusIndex < EXHAUST_MAX_OPENS && censusCursor.ok) {
+            const handle = ipcOpenFile(saveClone, exhaustPaths[censusIndex], 2);
 
             if (!handle) {
-                note("PIPELINE: the exhaust open " + exhaustIndex + " failed.");
+                note("PIPELINE: the census open " + censusIndex + " failed.");
                 break;
             }
 
             exhaustHandles.push(handle);
             const after = sampleFree(readerSession, packet);
-            const delta = sampleDelta(exhaustCursor, after);
+            const delta = sampleDelta(censusCursor, after);
             const cost = classifyTargetCost(delta, SCRATCH_CHUNK_BYTES);
 
             if (cost === "front") {
-                exhaustFront = exhaustIndex;
-                note("0a exhaust: front at open " + exhaustIndex +
-                    " delta=" + deltaText(delta) + " -- the old path slab just died.");
-                break;
+                censusFronts = censusFronts + 1;
             }
 
-            exhaustCursor = after;
-            exhaustIndex++;
+            note("0a census " + censusIndex + ": delta=" + deltaText(delta) + " " + cost);
+            censusCursor = after;
+            censusIndex++;
         }
 
-        /* Fill the fresh page the front carved, so the getentry cannot serve inside it. */
-        for (let fill = 0; exhaustFront >= 0 && fill < EXHAUST_FILL_AFTER_FRONT; fill++) {
-            const handle = ipcOpenFile(saveClone, exhaustPaths[exhaustHandles.length], 2);
+        const afterCensus = sampleFree(readerSession, packet);
 
-            if (handle) {
-                exhaustHandles.push(handle);
-            }
-        }
-
-        const afterExhaust = sampleFree(readerSession, packet);
-
-        note("0a exhaust: opens=" + exhaustHandles.length +
-            " front=" + (exhaustFront >= 0 ? "@" + exhaustFront : "none") +
-            " free=" + (afterExhaust.ok ? hex(afterExhaust.free) : "read-error"));
+        note("0a census: opens=" + exhaustHandles.length +
+            " fronts=" + censusFronts +
+            " free=" + (afterCensus.ok ? hex(afterCensus.free) : "read-error"));
 
         /* 0b. The drain, verbatim: the crossing is the cache's death certificate. */
         const drain = saturateSpanClass(readerSession, packet, arena, "0b",
@@ -516,16 +513,24 @@ async function runEarlyVictimProbe(readerSession, packet, entryFree) {
             }
 
             /*
-             * The spawn, alone inside the window: with the old slab exhausted before the
-             * drain, the absent-path getentry is the request that carves P -- one flat path
-             * request, the shape that answered 0x202, bracketed by the free counter.
+             * The spawn, alone inside the window: the absent-path getentry is the request
+             * whose scratch must carve P, bracketed by the free counter AND the class
+             * counters. The movers line is the mask detector: the racer's deferred frees can
+             * land a +0x1000 inside the free bracket and make a real carve read as zero -- a
+             * carve moves a class counter even when the free counter nets to nothing, a
+             * cached serve moves neither.
              */
             const beforeSpawn = sampleFree(readerSession, packet);
+            const beforeSpawnClasses = readAllocationCounters(readerSession, packet);
             const spawnReply = spawnPathSlab(packet, slabSource);
             const afterSpawn = sampleFree(readerSession, packet);
+            const afterSpawnClasses = readAllocationCounters(readerSession, packet);
             const carveDelta = sampleDelta(beforeSpawn, afterSpawn);
+            const spawnMovers = beforeSpawnClasses !== null && afterSpawnClasses !== null
+                ? describeClassMovers(beforeSpawnClasses, afterSpawnClasses) : "?";
 
             note("E" + attempt + " spawn P: carve=" + deltaText(carveDelta) +
+                " movers=" + spawnMovers +
                 " getentry=" + spawnReply +
                 " free=" + (afterSpawn.ok ? hex(afterSpawn.free) : "read-error"));
 
@@ -534,9 +539,10 @@ async function runEarlyVictimProbe(readerSession, packet, entryFree) {
                 carveDelta >= SPAWN_ACCEPT_MIN_BYTES &&
                 carveDelta <= SPAWN_ACCEPT_MAX_BYTES;
 
+            /* A spawn miss no longer skips the victim: the fresh heavy's real signature is
+             * the calibration this chain still lacks, and a miss still measures it. */
             if (!carveOk) {
-                note("E" + attempt + " spawn REJECTED: the getentry did not read as one fresh class-42 page; the retry re-carves.");
-                continue;
+                note("E" + attempt + " spawn MISS: not one fresh class-42 page; the victim is still measured.");
             }
 
             /*
@@ -567,7 +573,7 @@ async function runEarlyVictimProbe(readerSession, packet, entryFree) {
                 " movers=" + movers +
                 " free=" + (afterVictim.ok ? hex(afterVictim.free) : "read-error"));
 
-            if (cost === "front") {
+            if (cost === "front" && carveOk) {
                 victim = {session: arena.session, object: opened.object};
                 heldAttempt = attempt;
                 note("E" + attempt + " ADJACENCY HELD: the spawn carved P and the victim's fresh slab" +
@@ -576,13 +582,16 @@ async function runEarlyVictimProbe(readerSession, packet, entryFree) {
             }
 
             /*
-             * A serve cheaper than the heavy's fresh cost is a hidden service reading the
-             * class-51 cache behind the crossing's back: its chunk is not the fresh slab's
-             * head, the adjacency is broken, and the mini-drain after the settle is the cure.
+             * Either the spawn missed (P not proven fresh) or the victim's serve was not the
+             * fresh cost -- a hidden service reads the class-51 cache behind the crossing's
+             * back, and its chunk cannot be the fresh slab's head. Both are worth a retry
+             * after the settle and the mini-drain: the racer's dust lands, the mini re-empties
+             * the cache, and the attempt re-carves. The rejected victim's chunks go back
+             * first so the mini eats them with the rest.
              */
             lastCost = cost;
-            note("E" + attempt + " victim REJECTED: a " + cost +
-                " serve cannot be the slab head at P+0x1000; close, settle, mini-drain, retry.");
+            note("E" + attempt + " retry: spawnMiss=" + (carveOk ? "no" : "yes") +
+                " victim=" + cost + "; settle, mini-drain, re-carve.");
             closeDomainObjectNow(arena.session, opened.object, packet);
         }
 
