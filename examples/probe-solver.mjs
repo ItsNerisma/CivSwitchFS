@@ -15,7 +15,7 @@
  *   0b drain        lights to front the span class's arena, emptied at the entry
  *   1 conditioning  lights-only       forty lights (was 8+8: the storages cost 2.5 s of
  *                                    serialized opens for the same ~32 span chunks)
- *   2 groups        -0x17250         8 groups of 59 class-13 objects
+ *   2 groups        -0x17250         8 groups of 59 class-13 objects, one native frame each
  *   2b parking      -0xAFE0          11 class-2 pages
  *   3 hole held     -0xF420          1953 class-2 objects, then released
  *   4 hold          plan-dependent   the probe caps the hold to keep 283 pages:
@@ -742,6 +742,159 @@ function parseLightResult(results, index) {
     const result = Number(read64(results + BigInt(index * 16 + 8))) >>> 0;
 
     return {ok: result === 0 && objectId !== 0, object: objectId, result};
+}
+
+/*
+ * The reservation group, on the commit's law: the session, the conversion, the root copy and
+ * the wrap stay on the payload thread (they carry the group's identity), but the fifty-nine
+ * cmd-1200 opens run in one native frame -- restore the template, send, capture the reply's
+ * id and result -- the light batch's exact shape with 1200 in the command word. The serial
+ * version cost ~5.2 s for eight groups (472 opens at ~10 ms each, 2026-12-09), and that
+ * window is where the resistant thread deposits its whole unwind stock into the span cache
+ * (ALLOC-40). The counters bracket tightens around the frame: the delta check now measures
+ * twenty milliseconds of game movement instead of the serial version's six hundred, so a
+ * foreign allocation lands inside it far less often. The frame drops the serial parse's
+ * objectCount word (a slot counts on a zero result and a nonzero id); the exact
+ * count-times-208 delta still rejects any phantom group.
+ */
+async function openReservationGroupNative(readerSession, pktBuf, count, scheduling,
+                                          working, templates, results, waitBuf) {
+    const expectedAllocation = count * 208;
+    const maxGroupAttempts = 3;
+
+    for (let attempt = 1; attempt <= maxGroupAttempts; attempt++) {
+        const sessionHandle = openFspSession();
+
+        if (!sessionHandle) {
+            return {ok: false, error: "open fsp-srv"};
+        }
+
+        prepPacket(pktBuf, 5, 8, [[16, CMIF_MAGIC], [24, 0], [32, 0]]);
+        sendIPC(sessionHandle, pktBuf);
+        const converted = cmifReply(pktBuf);
+        const rootObj = converted.result === 0
+            ? (Number(read32(pktBuf + BigInt(converted.data))) >>> 0) : 0;
+
+        if (!rootObj) {
+            closeHandle(sessionHandle);
+            return {ok: false, error: "ConvertToDomain SFCO=" + hex(converted.result)};
+        }
+
+        prepPacket(pktBuf, 5, 9, [[16, CMIF_MAGIC], [24, 1], [32, rootObj]]);
+        sendIPC(sessionHandle, pktBuf);
+        const copiedRoot = cmifReply(pktBuf);
+        const rootCopy = copiedRoot.result === 0 && copiedRoot.moves.length
+            ? copiedRoot.moves[0] : 0;
+
+        if (!rootCopy) {
+            closeHandle(sessionHandle);
+            return {ok: false, error: "CopyFromCurrentDomain SFCO=" + hex(copiedRoot.result)};
+        }
+
+        for (let index = 0; index < count; index++) {
+            const slot = templates + BigInt(index * LIGHT_TEMPLATE_STRIDE);
+
+            prepPacket(slot, 4, 12, [
+                [16, 1], [18, 0x10], [20, rootObj],
+                [32, CMIF_MAGIC], [40, 1200]
+            ]);
+            write16(slot + 0x12n, 16n);
+        }
+
+        const before = readAllocationCounters(readerSession, pktBuf);
+
+        if (before === null) {
+            closeHandle(rootCopy);
+            closeHandle(sessionHandle);
+            return {ok: false, error: "allocation counters unavailable before reservations",
+                attempts: attempt};
+        }
+
+        const worker = makeBatchOpenWorker(working, templates, results,
+                                           waveScheduling(scheduling, 0), count);
+        const launched = launchWaveWorker(worker, sessionHandle);
+        const joined = Number(waitRawThread(launched.handle, 2000000000n, waitBuf)) >>> 0;
+
+        /*
+         * The result slots are our own memory: even a frame that never joined holds every
+         * reply it already captured, so the parse closes what opened instead of leaking it
+         * to the session's death.
+         */
+        const ids = [];
+        const failures = [];
+
+        for (let index = 0; index < count; index++) {
+            const slot = parseLightResult(results, index);
+
+            if (slot.ok) {
+                ids.push(slot.object);
+            } else if (failures.length < 4) {
+                failures.push("#" + index + ":sfco=" + hex(slot.result) +
+                    ",id=" + hex(slot.object));
+            }
+        }
+
+        const held = readAllocationCounters(readerSession, pktBuf);
+        const allocationDelta = before !== null && held !== null ? before[5] - held[5] : null;
+        const complete = joined === 0 && ids.length === count && failures.length === 0;
+        const countersAvailable = before !== null && held !== null;
+
+        if (!complete || !countersAvailable) {
+            closeUnwrappedReservationGroup(sessionHandle, rootCopy, ids, pktBuf);
+
+            if (!complete && attempt < maxGroupAttempts) {
+                continue;
+            }
+
+            let error;
+
+            if (joined !== 0) {
+                error = "the group frame did not join, rc=" + hex(joined);
+            } else if (ids.length !== count || failures.length !== 0) {
+                error = "frame reservations=" + ids.length + "/" + count +
+                    " failures=" + failures.length + " after " + attempt + " attempts";
+            } else {
+                error = "allocation counters unavailable";
+            }
+
+            return {ok: false, error,
+                reserved: ids.length, failures, before, held, allocationDelta,
+                attempts: attempt};
+        }
+
+        if (allocationDelta !== expectedAllocation) {
+            const allocationError = "allocation delta=" + hex(allocationDelta) +
+                " expected=" + hex(expectedAllocation);
+            closeUnwrappedReservationGroup(sessionHandle, rootCopy, ids, pktBuf);
+
+            if (attempt < maxGroupAttempts) {
+                continue;
+            }
+
+            return {ok: false, error: allocationError + " after " + attempt + " attempts",
+                reserved: ids.length, failures, before, held, allocationDelta,
+                attempts: attempt};
+        }
+
+        /* Wrap the group only once it has passed both validations unwrapped. */
+        prepPacket(pktBuf, 5, 8, [[16, CMIF_MAGIC], [24, 0], [32, 0]]);
+        sendIPC(sessionHandle, pktBuf);
+        const wrapped = cmifReply(pktBuf);
+        const outer = wrapped.result === 0
+            ? (Number(read32(pktBuf + BigInt(wrapped.data))) >>> 0) : 0;
+
+        if (!outer) {
+            closeUnwrappedReservationGroup(sessionHandle, rootCopy, ids, pktBuf);
+            return {ok: false, error: "group wrap SFCO=" + hex(wrapped.result),
+                reserved: ids.length, failures, before, held, allocationDelta,
+                attempts: attempt};
+        }
+
+        return {ok: true, session: sessionHandle, root: rootObj, rootCopy, outer,
+            reserved: ids.length, failures, before, held, allocationDelta, attempts: attempt};
+    }
+
+    return {ok: false, error: "reservation accounting retries exhausted"};
 }
 
 /*
@@ -3581,11 +3734,37 @@ async function runGroomingPipeline(readerSession, packet) {
         await step("1b exchange", exchanged);
         last = exchanged;
 
-        /* 2. Population: eight 0xD0 groups and eleven class-2 parking pages. */
+        /*
+         * 2. Population: eight 0xD0 groups and eleven class-2 parking pages. Each group's
+         * fifty-nine opens run in one native frame (ALLOC-40's lever): the serial version's
+         * 5.2 s was the biggest single window the resistant thread deposits its stock
+         * through, and the frames cut it to a fraction of a second.
+         */
         const groups = [];
 
+        const groupScheduling = borrowThreadScheduling();
+        const groupWorking = allocPage(PACKET_BYTES);
+        const groupTemplates = allocPage(PACKET_BYTES);
+        const groupResults = allocPage(PACKET_BYTES);
+        const groupWait = allocPage(0x100);
+
+        if (groupScheduling &&
+            (!groupWorking || !groupTemplates || !groupResults || !groupWait)) {
+            note("PIPELINE: the group frames could not allocate their buffers");
+            light.forEach(object => closeDomainObjectNow(arena.session, object, packet));
+            return;
+        }
+
         for (let index = 0; index < ORDER.groups; index++) {
-            const group = openReservationGroup(readerSession, packet, ORDER.groupObjects);
+            let group;
+
+            if (groupScheduling) {
+                group = await openReservationGroupNative(readerSession, packet, ORDER.groupObjects,
+                                                         groupScheduling, groupWorking,
+                                                         groupTemplates, groupResults, groupWait);
+            } else {
+                group = openReservationGroup(readerSession, packet, ORDER.groupObjects);
+            }
 
             if (!group.ok) {
                 note("PIPELINE: group " + index + " failed (" + group.error + ")");
@@ -3600,7 +3779,8 @@ async function runGroomingPipeline(readerSession, packet) {
         const population = sampleFree(readerSession, packet);
 
         await step("2 groups", population, "groups=" + groups.length +
-            " objects=" + groups.length * ORDER.groupObjects);
+            " objects=" + groups.length * ORDER.groupObjects +
+            " mode=" + (groupScheduling ? "frames" : "serial"));
         last = population;
 
         const parking = [];
