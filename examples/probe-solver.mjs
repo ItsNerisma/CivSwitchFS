@@ -371,9 +371,12 @@ const ENTRY_DRAIN_FLOOR_BYTES = 0x110000;
  * storm its seconds on the landed stock, then re-freeze and re-certify. The cure's measured
  * overlap ate ~230 chunks in ~2.5 s of post-landing time at ~100 a second; three seconds
  * bounds it. A refusal after the retry keeps the exit's advice -- that boot needs the
- * longer gap of a resend.
+ * longer gap of a resend. Two cycles ride the lake's measured oscillation: the boots
+ * around the drain's cap bounce past and under it on a ~minute period (logs 180410 to
+ * 180638: deep, deep, a crossing at 200, deep again), and each cycle is one more
+ * trough-shot.
  */
-const EARLY_DEEP_RETRIES = 1;
+const EARLY_DEEP_RETRIES = 2;
 const EARLY_DEEP_RETRY_EAT_MS = 3000;
 /*
  * The poll's bound: the recycled budget lands in the FS's batch pass, so the retry waits
