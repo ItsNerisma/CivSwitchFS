@@ -347,6 +347,18 @@ const ENTRY_DRAIN_MAX_LIGHTS = 480;
  */
 const ENTRY_DRAIN_FLOOR_BYTES = 0x110000;
 /*
+ * The deep-entry retry, measured by the resend cure (ALLOC-56: a deep refusal at 17:58:40
+ * crossed at 145 lights ten seconds later on the same boot). The cure's agent is the game
+ * itself -- between the sends its own long-lived allocations ate ~230 recycled chunks, the
+ * one incinerator the payload cannot be, because every close of ours returns. The retry
+ * reproduces the resend inside the run: close the failed drain's lights, hand the threads
+ * back for the measured gap, let the menu's churn eat the recycled stock, then re-freeze
+ * and re-certify. A refusal after the retry keeps the exit's advice: the boot needs the
+ * longer gap of a resend.
+ */
+const EARLY_DEEP_RETRIES = 1;
+const EARLY_DEEP_RETRY_WAIT_MS = 15000;
+/*
  * The pause experiment (llm/RECHERCHE-COURSE-GROOMING.md section 6): freeze every nn::os game
  * thread for the late mix and the wave, so the class-51 arena stops refilling (~10 chunks/s,
  * STATE-30) and no page returns under P between the synchronizer and the shot. Off by default:
@@ -4261,8 +4273,41 @@ async function runGroomingPipeline(readerSession, packet) {
         }
     }
 
-    const preDrain = saturateSpanClass(readerSession, packet, arena, "0b",
-                                       ENTRY_DRAIN_FLOOR_BYTES, ENTRY_DRAIN_MAX_LIGHTS);
+    let preDrain = saturateSpanClass(readerSession, packet, arena, "0b",
+                                     ENTRY_DRAIN_FLOOR_BYTES, ENTRY_DRAIN_MAX_LIGHTS);
+
+    for (let deepRetry = 1; !preDrain.boundary && deepRetry <= EARLY_DEEP_RETRIES; deepRetry++) {
+        /* The failed drain's lights go back and the game gets its threads: its own
+         * long-lived allocations are the only incinerator (every close of ours returns).
+         * The wait reproduces the resend's measured gap in-run. */
+        preDrain.entries.forEach(light => closeDomainObjectNow(light.session, light.object, packet));
+
+        if (PAUSE_GAME_THREADS && pausedGame && pausedGame.paused.length > 0) {
+            resumeGameThreads(pausedGame);
+            note("resume (deep retry " + deepRetry + "): the game runs " +
+                 (EARLY_DEEP_RETRY_WAIT_MS / 1000) + " s to eat the recycled stock");
+        }
+
+        await waitMs(EARLY_DEEP_RETRY_WAIT_MS);
+
+        if (PAUSE_GAME_THREADS) {
+            const retryThreads = listGameThreads();
+            const retryTid = getCurrentThreadId();
+
+            if (retryThreads) {
+                pausedGame = pauseGameThreads(retryThreads, retryTid);
+                /* The dance's resume must not leak into the finally's guard: the new pause
+                 * owns the end-of-run resume again. */
+                resumedGame = false;
+                note("pause (deep retry " + deepRetry + "): threads=" + retryThreads.length +
+                     " paused=" + pausedGame.paused.length +
+                     " failures=" + pausedGame.failures.length);
+            }
+        }
+
+        preDrain = saturateSpanClass(readerSession, packet, arena, "0b retry",
+                                     ENTRY_DRAIN_FLOOR_BYTES, ENTRY_DRAIN_MAX_LIGHTS);
+    }
 
     const entryLights = preDrain.entries.slice();
 
