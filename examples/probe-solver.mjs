@@ -4122,6 +4122,16 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step}) {
         spentAttempts++;
         windowLightsEaten += mini.entries.length;
 
+        /* The pass's recovery tell: the free at this pass's start against the previous
+         * pass's floor-stop. A recovery near the full room says the supply is being topped
+         * up faster than we drill -- the refill race (or a poisoned head, ALLOC-59's law:
+         * a missed window returns ~2x the drain's cap onto the LIFO and the next entry
+         * caps forever); a recovery near the landed half says the remainder is real and
+         * the drill is advancing. */
+        const passStart = sampleFree(readerSession, packet);
+
+        note("e" + pass + " start free=" + (passStart.ok ? hex(passStart.free) : "?"));
+
         if (!mini.boundary) {
             note("e" + pass + " window: the fine phase spent " + mini.entries.length +
                 " lights without a front" +
