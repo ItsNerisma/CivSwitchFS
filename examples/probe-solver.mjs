@@ -272,16 +272,16 @@ const FILL_MAX_LIGHTS = 128;
  * hold cannot give up what the burst, the parking and the wave's own working room need.
  */
 /*
- * The admission rule (ALLOC-47): the entry drain's crossing depth predicts the stock the
- * late mix will face -- one variable behind both readings, the server's congestion at our
- * arrival. Measured: crossings 38 and 99 won their mixes (stocks ~12), crossings 148-265
- * drowned (stocks ~103 to >=112). A boot past the rule has no session to win: the mix's
- * floor-bound budget cannot out-drain the predicted stock, so the run exits like a deep
- * boot instead of burning five hundred seconds of held lights on a condemned arrival.
- * The frontier 130 splits every measured winner from every measured loser; recalibrate
- * when new data lands.
+ * The admission rule (ALLOC-47, recalibrated): the crossing depth is a NOISY proxy of the
+ * server's congestion, not a clean predictor -- the first frontier (130) was fit on three
+ * points and the two unmapped boots broke it (a 148-crossing boot WON its mix, a
+ * 99-crossing boot lost at one light short). The data supports an extremes-only filter:
+ * the band 196-265 never won in six samples, while the band 38-163 went two wins in four.
+ * The frontier 180 rejects the never-won extremes and admits the mixed band -- it doubles
+ * the observed hit rate without rejecting any measured winner. Recalibrate when new data
+ * lands; if a shallow crossing ever drowns twice more, the rule dies with the proxy.
  */
-const ADMISSION_MAX_CROSSING = 130;
+const ADMISSION_MAX_CROSSING = 180;
 const ENTRY_DRAIN_MAX_LIGHTS = 480;
 /*
  * 0x110000 measured 2026-12-08: the arena's bottom sits near 425 light-chunks and the mix
