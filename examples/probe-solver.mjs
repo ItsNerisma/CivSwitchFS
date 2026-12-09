@@ -309,17 +309,6 @@ const PAUSE_GAME_THREADS = true;
  * thread handled (paused earlier or starved by priority), never to subsidize the drain.
  */
 const FREEZE_LEAD_MS = 0;
-/*
- * The resistant handle's pause retries. A pause refused at arrival (rc 0xfa01) is often a
- * thread caught mid-syscall: SetThreadActivity cannot move it while it holds the kernel's
- * attention, but it may accept the pause once the call returns. Four rounds with waits
- * between them cost at most ~1.9 s of frozen wall time and no lights; a landed retry closes
- * the deposit window that funds the late mix's stock (ALLOC-40), a standing refusal after
- * four rounds names the next lever: starve the thread by priority instead.
- */
-const PAUSE_RETRY_ROUNDS = 4;
-const PAUSE_RETRY_FIRST_MS = 400;
-const PAUSE_RETRY_GAP_MS = 500;
 
 /*
  * The attribution probe: a non-destructive span-inventory measurement. It opens lights one
@@ -3605,42 +3594,12 @@ async function runGroomingPipeline(readerSession, packet) {
             }
 
             /*
-             * The retry, aimed at the refused handle alone: rounds spaced by waits so the
-             * thread can leave the syscall that refused the first attempt. A landed handle
-             * joins the paused list (the resume at exit covers it) and leaves the failure
-             * list; four refusals in a row mean the pause will never take, and the deposit
-             * must be fought by priority instead.
+             * No retry: the refused handle refused again under a four-round spaced retry
+             * (two runs, 2026-12-09, rc 0xfa01 every time -- ALLOC-42), so the pause lever
+             * is dead for it and the deposit it leaks is fought with the window's size
+             * instead. The failure note stays: the handle that resists is the one that funds
+             * the late mix's stock, and its identity belongs in every run's log.
              */
-            const refused = pausedGame.failures.filter(item => item.stage === "pause");
-            const landed = [];
-
-            for (const failure of refused) {
-                for (let round = 1; round <= PAUSE_RETRY_ROUNDS; round++) {
-                    await waitMs(round === 1 ? PAUSE_RETRY_FIRST_MS : PAUSE_RETRY_GAP_MS);
-
-                    const retryRc = Number(call_rop(SVC_SetThreadActivity,
-                                                    BigInt(failure.handle), 1n)) >>> 0;
-
-                    note("pause-retry: handle=0x" + failure.handle.toString(16) +
-                        " round=" + round +
-                        " rc=0x" + retryRc.toString(16));
-
-                    if (retryRc === 0) {
-                        landed.push(failure.handle);
-                        break;
-                    }
-                }
-            }
-
-            if (landed.length > 0) {
-                for (const handle of landed) {
-                    pausedGame.paused.push({handle: handle, tid: 0});
-                }
-
-                pausedGame.failures = pausedGame.failures.filter(item => !landed.includes(item.handle));
-
-                note("pause-retry: " + landed.length + " handle(s) paused on retry, the deposit window is closed");
-            }
         } else {
             note("pause: the thread list is unavailable, the pipeline runs unpaused");
         }
