@@ -4071,6 +4071,13 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step}) {
     let victim = null;
     let spentAttempts = 0;
 
+    /* The spent passes' total eaten, for the miss exit's tell: a window that drilled its
+     * whole multi-pass budget without a front says the supply outlasted it -- on the
+     * settled boots the front came at pass 2-3, so a miss means the lake was refilling
+     * during the run (measured: log 180534 drilled 792 without a floor). */
+    let windowLightsEaten = 0;
+
+
     /*
      * A floor-declined pass costs only the settle: the previous pass's closes are still
      * flying back (measured: the returns take ~2 s, the flat free of log 162916's e2), so
@@ -4089,6 +4096,7 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step}) {
         }
 
         spentAttempts++;
+        windowLightsEaten += mini.entries.length;
 
         if (!mini.boundary) {
             note("e" + pass + " window: the fine phase spent " + mini.entries.length +
@@ -4176,7 +4184,9 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step}) {
          * The sample is fresh, so the pin's bracket below reads the pin alone. */
         const missed = sampleFree(readerSession, packet);
 
-        return {ok: true, stage: "window", detail: "no front in " + EARLY_VICTIM_ATTEMPTS + " attempts",
+        return {ok: true, stage: "window",
+            detail: "no front in " + EARLY_VICTIM_ATTEMPTS + " attempts; the window drilled " +
+                windowLightsEaten + " lights -- the lake was refilling during the run, let the game settle and resend",
             synchronizer, single, children, victim: null, mixLights,
             hold: held.hold, fine: held.fine, last: missed.ok ? missed : last};
     }
@@ -4334,6 +4344,11 @@ async function runGroomingPipeline(readerSession, packet) {
     let preDrain = saturateSpanClass(readerSession, packet, arena, "0b",
                                      ENTRY_DRAIN_FLOOR_BYTES, ENTRY_DRAIN_MAX_LIGHTS);
 
+    /* The attempts' light counts, for the exit's regime tell: a re-drain that eats the full
+     * budget again says the storm shaved nothing (a standing lake), a shorter one says the
+     * troughs are moving and a resend can catch one. */
+    const deepAttemptCounts = [preDrain.entries.length];
+
     for (let deepRetry = 1; !preDrain.boundary && deepRetry <= EARLY_DEEP_RETRIES; deepRetry++) {
         /* The failed drain's lights go back and the game gets its threads: the freeze's
          * starved catch-up is the only incinerator (every close of ours returns), but it can
@@ -4380,6 +4395,7 @@ async function runGroomingPipeline(readerSession, packet) {
 
         preDrain = saturateSpanClass(readerSession, packet, arena, "0b retry",
                                      ENTRY_DRAIN_FLOOR_BYTES, ENTRY_DRAIN_MAX_LIGHTS);
+        deepAttemptCounts.push(preDrain.entries.length);
     }
 
     const entryLights = preDrain.entries.slice();
@@ -4419,8 +4435,18 @@ async function runGroomingPipeline(readerSession, packet) {
      * lake to the fresh ~400.
      */
     if (!preDrain.boundary) {
+        /* The regime tell: every attempt eating the same full budget means the storm shaved
+         * nothing -- the menu has no work to burn and the lake is standing; anything shorter
+         * means the troughs moved under us and a resend can catch one (measured: logs 180410
+         * to 181330 refused flat, 180534 caught a trough at 200). */
+        const standingLake = deepAttemptCounts.length > 1 &&
+            deepAttemptCounts.every(count => count === deepAttemptCounts[0]);
+
         note("DEEP BOOT: the entry drain spent " + entryLights.length +
-            " lights without a front; the arena is past the budget. Resend once; a second refusal means the boot's churn is past the in-run cure -- reboot.");
+            " lights without a front; the arena is past the budget." +
+            (standingLake ?
+                " The lake is standing (every cycle ate the same full budget; the menu has no work to burn): make the game work -- load a save, then resend -- or reboot." :
+                " The troughs are moving: resend once and the retry may catch one; a second flat refusal means reboot."));
 
         /* The freeze precedes the drain now, so this exit must hand the game back itself:
          * the shared finally below never runs on this path. */
