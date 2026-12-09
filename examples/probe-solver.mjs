@@ -266,6 +266,19 @@ const MIX_FINE_MAX_LIGHTS = 256;
  */
 const FILL_MAX_LIGHTS = 128;
 /*
+ * The victim handoff's dust cover. The fill's last opens leave construction transients in
+ * flight (the echo's sub-second lag, measured 2026-12-09: landings within ~0.3-1 s). Those
+ * frees land on the class-51 free-list head, and any of them that lands between the
+ * boundary's close and the victim's K-array allocation becomes the LIFO head instead of the
+ * boundary's chunk: the victim would recycle the transient, its array lands one chunk off,
+ * and the aim misses silently. No counter reads the chunk level (the free stays flat, the
+ * class counters are page-level), so the only readable defence is time: pause past the
+ * measured lag BEFORE closing the boundary, so the dust has landed underneath, and the
+ * close puts the boundary back on top of the head for the victim to take. The wait moves no
+ * budget -- nothing else runs under the freeze.
+ */
+const VICTIM_HANDOFF_SETTLE_MS = 600;
+/*
  * The entry drain's guards, in lights. The span class's arena measured ~270 chunks
  * (2026-12-08) and each light is one chunk if the classes are shared, so the drain expects
  * its crossing near 270. The floor leaves the pipeline's untrimmable rooms standing: the
@@ -282,6 +295,13 @@ const FILL_MAX_LIGHTS = 128;
  * lands; if a shallow crossing ever drowns twice more, the rule dies with the proxy.
  */
 const ADMISSION_MAX_CROSSING = 180;
+/*
+ * Recalibration experiment (operator decision, 2026-12-10): deep crossings run on instead of
+ * stopping the boot. The ADMISSION note still fires, so every outcome stays attributable; a
+ * win past 180 recalibrates the frontier, a loss extends the 196-265 ledger (0/6 so far).
+ * Flip back to true to restore the refusal.
+ */
+const ADMISSION_REFUSE_DEEP_CROSSING = false;
 const ENTRY_DRAIN_MAX_LIGHTS = 480;
 /*
  * 0x110000 measured 2026-12-08: the arena's bottom sits near 425 light-chunks and the mix
@@ -1371,11 +1391,12 @@ function saturateSpanClass(readerSession, packet, arena, label, floorBytes, maxL
 /*
  * The victim, by recycle. The spawn took P before the mix, so the boundary light's fresh
  * slab starts exactly at P + 0x1000 and its first chunk -- the boundary's own -- is the
- * position the aim writes into. Closing the boundary pushes that chunk onto the slab's
- * free stack, the anchor keeps the slab alive, and the victim's open, the next class-51
- * allocation, takes the chunk back: the LIFO serves whoever freed last, so the game's own
- * refills cannot displace the position. The direct open that replaced this mechanism
- * took the slab's second chunk instead, 0x600 past the aim, and had no defence against a
+ * position the aim writes into. The dust cover (VICTIM_HANDOFF_SETTLE_MS) makes the fill's
+ * transients land under the head first, then the close pushes the boundary's chunk onto the
+ * slab's free stack, the anchor keeps the slab alive, and the victim's open, the next class-51
+ * allocation, takes the chunk back: the LIFO serves whoever freed last, and after the cover
+ * that is the boundary, not a transient. The direct open that replaced this mechanism took
+ * the slab's second chunk instead, 0x600 past the aim, and had no defence against a
  * refill landing between the boundary and the victim (measured 2026-12-08 16:43: the game
  * repainted ~100 chunks across the pipeline's eight seconds and the mix's budget never
  * reached the boundary). The delta is forensics, not a verdict: the open's window carries
@@ -1430,7 +1451,14 @@ function probeSpanInventory(label, readerSession, packet, arena, cap) {
     return lights.length;
 }
 
-function nameVictim(readerSession, packet, arena, boundaryLight) {
+async function nameVictim(readerSession, packet, arena, boundaryLight) {
+    /*
+     * The dust cover: the fill's transients land on the head only once, and this pause makes
+     * them land BEFORE the boundary's free instead of between it and the victim. The close
+     * then re-tops the LIFO, and the victim's K-array takes the boundary's chunk back.
+     */
+    await waitMs(VICTIM_HANDOFF_SETTLE_MS);
+
     closeDomainObjectNow(boundaryLight.session, boundaryLight.object, packet);
 
     const before = sampleFree(readerSession, packet);
@@ -3945,21 +3973,36 @@ async function runGroomingPipeline(readerSession, packet) {
     const admissionCrossing = entryLights.length - 1;
 
     if (admissionCrossing > ADMISSION_MAX_CROSSING) {
-        note("ADMISSION: the entry drain crossed at " + admissionCrossing +
-            " lights, past the rule's " + ADMISSION_MAX_CROSSING +
-            " -- a congested arrival predicts a stock the mix cannot out-drain. Reboot and resend.");
+        let admissionVerdict;
 
-        if (PAUSE_GAME_THREADS && pausedGame && pausedGame.paused.length > 0) {
-            const resumedAdmission = resumeGameThreads(pausedGame);
-
-            resumedGame = true;
-            note("resume: threads=" + pausedGame.paused.length +
-                " failures=" + resumedAdmission.failures.length);
+        if (ADMISSION_REFUSE_DEEP_CROSSING) {
+            admissionVerdict = "a congested arrival predicts a stock the mix cannot out-drain. Reboot and resend.";
+        } else {
+            admissionVerdict = "refusal off (recalibration run): the boot continues, this crossing rides with its mix outcome.";
         }
 
-        entryLights.forEach(light => closeDomainObjectNow(light.session, light.object, packet));
-        closeHandle(arena.session);
-        return;
+        note("ADMISSION: the entry drain crossed at " + admissionCrossing +
+            " lights, past the rule's " + ADMISSION_MAX_CROSSING +
+            " -- " + admissionVerdict);
+
+        /*
+         * Only the refusal closes and returns. With the experiment on, the freeze stays held,
+         * the drain's lights stay owned by the pipeline cleanup, and the boot runs the shaping
+         * exactly like an admitted crossing.
+         */
+        if (ADMISSION_REFUSE_DEEP_CROSSING) {
+            if (PAUSE_GAME_THREADS && pausedGame && pausedGame.paused.length > 0) {
+                const resumedAdmission = resumeGameThreads(pausedGame);
+
+                resumedGame = true;
+                note("resume: threads=" + pausedGame.paused.length +
+                    " failures=" + resumedAdmission.failures.length);
+            }
+
+            entryLights.forEach(light => closeDomainObjectNow(light.session, light.object, packet));
+            closeHandle(arena.session);
+            return;
+        }
     }
 
     /*
@@ -4608,7 +4651,7 @@ async function runGroomingPipeline(readerSession, packet) {
          * back -- the victim's array lands exactly where the aim writes. A failed recycle
          * leaves the fill's boundary open, so it joins the held list instead of leaking.
          */
-        const named = fill.boundary ? nameVictim(readerSession, packet, arena, fill.boundary) : null;
+        const named = fill.boundary ? await nameVictim(readerSession, packet, arena, fill.boundary) : null;
         const victim = named && named.ok ? named.entry : null;
 
         if (named && named.ok) {
