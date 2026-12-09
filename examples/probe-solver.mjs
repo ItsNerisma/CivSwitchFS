@@ -288,6 +288,15 @@ const ENTRY_DRAIN_FLOOR_BYTES = 0x110000;
  * a live one reaches the sweep.
  */
 const PAUSE_GAME_THREADS = true;
+/*
+ * The freeze lead: the boot aftermath is still ALLOCATING at arrival, and its allocations
+ * consume free chunks -- the unfrozen drains crossed at 133-150 while the frozen one paid
+ * the raw arrival depth (249). Letting the game live one and a half seconds before the
+ * pause hands the drain back a shallower arena; whatever the unwind frees in that window
+ * cannot outlast the pause that follows, and the log's lead line shows the free trend for
+ * the replay.
+ */
+const FREEZE_LEAD_MS = 1500;
 
 /*
  * The attribution probe: a non-destructive span-inventory measurement. It opens lights one
@@ -3361,6 +3370,20 @@ async function runGroomingPipeline(readerSession, packet) {
      * crossing costs ~2.7 MiB of opens and the entry is the last moment the free budget
      * can pay that, before the hold and the burst take the headroom.
      */
+    /*
+     * The lead: a moment of live game so the boot aftermath finishes its allocations -- the
+     * ones that subsidized every unfrozen drain -- before the pause locks the arena in.
+     */
+    if (PAUSE_GAME_THREADS && FREEZE_LEAD_MS > 0) {
+        await waitMs(FREEZE_LEAD_MS);
+
+        const leadAfter = sampleFree(readerSession, packet);
+
+        note("freeze lead: " + FREEZE_LEAD_MS + "ms live, free " + hex(last.free) +
+            " -> " + (leadAfter.ok ? hex(leadAfter.free) : "?"));
+        last = leadAfter;
+    }
+
     /*
      * The freeze, at arrival (the operator's call, 2026-12-09): the storm the late mix fights
      * is the game's own frees -- the cancel's unwind still handing chunks back to the span
