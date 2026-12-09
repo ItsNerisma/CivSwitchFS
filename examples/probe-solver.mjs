@@ -332,8 +332,15 @@ const BULK_OBJECT_LIMIT = 480;
  * 2184th (0xdbdaba02) even though 46 pages were still free, because those pages are not
  * available to the class that wants them. 256 is the smallest value that has carried the
  * whole pipeline, and the hold it allows is the reference's own saturation scale.
+ *
+ * 324 covered the 84-87 lights needs of the console-reboot boots (2026-12-09), but the
+ * game-only-reboot regime reads bigger: its boot aftermath puts back 102-105+ chunks while
+ * the pipeline runs, four boots in a row, all floor-stopped mid-hunt. 420 buys the mix +54
+ * lights of budget, headroom to ~156, without touching the wave's floors; a floor-stop at
+ * the new budget would say the storm is bigger still and the pipeline's duration, not its
+ * budget, is the next lever.
  */
-const GROOM_TAIL_PAGES = 324;
+const GROOM_TAIL_PAGES = 420;
 /*
  * 324 measured 2026-12-09: the frozen mix's need is the 6r return (~72 chunks, ours) plus the
  * game's in-flight tail at freeze time (0 when the menu was waited out, ~30-40 when not,
