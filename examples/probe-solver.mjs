@@ -195,18 +195,18 @@ const LIGHT_CMD = 2;
  * skipped. The late chain stays the reference; the early chain bets ALLOC-50's economy
  * (the deficit was the late drain's, not the placement's).
  */
-const EARLY_VICTIM = false;
+const EARLY_VICTIM = true;
 
 /*
- * The victim window's shape, from the probe's nine runs (ALLOC-51/ALLOC-52): the apparatus
- * pays the first settle itself (its seconds of class-2 IPC outlast the drain's sub-second
- * echo), so only the retries pay one; the mini's cap is the measured compromise (the
- * twice-failing 32, the once-fronting 27); its floor is the late mix's own, so the wave's
- * slack survives the window whatever the cache holds.
+ * The victim window's shape. The coarse drains the lake in frames (ALLOC-53's route: the
+ * serial spoon measured dead, 576 lights without a front); the fine phase that follows is
+ * serial and eats what the release returns plus the faucet's refill -- its cap covers both
+ * with margin, and its floor is the late mix's own, so the wave's slack survives the window
+ * whatever the cache holds.
  */
 const EARLY_VICTIM_ATTEMPTS = 3;
 const EARLY_WINDOW_SETTLE_MS = 1000;
-const EARLY_MINI_MAX_LIGHTS = 64;
+const EARLY_FINE_MAX_LIGHTS = 160;
 
 /*
  * The conditioning is lights-only: the eight storages the fork's shape opened cost ~0.31 s
@@ -1185,7 +1185,7 @@ async function openReservationGroupsNative(readerSession, pktBuf, count, order, 
  * confirms it one light at a time. The phase stops at the tail it leaves for the fine phase,
  * at a failed slot, or at the boundary's signature.
  */
-async function coarseDrainLights(arena, readerSession, packet, scheduling, fineFloorBytes) {
+async function coarseDrainLights(arena, readerSession, packet, scheduling, fineFloorBytes, label = "0c") {
     const entries = [];
     const working = allocPage(PACKET_BYTES);
     const templates = allocPage(PACKET_BYTES);
@@ -1194,7 +1194,7 @@ async function coarseDrainLights(arena, readerSession, packet, scheduling, fineF
 
     if (!working || !templates || !results || !waitBuf) {
         note("PIPELINE: the coarse drain could not allocate its buffers");
-        return entries;
+        return {entries, front: false};
     }
 
     buildLightTemplates(templates, arena.root);
@@ -1211,6 +1211,7 @@ async function coarseDrainLights(arena, readerSession, packet, scheduling, fineF
                                        waveScheduling(scheduling, 0), COARSE_BATCH_LIGHTS);
     const floorBytes = fineFloorBytes + COARSE_TAIL_BYTES;
     let declined = true;
+    let front = false;
 
     for (let batch = 0; batch < 16; batch++) {
         const before = sampleFree(readerSession, packet);
@@ -1218,7 +1219,7 @@ async function coarseDrainLights(arena, readerSession, packet, scheduling, fineF
         if (!before.ok ||
             before.free - COARSE_BATCH_LIGHTS * LIGHT_BYTES_ESTIMATE < floorBytes) {
             if (declined) {
-                note("0c: the budget leaves no batch above the fine floor, free=" +
+                note(label + ": the budget leaves no batch above the fine floor, free=" +
                     (before.ok ? hex(before.free) : "read-error") +
                     " floor=" + hex(floorBytes));
             }
@@ -1232,7 +1233,7 @@ async function coarseDrainLights(arena, readerSession, packet, scheduling, fineF
         const joined = Number(waitRawThread(launched.handle, 2000000000n, waitBuf)) >>> 0;
 
         if (joined !== 0) {
-            note("0c batch " + batch + ": the frame did not join, rc=" + hex(joined));
+            note(label + " batch " + batch + ": the frame did not join, rc=" + hex(joined));
             break;
         }
 
@@ -1248,7 +1249,7 @@ async function coarseDrainLights(arena, readerSession, packet, scheduling, fineF
                 entries.push({session: arena.session, object: reply.object});
                 opened++;
             } else if (logged < 3) {
-                note("0c slot " + index + " failed: result=0x" + reply.result.toString(16));
+                note(label + " slot " + index + " failed: result=0x" + reply.result.toString(16));
                 logged++;
             }
         }
@@ -1256,24 +1257,25 @@ async function coarseDrainLights(arena, readerSession, packet, scheduling, fineF
         const after = sampleFree(readerSession, packet);
         const delta = before.ok && after.ok ? before.free - after.free : null;
 
-        note("0c batch " + batch + ": opened=" + opened + "/" + COARSE_BATCH_LIGHTS +
+        note(label + " batch " + batch + ": opened=" + opened + "/" + COARSE_BATCH_LIGHTS +
             " free=" + (after.ok ? hex(after.free) : "read-error") +
             " delta=" + (delta === null ? "?" : hex(delta)));
 
         if (opened < COARSE_BATCH_LIGHTS) {
-            note("0c batch " + batch + ": a slot failed, the coarse phase stops here");
+            note(label + " batch " + batch + ": a slot failed, the coarse phase stops here");
             break;
         }
 
         if (delta !== null &&
             delta >= COARSE_BATCH_LIGHTS * LIGHT_BYTES_ESTIMATE + 0x4000) {
-            note("0c batch " + batch + ": pages charged inside the batch, the boundary is " +
+            note(label + " batch " + batch + ": pages charged inside the batch, the boundary is " +
                 "crossed, the fine phase takes the confirmation");
+            front = true;
             break;
         }
     }
 
-    return entries;
+    return {entries, front};
 }
 
 /*
@@ -3951,35 +3953,90 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step}) {
     last = filled;
 
     /*
-     * e1..eN. The victim window: one mini per attempt, the recycle at the front.
+     * ec. The coarse, the lake's drain. The first three EARLY boots measured the lake
+     * (ALLOC-53): 576 serial lights, every one served cached, zero pages -- the lake is
+     * deeper than any serial spoon, and whatever refills it keeps pace with 74 lights a
+     * second. The frames eat at the transport's rate instead, ~640 lights a second, and
+     * the batch front says the lake went dry inside that batch.
+     */
+    const coarseScheduling = borrowThreadScheduling();
+    let coarseFront = false;
+
+    if (coarseScheduling) {
+        const coarse = await coarseDrainLights(arena, readerSession, packet, coarseScheduling,
+                                               MIX_FINE_FLOOR_BYTES, "ec");
+
+        for (const light of coarse.entries) {
+            mixLights.push(light);
+        }
+
+        coarseFront = coarse.front;
+    } else {
+        note("ec: no scheduling, the coarse phase is skipped, the fine window faces the lake alone");
+    }
+
+    /*
+     * The front batch's release, the geometry's pivot. The batch that fronted carved the
+     * lake's edge: k fresh spans starting at P + 0x1000, the position the aim writes into,
+     * and their only holders are that batch's own lights (the coarse's stop guarantees a
+     * full batch, so the last COARSE_BATCH_LIGHTS entries are exactly it). Closing them
+     * kills the k spans, their pages return to the buddy's head as the freshest run, and
+     * the fine phase's first carving light takes that run's head back: the boundary's chunk
+     * 0 at P + 0x1000, the released run's first page -- the 6r/fill law one level smaller,
+     * the coarse's own spans instead of a groomed span arena. Without a front there is
+     * nothing to release and the fine phase simply reports what it faced; the front batch's
+     * cached lights return their chunks either way, and the settle below covers the return.
+     */
+    if (coarseFront) {
+        const released = mixLights.splice(mixLights.length - COARSE_BATCH_LIGHTS, COARSE_BATCH_LIGHTS);
+
+        for (const light of released) {
+            closeDomainObjectNow(light.session, light.object, packet);
+        }
+
+        note("ec release: the front batch's " + released.length +
+            " lights closed, its carved spans go back to the head");
+    }
+
+    /*
+     * e1..eN. The fine phase, serial: it eats the release's returned chunks plus the
+     * faucet's refill, and its first front is the released run's head -- the boundary
+     * whose chunk 0 the recycle hands to the victim. Every attempt pays the settle now:
+     * the first covers the coarse's dust and the release's returns, the retries cover the
+     * previous attempt's closes. A failed attempt's lights go back -- their chunks
+     * re-enter the lake, the slots stay bounded, and the next settle absorbs the return;
+     * a held attempt stays held through the wave, because the lake stays drained exactly
+     * as long as its eaters hold it.
      */
     let victim = null;
 
     for (let attempt = 1; attempt <= EARLY_VICTIM_ATTEMPTS && !victim; attempt++) {
-        if (attempt > 1) {
-            await waitMs(EARLY_WINDOW_SETTLE_MS);
-        }
+        await waitMs(EARLY_WINDOW_SETTLE_MS);
 
         const mini = saturateSpanClass(readerSession, packet, arena, "e" + attempt,
-                                       MIX_FINE_FLOOR_BYTES, EARLY_MINI_MAX_LIGHTS);
-
-        for (const light of mini.entries) {
-            mixLights.push(light);
-        }
+                                       MIX_FINE_FLOOR_BYTES, EARLY_FINE_MAX_LIGHTS);
 
         if (!mini.boundary) {
-            note("e" + attempt + " window: the mini spent " + mini.entries.length +
+            note("e" + attempt + " window: the fine phase spent " + mini.entries.length +
                 " lights without a front" +
-                (mini.entries.length === EARLY_MINI_MAX_LIGHTS ? ", the cap" : "") +
-                "; settle and re-mini");
+                (mini.entries.length === EARLY_FINE_MAX_LIGHTS ? ", the cap" : "") +
+                "; the lights go back, settle and re-mini");
+
+            for (const light of mini.entries) {
+                closeDomainObjectNow(light.session, light.object, packet);
+            }
+
             continue;
         }
-
-        mixLights.push(mini.anchor);
 
         const named = await nameVictim(readerSession, packet, arena, mini.boundary);
 
         if (named.ok && named.delta !== null && named.delta > 0 && named.delta < 0x2000) {
+            for (const light of mini.entries) {
+                mixLights.push(light);
+            }
+
+            mixLights.push(mini.anchor);
             victim = named.entry;
             note("e" + attempt + " VICTIM RECYCLED: the boundary's chunk 0 at P+0x1000 is hers");
             break;
@@ -3991,9 +4048,20 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step}) {
             closeDomainObjectNow(arena.session, named.entry.object, packet);
             note("e" + attempt + " window: the recycle read delta=" +
                 (named.delta === null ? "?" : signedHex(named.delta)) +
-                " (the slab went back, not a recycle); the victim closes, settle and re-mini");
+                " (the slab went back, not a recycle); the lights go back, settle and re-mini");
         } else {
-            note("e" + attempt + " window: the victim open failed; settle and re-mini");
+            note("e" + attempt + " window: the victim open failed; the lights go back, settle and re-mini");
+        }
+
+        for (const light of mini.entries) {
+            closeDomainObjectNow(light.session, light.object, packet);
+        }
+
+        /* The anchor's close kills the boundary's span (the boundary is already closed by
+         * the recycle), so its pages join the head and the next attempt re-carves the same
+         * run -- the geometry re-derives instead of drifting upward. */
+        if (mini.anchor) {
+            closeDomainObjectNow(mini.anchor.session, mini.anchor.object, packet);
         }
     }
 
@@ -4815,9 +4883,10 @@ async function runGroomingPipeline(readerSession, packet) {
             }
 
             const coarseScheduling = borrowThreadScheduling();
-            const coarseEntries = coarseScheduling ?
+            const coarse = coarseScheduling ?
                 await coarseDrainLights(arena, readerSession, packet, coarseScheduling,
-                                        MIX_FINE_FLOOR_BYTES) : [];
+                                        MIX_FINE_FLOOR_BYTES) : null;
+            const coarseEntries = coarse ? coarse.entries : [];
 
             for (const light of coarseEntries) {
                 mixLights.push(light);
