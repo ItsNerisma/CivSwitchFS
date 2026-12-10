@@ -2847,7 +2847,7 @@ const SWEEP_PARKING_RETRIES = 0;
  * fourteen of them. The f axis measured a quantity the late chain needed; this one does not.
  */
 const SWEEP_ATTEMPTS_PER_F = 1;
-const SWEEP_MAX_F = 3;
+const SWEEP_MAX_F = 0;
 /* Snapshots of the two completion bytes while the handlers come in. */
 /*
  * The trigger fires 200 us after the guard gate, on the worker's own sleep, so its request
