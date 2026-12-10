@@ -217,6 +217,30 @@ const EARLY_FINE_MAX_LIGHTS = 400;
  * (measured: the coin flip lost at ~40 chunks a second, log 162916) -- two extra holders
  * give the boundary's span three chances to survive its close. */
 const EARLY_ANCHOR_EXTRAS = 2;
+
+/*
+ * The manufactured gap and the extent pressure (PLACE-27), the fork's two steps in one. The gap
+ * is a burst of GAP_PAGES pages plus a fence: closing the burst parks its pages, and the fence
+ * refill takes the bottom one, so the run above it is GAP_PAGES pages with a live slab
+ * underneath that forbids coalescing downward. The pressure then eats every smaller extent, and
+ * its overshoot can shrink the gap by GAP_PAGES - 4 pages without moving the geometry: P is
+ * carved at the gap's free base and the victim's three-page slab right above it.
+ *
+ * The session budget is the binding one: one arena carries BULK_OBJECT_LIMIT objects, so 40
+ * pages is eleven arenas. The 13:40 drain froze the console at 27 arenas (ALLOC-65 measured 38
+ * on another boot, with no error code before the death), so SESSION_CEILING keeps the whole
+ * chain well under it: a refusal costs a run, crossing costs a console.
+ */
+const GAP_PAGES = 10;
+const GAP_EDGE = 33;
+const PRESSURE_PAGES = 40;
+const SESSION_CEILING = 20;
+
+/*
+ * Live fsp-srv sessions this run opened. The pool's ceiling is a crash, not an error code, so
+ * every bulk population checks the budget before it creates arenas.
+ */
+let liveSessions = 0;
 /*
  * EXP-POP-01: the window's lights on a disposable session. A failed pass's arena is torn
  * down whole, one close that destroys its domain table and every light on it, instead of N
@@ -602,6 +626,8 @@ export async function run() {
             note("FATAL: could not open the counter session.");
             return;
         }
+
+        liveSessions++;
 
         const packet = allocPage(PACKET_BYTES);
 
@@ -1946,7 +1972,7 @@ async function settleFree(readerSession, packet) {
  */
 async function settleBracket(readerSession, packet, operation) {
     const before = await settleFree(readerSession, packet);
-    const result = operation();
+    const result = await operation();
     const after = await settleFree(readerSession, packet);
     const bytes = before.ok && after.ok ? before.free - after.free : null;
 
@@ -1983,6 +2009,137 @@ function describeSettledBytes(bytes, expected) {
  * reservation is not the single full page the aim assumes. Anything else, or an unsettled
  * bracket, is a reading we do not interpret.
  */
+/*
+ * A class-2 population spread over as many arenas as its object count needs: a session refuses
+ * the 500th object, so BULK_OBJECT_LIMIT is the safe load per arena. The returned arenas are the
+ * caller's, and closing one is the whole release.
+ */
+async function openPopulation(packet, count, label) {
+    const arenas = [];
+    const batches = [];
+    let opened = 0;
+
+    while (opened < count) {
+        const batch = Math.min(BULK_OBJECT_LIMIT, count - opened);
+        const arena = createArena(packet);
+
+        if (!arena) {
+            return {ok: false, detail: label + ": arena " + arenas.length + " failed",
+                arenas, batches, count: opened};
+        }
+
+        arenas.push(arena);
+
+        const burst = openBurst(arena, packet, batch);
+
+        if (!burst.ok) {
+            return {ok: false, detail: label + ": " + burst.detail, arenas, batches, count: opened};
+        }
+
+        batches.push({arena, objects: burst.objects});
+        opened += batch;
+    }
+
+    return {ok: true, arenas, batches, count: opened};
+}
+
+function closePopulation(population) {
+    for (const arena of population) {
+        closeHandle(arena.session);
+        liveSessions--;
+    }
+}
+
+/*
+ * The gap and the pressure, in the fork's order (PLACE-27). Each step is a settled bracket, so
+ * the log carries what it actually cost:
+ *
+ *   gap burst    (GAP_PAGES * 128 + GAP_EDGE) * 0x20 -- every object is a chunk, so the amount
+ *                is chunk-level and a shortfall is chunks taken from holes already there
+ *   gap close    a settled delta of 0 would mean the pages parked instead of returning: the
+ *                deferred return only materialises them on a page demand
+ *   fence        33 chunks, and a page demand, which is what materialises the parked pages
+ *   pressure     40 pages of chunks, kept alive: the competitor count the best-fit rule sees
+ *
+ * The gap's burst arenas go back as soon as their objects are closed; only the fence and the
+ * pressure stay, and the caller owns every arena in `live`.
+ */
+async function buildGapAndPressure(readerSession, packet, step) {
+    const gapObjects = GAP_PAGES * PAGE_OBJECTS + GAP_EDGE;
+    const pressureObjects = PRESSURE_PAGES * PAGE_OBJECTS;
+    const arenasFor = count => Math.ceil(count / BULK_OBJECT_LIMIT);
+    const needed = arenasFor(gapObjects) + 1 + arenasFor(pressureObjects);
+    const live = [];
+
+    if (liveSessions + needed > SESSION_CEILING) {
+        return {ok: false, live,
+            detail: "the population needs " + needed + " sessions on top of " + liveSessions +
+                ", over the ceiling of " + SESSION_CEILING};
+    }
+
+    const burst = await settleBracket(readerSession, packet,
+                                      () => openPopulation(packet, gapObjects, "the gap burst"));
+
+    if (!burst.result.ok) {
+        return {ok: false, live: burst.result.arenas, detail: burst.result.detail};
+    }
+
+    await step("Holding the gap burst", settledSample(burst.after),
+               "objects=" + burst.result.count +
+               " settled=" + describeSettledBytes(burst.bytes, gapObjects * OBJECT_BYTES) +
+               " sessions=" + liveSessions);
+
+    const closed = await settleBracket(readerSession, packet, () => {
+        let released = 0;
+
+        for (const batch of burst.result.batches) {
+            released += closeChildren(batch.arena.session, batch.objects, packet);
+        }
+
+        return released;
+    });
+
+    await step("Closing the gap burst", settledSample(closed.after),
+               "closed=" + closed.result + "/" + burst.result.count +
+               " settled=" + (closed.bytes === null ? "unread" : hex(closed.bytes)) +
+               " sessions=" + liveSessions);
+
+    /* The burst's arenas are empty: closing them is one IPC each and gives the sessions back. */
+    closePopulation(burst.result.arenas);
+
+    const fence = await settleBracket(readerSession, packet,
+                                      () => openPopulation(packet, GAP_EDGE, "the gap fence"));
+
+    if (!fence.result.ok) {
+        return {ok: false, live, detail: fence.result.detail};
+    }
+
+    live.push(...fence.result.arenas);
+
+    await step("Fencing the gap", settledSample(fence.after),
+               "objects=" + fence.result.count +
+               " settled=" + describeSettledBytes(fence.bytes, GAP_EDGE * OBJECT_BYTES) +
+               " sessions=" + liveSessions);
+
+    const pressure = await settleBracket(readerSession, packet,
+                                         () => openPopulation(packet, pressureObjects, "the pressure"));
+
+    if (!pressure.result.ok) {
+        closePopulation(live);
+        return {ok: false, live: [], detail: pressure.result.detail};
+    }
+
+    live.push(...pressure.result.arenas);
+
+    await step("Holding the pressure", settledSample(pressure.after),
+               "pages=" + PRESSURE_PAGES +
+               " objects=" + pressure.result.count +
+               " settled=" + describeSettledBytes(pressure.bytes, pressureObjects * OBJECT_BYTES) +
+               " sessions=" + liveSessions + "/" + SESSION_CEILING);
+
+    return {ok: true, live, gapObjects, pressureObjects};
+}
+
 function describeSettledPage(bytes) {
     if (bytes === null) {
         return "unread";
@@ -2358,6 +2515,8 @@ function createArena(packet) {
     if (!session) {
         return null;
     }
+
+    liveSessions++;
 
     const root = openDomainRoot(session, packet);
 
@@ -5259,6 +5418,8 @@ async function runGroomingPipeline(readerSession, packet) {
     let pageBlock = null;
     let plan = null;
     let windowArenas = [];
+    /* The gap's fence and the pressure: every arena the population opened, closed with the rest. */
+    const population = [];
     const mixLights = [];
     const targets = [];
     const light = [];
@@ -5323,7 +5484,25 @@ async function runGroomingPipeline(readerSession, packet) {
                 }
             }
 
-            const early = await runEarlyVictimPlacement({readerSession, packet, arena, step, windowArenas});
+            /*
+             * The gap and the pressure, before the hold and before P: the pressure must eat the
+             * extents smaller than the gap while the heap is at its highest, and P must then be
+             * carved at the gap's free base (PLACE-27). A refusal here skips the wave the same
+             * way a failed placement does.
+             */
+            const built = await buildGapAndPressure(readerSession, packet, step);
+
+            if (!built.ok) {
+                note("PIPELINE: the gap and the pressure failed (" + built.detail + "), the wave is skipped");
+                earlyFailed = true;
+            } else {
+                population.push(...built.live);
+            }
+
+            const early = earlyFailed ? {ok: false, stage: "population", detail: "the population was refused",
+                synchronizer: null, single: null, children: null, victim: null, mixLights: [], hold: [],
+                fine: null, last}
+                : await runEarlyVictimPlacement({readerSession, packet, arena, step, windowArenas});
 
             synchronizer = early.synchronizer;
             single = early.single;
@@ -6091,6 +6270,7 @@ async function runGroomingPipeline(readerSession, packet) {
         }
 
         windowArenas.forEach(window => closeHandle(window.session));
+        population.forEach(item => closeHandle(item.session));
         closeHandle(arena.session);
         await waitMs(SETTLE_MS);
     } finally {
