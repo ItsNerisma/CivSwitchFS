@@ -14,6 +14,9 @@ import {StringDecoder} from "node:string_decoder";
 import {buildPayload, DEFAULT_ENTRY, normalizeRelayHost, normalizeRelayPort, ROOT} from "./bundle.mjs";
 
 const TIMEOUT_MS = 240_000;
+/* --wait-ready polls the loader's port; a console mid-reboot takes under a minute. */
+const WAIT_READY_POLL_MS = 300;
+const WAIT_READY_DEADLINE_MS = 900_000;
 
 function formatLogTimestamp(date = new Date()) {
     const pad = (value, width = 2) => String(value).padStart(width, "0");
@@ -62,6 +65,67 @@ function createTimestampedLogFile() {
             }
         }
     }
+}
+
+function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/*
+ * True when something accepts the connection, false on refusal. A refused connect never
+ * reaches the loader, so polling costs nothing and writes nothing.
+ */
+function loaderAccepts(host, port) {
+    return new Promise(resolve => {
+        const socket = net.createConnection({host, port});
+
+        socket.on("connect", () => {
+            socket.destroy();
+            resolve(true);
+        });
+        socket.on("error", () => resolve(false));
+        socket.on("close", () => resolve(false));
+    });
+}
+
+/*
+ * --wait-ready: hold the built payload until the console's loader answers, then let the caller
+ * send. The loader's port is the signal, not ping -- the console is on the network long before
+ * the game reaches the menu, and the payload cannot be delivered before the loader listens. A
+ * loader that already answers is sent at once: that is "ready", and the line says so rather
+ * than leaving it to guesswork.
+ */
+async function waitForLoader(host, port, logFileDescriptor) {
+    const write = text => {
+        if (logFileDescriptor === null) {
+            process.stdout.write(text);
+            return;
+        }
+
+        writeFileFully(logFileDescriptor, text);
+    };
+    const say = text => write(formatLogTimestamp() + text + "\n");
+    const deadline = Date.now() + WAIT_READY_DEADLINE_MS;
+
+    if (await loaderAccepts(host, port)) {
+        say("-- the loader already answers, sending now --");
+        return true;
+    }
+
+    say("-- waiting for the loader on " + host + ":" + port + " (up to " +
+        (WAIT_READY_DEADLINE_MS / 1000) + " s) --");
+
+    while (Date.now() < deadline) {
+        await sleep(WAIT_READY_POLL_MS);
+
+        if (await loaderAccepts(host, port)) {
+            say("-- the loader answers, sending --");
+            return true;
+        }
+    }
+
+    say("-- deadline reached with no loader, nothing was sent --");
+    return false;
 }
 
 function send(host, port, code, logFileDescriptor = null) {
@@ -149,13 +213,14 @@ function send(host, port, code, logFileDescriptor = null) {
 }
 
 function usage() {
-    return "Usage: npm run send -- [--save-logs] [--relay <pc-ip>] [--relay-port <port>] [--entry <file>] <console-ip> [port] [entry]";
+    return "Usage: npm run send -- [--save-logs] [--wait-ready] [--relay <pc-ip>] [--relay-port <port>] [--entry <file>] <console-ip> [port] [entry]";
 }
 
 function parseArgs(args) {
     let entry = DEFAULT_ENTRY;
     let entryOptionProvided = false;
     let saveLogs = false;
+    let waitReady = false;
     let relayHost = "";
     let relayPort = 0;
     const positional = [];
@@ -165,6 +230,11 @@ function parseArgs(args) {
 
         if (arg === "--save-logs") {
             saveLogs = true;
+            continue;
+        }
+
+        if (arg === "--wait-ready") {
+            waitReady = true;
             continue;
         }
 
@@ -251,7 +321,7 @@ function parseArgs(args) {
         entry = path.resolve(positionalEntry);
     }
 
-    return {entry, host, port, saveLogs, relayHost, relayPort};
+    return {entry, host, port, saveLogs, waitReady, relayHost, relayPort};
 }
 
 let options;
@@ -263,7 +333,7 @@ try {
     process.exit(1);
 }
 
-const {entry, host, port, saveLogs, relayHost, relayPort} = options;
+const {entry, host, port, saveLogs, waitReady, relayHost, relayPort} = options;
 const built = await buildPayload({entry, forceVerbose: saveLogs || relayHost !== "",
     relayHost: relayHost, relayPort: relayPort});
 console.log(`-- sending ${path.relative(ROOT, entry)} to ${host}:${port} ` +
@@ -289,9 +359,16 @@ if (saveLogs) {
 }
 
 let logsWritten = true;
+const ready = waitReady ? await waitForLoader(host, port, logFile?.fileDescriptor ?? null) : true;
+
 try {
-    logsWritten = await send(host, port, built.payload,
-                             logFile?.fileDescriptor ?? null);
+    if (!ready) {
+        process.exitCode = 1;
+        logsWritten = false;
+    } else {
+        logsWritten = await send(host, port, built.payload,
+                                 logFile?.fileDescriptor ?? null);
+    }
 } finally {
     if (logFile) {
         closeSync(logFile.fileDescriptor);

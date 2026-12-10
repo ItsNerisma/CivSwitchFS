@@ -28,6 +28,8 @@
     "example:probe-solver:logs": "node tools/send.mjs --save-logs --entry examples/probe-solver.mjs",
     "example:victime-tot": "node tools/send.mjs --entry examples/probe-victime-tot.mjs",
     "example:victime-tot:logs": "node tools/send.mjs --save-logs --entry examples/probe-victime-tot.mjs",
+    "example:storm": "node tools/send.mjs --entry examples/probe-storm.mjs",
+    "example:storm:logs": "node tools/send.mjs --save-logs --entry examples/probe-storm.mjs",
     "lint": "node tools/lint-globals.mjs --check && oxlint --deny-warnings && node tools/lint-predicates.mjs",
     "lint:fix": "oxlint --fix && npm run format",
     "lint:globals": "node tools/lint-globals.mjs",
