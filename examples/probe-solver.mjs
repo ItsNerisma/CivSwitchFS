@@ -622,11 +622,11 @@ const DOMAIN_BOX = 0x20;
 const DOMAIN_RESULT = 0x28;
 const DOMAIN_OBJECT = 0x30;
 /*
- * The boot settle, before anything reads the heap: one second lets the game finish the work it
- * already had in flight, so the early opens land on a quiet heap instead of racing it. Set to 0
- * for a probe launched right after another one, where that work is already done.
+ * The boot settle, before anything reads the heap. It is off: a probe launched right after
+ * another one already finds the work done, and the measured runs read the same either way.
+ * Raise it to 1000 to let a fresh boot finish the work it has in flight before the first read.
  */
-const START_DELAY_MS = 1000;
+const START_DELAY_MS = 0;
 
 export async function run() {
     /* The visual patch, the same line the main payload runs: one styled log surface on the
