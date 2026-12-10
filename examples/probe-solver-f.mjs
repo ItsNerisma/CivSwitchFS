@@ -114,8 +114,9 @@ export function decideSweepAction({readback, parkedCount, expectedParked, retrie
  *            ours would sit at the head of the one-page list, and the guards would take it.
  *   clones   the guards' clones cost chunks, not a page. A clone that carves a page takes the
  *            head before the renames do.
- *   dose     the guards' window paid a page plus four chunks. Four chunks alone mean the
- *            class-42 slabs had free chunks and no page was carved.
+ *   dose     the guards' window paid a page: the class-42 slab carved fresh. The four chunks
+ *            are the parking premise's job, because the decisive read can land between the
+ *            two guards' allocations.
  *   parking  both handlers were still in the service when the trigger fired. A handler that
  *            returned released its chunks, and the dose then cannot frame the page.
  *
@@ -131,13 +132,16 @@ export const ADJACENCY_RELEASE_CEILING = 0x1100;
 export const ADJACENCY_CHURN_CEILING = 0x800;
 export const ADJACENCY_CLONE_CEILING = 0x800;
 /*
- * The dose the proof accepts is the window's *whole* frame: one page plus the guards' four
- * chunks (0x1CC0), within the 0x40..0xB0 the request's own transients leave behind. It is
- * tighter than the wave's own gate on purpose: that one must not refuse a sound window, this
- * one must not call a broken window proven. A charge near 0x1610 means a page and two chunks,
- * so one guard's chunks were allocated before the reset and the frame is not the four chunks.
+ * The dose premise certifies the PAGE, not the frame: the charge must carry a page carve and
+ * nothing beyond a page plus the guards' four chunks. The chunk count in the charge is not a
+ * premise, because the decisive read can land between the two guards' allocations: the
+ * 14:57:07 crossing read 0x1610 (a page and two chunks) while both handlers were parked, so
+ * the second guard's chunks simply fell after the read. The four chunks are certified by the
+ * parking snapshot instead: a handler whose completion byte is still clear had not returned,
+ * so its two chunks were alive when the trigger took its fifth. Four chunks alone (0xCC0) mean
+ * no page was carved in the window, and the guards were served by a partial slab.
  */
-export const ADJACENCY_DOSE_FLOOR = 0x1C00;
+export const ADJACENCY_DOSE_FLOOR = 0xF00;
 export const ADJACENCY_DOSE_CEILING = 0x1D00;
 
 function isReadable(value) {

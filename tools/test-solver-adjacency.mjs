@@ -25,8 +25,8 @@ assert.equal(ADJACENCY_RELEASE_FLOOR, 0xD00, "the apply gate's own floor is the 
 assert.equal(ADJACENCY_RELEASE_CEILING, 0x1100, "more than a page is not one page");
 assert.equal(ADJACENCY_CHURN_CEILING, 0x800, "half a page of traffic is not a page free");
 assert.equal(ADJACENCY_CLONE_CEILING, 0x800, "the clones may cost chunks, never a page");
-assert.equal(ADJACENCY_DOSE_FLOOR, 0x1C00, "the proof wants the page and the four chunks together");
-assert.equal(ADJACENCY_DOSE_CEILING, 0x1D00, "beyond a page and five chunks the frame is not ours");
+assert.equal(ADJACENCY_DOSE_FLOOR, 0xF00, "the proof wants a page, the chunks are the parking's");
+assert.equal(ADJACENCY_DOSE_CEILING, 0x1D00, "beyond a page and four chunks the frame is not ours");
 
 function judge(overrides = {}) {
     return judgeAdjacency({
@@ -83,12 +83,16 @@ assert.deepEqual(judge({cloneBytes: null}), {verdict: "unread", premise: "clones
 
 assert.deepEqual(judge({charges: [0xCC0]}), {verdict: "refused", premise: "dose"},
                  "four chunks alone mean a partial slab served the guards, not a page");
-assert.deepEqual(judge({charges: [0x1610]}), {verdict: "refused", premise: "dose"},
-                 "a page and two chunks is one guard's frame, not the four chunks");
-assert.deepEqual(judge({charges: [0x1C00]}), {verdict: "proven", premise: null},
-                 "the tight floor still admits the widest transient");
+assert.deepEqual(judge({charges: [0x1610]}), {verdict: "proven", premise: null},
+                 "a page and two chunks is a page: the 14:57:07 reading, both handlers parked");
+assert.deepEqual(judge({charges: [0xF00]}), {verdict: "proven", premise: null},
+                 "the floor still admits a page minus the request's transients");
+assert.deepEqual(judge({charges: [0xEF0]}), {verdict: "refused", premise: "dose"},
+                 "below the floor the window paid chunks, not a page");
 assert.deepEqual(judge({charges: [0x1D00]}), {verdict: "proven", premise: null},
-                 "the tight ceiling still admits a page and four chunks");
+                 "the ceiling still admits a page and four chunks");
+assert.deepEqual(judge({charges: [0x1D10]}), {verdict: "refused", premise: "dose"},
+                 "a page and five chunks is the trigger's scratch inside the window");
 assert.deepEqual(judge({charges: [null, 0x1C80]}), {verdict: "proven", premise: null},
                  "one readable sample in band is enough");
 assert.deepEqual(judge({charges: [0x1CC0, 0xF00]}), {verdict: "proven", premise: null},
