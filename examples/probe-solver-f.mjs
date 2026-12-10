@@ -205,3 +205,69 @@ export function judgeAdjacency({releaseBytes, churnBytes, cloneBytes, charges,
 
     return {verdict: "proven", premise: null};
 }
+
+/* ----- Synchronizer invariant ----- */
+
+/*
+ * The burst that builds page P opens PAGE_OBJECTS class-2 objects, keeps one (the permanent)
+ * and retires the other 127; the 127 children then fill the page. The kept chunk is what stops
+ * P's slab dissolving at the retire: a class-2 slab with no live chunk hands its page back, and
+ * the fill would carve whichever one-page block sits at the head, not P.
+ *
+ * The allocator serves the partial slab's free slots before it carves a fresh page, so the
+ * permanent only stays in P when its index is at least the number of holes that slab still
+ * held. That count is unreadable over IPC and spans 0..PAGE_OBJECTS-1, so only the page's last
+ * slot holds for every state. Index 127 is the fork's TARGET_ADJACENT anchor for the same
+ * reason; index 64 silently leaves the page as soon as the partial slab has 65 holes.
+ */
+export const SYNCHRONIZER_PAGE_OBJECTS = 128;
+export const SYNCHRONIZER_PERMANENT_INDEX = SYNCHRONIZER_PAGE_OBJECTS - 1;
+
+/**
+ * Where a burst's permanent chunk lands, for a given prior-hole count.
+ *
+ * The partial slab's `priorHoles` free slots are served first, then fresh pages in slot order,
+ * so burst index `permanentIndex` lands at offset `permanentIndex - priorHoles` in the first
+ * fresh page. The interesting answer is `inFirstFreshPage`: when it is true the permanent
+ * keeps P alive across the retire whatever the state was, and the fill puts the page back
+ * together exactly.
+ *
+ * @param {{objects?: number, pageObjects?: number, permanentIndex?: number,
+ *     priorHoles?: number}} burst Burst shape and the state it runs in.
+ * @returns {{ok: true, page: "partial" | "fresh", pageIndex: number, slot: number,
+ *     firstFresh: number, lastFresh: number, inFirstFreshPage: boolean} |
+ *     {ok: false, error: string}}
+ */
+export function locateSynchronizerPermanent({objects = SYNCHRONIZER_PAGE_OBJECTS,
+    pageObjects = SYNCHRONIZER_PAGE_OBJECTS, permanentIndex = SYNCHRONIZER_PERMANENT_INDEX,
+    priorHoles = 0} = {}) {
+    if (!Number.isInteger(pageObjects) || pageObjects < 2) {
+        return {ok: false, error: "pageObjects must be at least 2"};
+    }
+
+    if (!Number.isInteger(objects) || objects < 1 || objects > pageObjects * 64) {
+        return {ok: false, error: "objects must be a positive burst size"};
+    }
+
+    if (!Number.isInteger(permanentIndex) || permanentIndex < 0 || permanentIndex >= objects) {
+        return {ok: false, error: "permanentIndex must be a slot of the burst"};
+    }
+
+    if (!Number.isInteger(priorHoles) || priorHoles < 0 || priorHoles >= pageObjects) {
+        return {ok: false, error: "priorHoles must be 0..pageObjects-1"};
+    }
+
+    const firstFresh = priorHoles;
+    const lastFresh = firstFresh + pageObjects - 1;
+
+    if (permanentIndex < firstFresh) {
+        return {ok: true, page: "partial", pageIndex: -1, slot: null,
+            firstFresh, lastFresh, inFirstFreshPage: false};
+    }
+
+    const offset = permanentIndex - firstFresh;
+
+    return {ok: true, page: "fresh", pageIndex: Math.floor(offset / pageObjects),
+        slot: offset % pageObjects, firstFresh, lastFresh,
+        inFirstFreshPage: offset < pageObjects};
+}

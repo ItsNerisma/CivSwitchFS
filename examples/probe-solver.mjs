@@ -34,8 +34,8 @@
 
 import coreRuntime from "../src/core/runtime.mjs";
 import {nulWrites} from "../src/core/helpers/wave.mjs";
-import {decideSweepAction, DRAIN_MAX_F, judgeAdjacency, planDrainComposition}
-    from "./probe-solver-f.mjs";
+import {decideSweepAction, DRAIN_MAX_F, judgeAdjacency, planDrainComposition,
+    SYNCHRONIZER_PERMANENT_INDEX} from "./probe-solver-f.mjs";
 /*
  * `log` comes from the live global lookup on purpose: the visuals patch reassigns
  * `globalThis.log` at run time, and a destructured import from the core API map would hold
@@ -252,11 +252,13 @@ const ORDER = {
      */
     synchronizerObjects: 0,
     /*
-     * Inside the burst's first page, not the fork's index 255. Page 1 of the burst is P; every
-     * page the retire gives back is then above it, so the free block the span is carved from
-     * starts at P + 0x1000 and nothing is free below it for a best-fit allocator to prefer.
+     * The page's last slot, which is the only index that keeps the permanent in the first fresh
+     * page for every entry state. The allocator serves the partial slab's free slots before it
+     * carves a page, so the permanent leaves P as soon as its index is below the hole count;
+     * that count is unreadable over IPC and ranges 0..127, so a mid-page index is sound only
+     * for the shallower half of the states (PLACE-25, tools/test-solver-synchronizer.mjs).
      */
-    synchronizerPermanent: 64,
+    synchronizerPermanent: SYNCHRONIZER_PERMANENT_INDEX,
     synchronizerFill: 127,
     targets: 15
 };
@@ -5447,14 +5449,14 @@ async function runGroomingPipeline(readerSession, packet) {
              * condition for the span to sit where the aim expects it.
              */
             /*
-             * Page P. The synchronizer opens 255 objects, keeps the one at index 127 and retires
-             * its neighbours, so the permanent object sits in the first fresh page whatever the
+             * Page P. The synchronizer opens one page of objects, keeps the slot at index 127 and
+             * retires its neighbours, so the permanent sits in the first fresh page whatever the
              * prior-hole phase was.
              */
             /*
-             * P plus the span's pages, in one burst. The permanent keeps index 255 inside the first
-             * page; everything else is retired, which leaves P full once the children arrive and the
-             * span's pages free directly above it.
+             * P's page opens on the arena, the span's pages on a session of their own. The permanent
+             * holds the first page; everything else on the arena retires, which leaves P full once the
+             * children arrive, and the span's pages stay held until their release above it.
              */
             const synchronizerObjects = PAGE_OBJECTS * (1 + plan.spanPages);
 
