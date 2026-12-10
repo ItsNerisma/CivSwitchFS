@@ -26,6 +26,10 @@ export function installLoaderLogPatch() {
         return;
     }
 
+    /* What the patch displaces: the loader's own log function, captured before the overlay
+     * takes over the display. Chained below on every line. */
+    const previousLog = globalThis.log;
+
     const document = globalThis.document;
     let output = null;
     let compact = false;
@@ -76,6 +80,22 @@ export function installLoaderLogPatch() {
         }
 
         forwardPersistedLog(message);
+
+        /*
+         * Chain the original: it owns the TCP echo that --save-logs collects on the PC and
+         * the relay wrap when one is armed, so this patch is a tap, never a replacement -- a
+         * line that stops here would vanish from the PC-side record. The overlay stays the
+         * only visible surface: ensureOutput detaches the original's own <pre>, so its
+         * display side effect disappears and only its echo survives.
+         */
+        if (typeof previousLog === "function") {
+            const pending = previousLog.apply(this, args);
+
+            if (pending && typeof pending.catch === "function") {
+                pending.catch(() => {});
+            }
+        }
+
         return waitForDisplayFrame(hostWindow);
     };
 
@@ -97,7 +117,30 @@ function forwardPersistedLog(message) {
     } catch {}
 }
 
+/*
+ * One rendered frame before the caller continues -- a bare rAF await, which is the normal
+ * idiom, except that the host does not always paint: the chat loader's frame pump can be
+ * idle while a payload runs, and there a bare await never returns (measured 2026-12-10: two
+ * runs froze on their first awaited line). The frame loop is therefore learned once, on the
+ * first line that waits, and remembered for the rest of the run:
+ *
+ *   the frame arrives  -> "alive": every later line awaits nothing but its frame, no bound
+ *   the bound expires  -> "dead": every later line resolves at once, no wait at all
+ *
+ * Paying the bound on every line would be the wrong trade: a host that never paints cannot
+ * be made to paint by waiting, and the line already sits in the DOM for whatever frame the
+ * game eventually presents. So the run pays at most FRAME_WAIT_BOUND_MS once, and the plain
+ * rAF await -- the behaviour the pipeline is written against -- is preserved everywhere the
+ * frames are real.
+ */
+const FRAME_WAIT_BOUND_MS = 500;
+let frameLoop = "unknown";
+
 function waitForDisplayFrame(hostWindow) {
+    if (frameLoop === "dead") {
+        return Promise.resolve();
+    }
+
     let requestFrame = hostWindow.requestAnimationFrame;
     let frameWindow = hostWindow;
 
@@ -110,7 +153,32 @@ function waitForDisplayFrame(hostWindow) {
         return Promise.resolve();
     }
 
-    return new Promise(resolve => requestFrame.call(frameWindow, resolve));
+    if (frameLoop === "alive" || typeof globalThis.setTimeout !== "function") {
+        return new Promise(resolve => requestFrame.call(frameWindow, resolve));
+    }
+
+    return new Promise(resolve => {
+        let settled = false;
+
+        const settle = outcome => {
+            if (settled) {
+                return;
+            }
+
+            settled = true;
+            frameLoop = outcome;
+            globalThis.clearTimeout(timer);
+            resolve();
+        };
+
+        const timer = globalThis.setTimeout(() => settle("dead"), FRAME_WAIT_BOUND_MS);
+
+        try {
+            requestFrame.call(frameWindow, () => settle("alive"));
+        } catch {
+            settle("dead");
+        }
+    });
 }
 
 function formatTimestamp(date) {
