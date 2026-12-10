@@ -622,11 +622,11 @@ const DOMAIN_BOX = 0x20;
 const DOMAIN_RESULT = 0x28;
 const DOMAIN_OBJECT = 0x30;
 /*
- * The boot settle, before anything reads the heap: 100 ms lets the first frame after the
- * loader's answer pass before the first read, without paying the second the earlier value
- * cost. Raise it to 1000 on a boot whose first read lands mid-frame.
+ * The boot settle, before anything reads the heap: 500 ms lets the first frames after the
+ * loader's answer pass before the first read. Raise it to 1000 on a boot whose first read
+ * still lands mid-frame.
  */
-const START_DELAY_MS = 100;
+const START_DELAY_MS = 500;
 
 export async function run() {
     /* The visual patch, the same line the main payload runs: one styled log surface on the
