@@ -3003,7 +3003,7 @@ const GATE_GUARD_LAUNCHED_BASE = 0x5c0;
  * from P, and that split is the c the aim depends on. One gate cannot be read between.
  */
 const GATE_GUARD_RELEASE_BASE = 0x640;
-const GUARD_SAMPLE_SETTLE_NS = 300000n;
+const GUARD_SAMPLE_SETTLE_NS = 500000n;
 /*
  * The payload raises this once those four bytes read 1, and the trigger waits on it. The trigger
  * cannot wait on the guard bytes themselves: F_WaitForAddress is an event wait, it returns when
