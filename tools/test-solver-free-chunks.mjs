@@ -81,9 +81,9 @@ assert.deepEqual(decideSweepAction({readback: "aliased", parkedCount: 0,
 
 assert.deepEqual(decideSweepAction({readback: "original", parkedCount: 5,
     expectedParked: 5, retriesLeft: 0}), {
-    action: "descend",
-    reason: "every expected handler parked; f is too high"
-}, "a clean miss with every handler parked descends");
+    action: "advance",
+    reason: "every expected handler parked; the free list outlasted the drainers"
+}, "a clean miss with every handler parked advances the walk");
 
 assert.deepEqual(decideSweepAction({readback: "original", parkedCount: 4,
     expectedParked: 5, retriesLeft: 1}), {
@@ -93,9 +93,9 @@ assert.deepEqual(decideSweepAction({readback: "original", parkedCount: 4,
 
 assert.deepEqual(decideSweepAction({readback: "original", parkedCount: 4,
     expectedParked: 5, retriesLeft: 0}), {
-    action: "descend",
+    action: "advance",
     reason: "parking came short and no retry is budgeted"
-}, "the first build descends instead of retrying");
+}, "the first build advances instead of retrying");
 
 assert.equal(decideSweepAction({readback: "changed", parkedCount: 5,
     expectedParked: 5, retriesLeft: 1}).action, "abort",

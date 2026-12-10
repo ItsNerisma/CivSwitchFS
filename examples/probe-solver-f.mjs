@@ -5,8 +5,11 @@
  * class-42 slab, so d = 0x1000 - 4 * 0x330 = 0x340. The free list holds f chunks before the
  * wave, and the guards are served from them instead of carving P. f cannot be read over IPC
  * (ALLOC-15: c5 cannot see slab carves; no command exposes the slab list), so the wave adds
- * "drainer" renames whose chunks absorb the free list, then walks f down from the safe maximum
- * until the readback aliases.
+ * "drainer" renames whose chunks absorb the free list, then walks f UP from 0: f = 0 is the
+ * only value whose geometry the aim assumes (WAVE-23), and a miss at f = 0 means the free
+ * list outlasted the drainers, so the next attempt absorbs one chunk more. Starting at the
+ * maximum walked the other way, and it gave the one attempt that owns the released page P to
+ * the least likely f.
  *
  * This module is pure arithmetic: no runtime binding, so the host test can replay every f
  * without a console.
@@ -66,14 +69,14 @@ export function planDrainComposition(f) {
  * Decide what one sweep attempt proved, and whether the walk continues.
  *
  * The readback is the only verdict: an alias means the header reached the target array. A
- * clean miss with every expected handler parked means the free list held fewer chunks than
- * this f assumed, so the next attempt drains less. A miss with handlers still missing means
- * the parking itself failed; there is budget for one more try at the same f when the caller
- * leaves a retry.
+ * clean miss with every expected handler parked means the free list was longer than this f
+ * absorbed, so the next attempt drains one chunk more. A miss with handlers still missing
+ * means the parking itself failed; there is budget for one more try at the same f when the
+ * caller leaves a retry.
  *
  * @param {{readback: string, parkedCount: number, expectedParked: number,
  *     retriesLeft: number}} result Attempt witness.
- * @returns {{action: "success" | "descend" | "retry" | "abort", reason: string}}
+ * @returns {{action: "success" | "advance" | "retry" | "abort", reason: string}}
  */
 export function decideSweepAction({readback, parkedCount, expectedParked, retriesLeft}) {
     if (readback === "aliased") {
@@ -85,12 +88,12 @@ export function decideSweepAction({readback, parkedCount, expectedParked, retrie
     }
 
     if (parkedCount >= expectedParked) {
-        return {action: "descend", reason: "every expected handler parked; f is too high"};
+        return {action: "advance", reason: "every expected handler parked; the free list outlasted the drainers"};
     }
 
     if (retriesLeft > 0) {
         return {action: "retry", reason: "parking came short of the expected handlers"};
     }
 
-    return {action: "descend", reason: "parking came short and no retry is budgeted"};
+    return {action: "advance", reason: "parking came short and no retry is budgeted"};
 }
