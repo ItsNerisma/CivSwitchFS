@@ -275,3 +275,59 @@ export function locateSynchronizerPermanent({objects = SYNCHRONIZER_PAGE_OBJECTS
         slot: offset % pageObjects, firstFresh, lastFresh,
         inFirstFreshPage: offset < pageObjects};
 }
+
+/* ----- Settled level ----- */
+
+/*
+ * cmd 1009 returns the minimum free since the previous read, not a level: a single sample is
+ * the deepest point of the interval before it. Two consecutive identical samples are the only
+ * reading that is the level itself, because an interval with no dip has its minimum at its
+ * end. So every bracket that claims a delta settles both ends first, exactly as the fork's
+ * settledMemory does, and stops short of refusing anything: on a live host the counter may
+ * never be quiet, and an unsettled bracket is a premise we cannot read, not an invalid boot.
+ */
+export const SETTLE_MAX_POLLS = 10;
+export const SETTLE_POLL_MS = 20;
+
+/**
+ * The first level two consecutive samples agree on.
+ *
+ * @param {number[]} readings Samples in the order they were taken, oldest first.
+ * @param {{maxPolls?: number}} options Poll budget; a pair found past it does not count.
+ * @returns {{ok: true, free: number, polls: number, moved: number} |
+ *     {ok: false, reason: string, polls: number, moved: number}}
+ * `polls` counts the samples used, `moved` the transitions seen before the pair: a churn
+ * metric that needs no extra instrumentation.
+ */
+export function settledLevel(readings, {maxPolls = SETTLE_MAX_POLLS} = {}) {
+    const series = readings || [];
+    let previous = null;
+    let used = 0;
+    let moved = 0;
+
+    for (let index = 0; index < series.length && used < maxPolls; index++) {
+        const value = series[index];
+
+        if (typeof value !== "number" || !Number.isFinite(value)) {
+            continue;
+        }
+
+        used++;
+
+        if (previous !== null && value === previous) {
+            return {ok: true, free: value, polls: index + 1, moved};
+        }
+
+        if (previous !== null) {
+            moved++;
+        }
+
+        previous = value;
+    }
+
+    if (used < 2) {
+        return {ok: false, reason: "too-few-samples", polls: used, moved};
+    }
+
+    return {ok: false, reason: "unsettled", polls: used, moved};
+}

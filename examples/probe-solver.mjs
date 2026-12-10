@@ -34,8 +34,8 @@
 
 import coreRuntime from "../src/core/runtime.mjs";
 import {nulWrites} from "../src/core/helpers/wave.mjs";
-import {decideSweepAction, DRAIN_MAX_F, judgeAdjacency, planDrainComposition,
-    SYNCHRONIZER_PERMANENT_INDEX} from "./probe-solver-f.mjs";
+import {decideSweepAction, DRAIN_MAX_F, judgeAdjacency, planDrainComposition, settledLevel,
+    SETTLE_MAX_POLLS, SETTLE_POLL_MS, SYNCHRONIZER_PERMANENT_INDEX} from "./probe-solver-f.mjs";
 /*
  * `log` comes from the live global lookup on purpose: the visuals patch reassigns
  * `globalThis.log` at run time, and a destructured import from the core API map would hold
@@ -1904,6 +1904,101 @@ function parseCounterReply(packet) {
  * One cmd 1009 request per sample. The command clears its report counters, so issuing it
  * twice would throw away the low-water interval being measured.
  */
+/*
+ * The settled free level: poll until two consecutive samples agree, bounded, and never refuse.
+ *
+ * cmd 1009 answers with the minimum free since the previous read, so one sample is the deepest
+ * point of the interval before it and a `before/after` pair mixes two intervals' minima. Two
+ * identical samples are the only reading that is the level itself. The fork settles and then
+ * rejects a heap that moves; we settle and only refuse to read: an unsettled bracket reports
+ * `unread`, because a live host may never calm and a quiet counter is a property of the run,
+ * not a licence to demand a canonical entry.
+ */
+async function settleFree(readerSession, packet) {
+    const readings = [];
+
+    for (let poll = 0; poll < SETTLE_MAX_POLLS; poll++) {
+        if (poll > 0) {
+            await waitMs(SETTLE_POLL_MS);
+        }
+
+        const sample = sampleFree(readerSession, packet);
+
+        if (!sample.ok) {
+            return {ok: false, reason: "read", detail: sample.detail, readings, polls: poll + 1};
+        }
+
+        readings.push(sample.free);
+
+        const settled = settledLevel(readings);
+
+        if (settled.ok) {
+            return {...settled, readings};
+        }
+    }
+
+    return {ok: false, reason: "unsettled", readings, polls: readings.length};
+}
+
+/*
+ * One settled bracket around an operation. The operation itself runs between the two levels,
+ * so its cost is the only thing the pair can see.
+ */
+async function settleBracket(readerSession, packet, operation) {
+    const before = await settleFree(readerSession, packet);
+    const result = operation();
+    const after = await settleFree(readerSession, packet);
+    const bytes = before.ok && after.ok ? before.free - after.free : null;
+
+    return {before, after, result, bytes};
+}
+
+function describeSettle(settled) {
+    if (settled.ok) {
+        return "polls=" + settled.polls + " moved=" + settled.moved;
+    }
+
+    return settled.reason + " polls=" + settled.polls;
+}
+
+function settledSample(settled) {
+    if (settled.ok) {
+        return {ok: true, free: settled.free};
+    }
+
+    return failure("settle", settled.reason);
+}
+
+function describeSettledBytes(bytes, expected) {
+    if (bytes === null) {
+        return "unread";
+    }
+
+    return hex(bytes) + (bytes === expected ? " exact" : " expected=" + hex(expected) + " MISMATCH");
+}
+
+/*
+ * The pin's page claim, now that the bracket settles. A settled 0x1000 is a page carved for the
+ * 128 anchors. 0xfe0 is 127 slots of a slab that already had a page's worth free, so the
+ * reservation is not the single full page the aim assumes. Anything else, or an unsettled
+ * bracket, is a reading we do not interpret.
+ */
+function describeSettledPage(bytes) {
+    if (bytes === null) {
+        return "unread";
+    }
+
+    if (bytes === EXPECTED_PAGE_BYTES) {
+        return hex(bytes) + " page";
+    }
+
+    if (bytes === (PAGE_OBJECTS - 1) * OBJECT_BYTES) {
+        return hex(bytes) + " chunks";
+    }
+
+    return hex(bytes) + " odd";
+}
+
 function sampleFree(session, packet) {
     prepPacket(packet, 4, 8, [[16, CMIF_MAGIC], [24, MEMORY_REPORT_CMD]]);
 
@@ -3621,6 +3716,12 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
      * becomes the fifth chunk of a page. With the fill after the kick the run died there, so
      * it keeps the order that already produced the page-plus-four-chunks dose once.
      */
+    /*
+     * The release's readings stay single samples on purpose. A settle between the kick and the
+     * guards would sit inside the wave's own window, and two polls of 20 ms are a couple of the
+     * faucet's chunks on the head the release exists to own. The bracket is banded instead
+     * (0xD00..0x1100 around one page), and the adjacency verdict reads it as such.
+     */
     const beforeRelease = sampleFree(readerSession, packet);
 
     /*
@@ -4521,8 +4622,14 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step, wind
                " keep=" + hex(holdKeepBytes));
     last = held.held;
 
-    /* 5e. The apparatus page P, at the head of what the hold left. */
-    synchronizer = openBurst(arena, packet, PAGE_OBJECTS);
+    /*
+     * 5e. The apparatus page P, at the head of what the hold left. The bracket settles, so the
+     * delta is the carve's own: one page, 0x1000. A chunk-sized reading would mean the head
+     * still had a page's worth of free slots and P never left the slab it was in.
+     */
+    const carved = await settleBracket(readerSession, packet,
+                                       () => openBurst(arena, packet, PAGE_OBJECTS));
+    synchronizer = carved.result;
 
     if (!synchronizer.ok) {
         return {ok: false, stage: "synchronizer", detail: synchronizer.detail,
@@ -4530,41 +4637,68 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step, wind
             victim: null, mixLights, hold: [], fine: null, last};
     }
 
-    const apparatusHeld = sampleFree(readerSession, packet);
+    const apparatusHeld = settledSample(carved.after);
 
-    await step("Carving page P", apparatusHeld, "objects=" + synchronizer.objects.length);
+    await step("Carving page P", apparatusHeld, "objects=" + synchronizer.objects.length +
+               " settled=" + describeSettledBytes(carved.bytes, EXPECTED_PAGE_BYTES) +
+               " [" + describeSettle(carved.before) + " -> " + describeSettle(carved.after) + "]");
     last = apparatusHeld;
 
-    /* The retire: only the permanent keeps P; the freed chunks stay inside P's page. */
-    let retired = 0;
+    /*
+     * The retire: only the permanent keeps P, and its 127 freed chunks stay inside P's page.
+     * The bracket settles both ends, so the delta belongs to the retire alone: 127 chunks,
+     * 0xfe0. A page-sized reading would say the slab went back instead, and the page the wave
+     * releases with it.
+     */
+    const retired = await settleBracket(readerSession, packet, () => {
+        let closed = 0;
 
-    for (let index = 0; index < PAGE_OBJECTS; index++) {
-        if (index === ORDER.synchronizerPermanent) {
-            continue;
+        for (let index = 0; index < PAGE_OBJECTS; index++) {
+            if (index === ORDER.synchronizerPermanent) {
+                continue;
+            }
+
+            if (closeDomainObjectNow(synchronizer.session, synchronizer.objects[index], packet) === 0) {
+                closed++;
+            }
         }
 
-        if (closeDomainObjectNow(synchronizer.session, synchronizer.objects[index], packet) === 0) {
-            retired++;
-        }
-    }
+        return closed;
+    });
+    const retireExpected = (PAGE_OBJECTS - 1) * OBJECT_BYTES;
+    const pageP = settledSample(retired.after);
 
-    const pageP = sampleFree(readerSession, packet);
-
-    await step("Retiring page P's temporaries", pageP, "retired=" + retired + "/" + (PAGE_OBJECTS - 1) +
-               " permanent=" + hex(synchronizer.objects[ORDER.synchronizerPermanent]));
+    await step("Retiring page P's temporaries", pageP, "retired=" + retired.result + "/" +
+               (PAGE_OBJECTS - 1) +
+               " permanent=" + hex(synchronizer.objects[ORDER.synchronizerPermanent]) +
+               " settled=" + describeSettledBytes(retired.bytes, retireExpected) +
+               " [" + describeSettle(retired.before) + " -> " + describeSettle(retired.after) + "]");
     last = pageP;
 
-    /* The single proves P's freed slots are still reachable before the children hide the
-     * answer inside them; a cost past 0x20 says the apparatus's page is not the class-2
-     * head, and the placement's premise is broken on this boot. */
-    single = openBurst(arena, packet, 1);
-    const singleRead = sampleFree(readerSession, packet);
-    const singleBytes = pageP.ok && singleRead.ok ? pageP.free - singleRead.free : null;
+    /*
+     * The single: one more chunk off whatever the class-2 head is. It costs 0x20 whether the
+     * chunk comes back from P's freed slots or from a freshly carved page -- a page carve and
+     * one chunk out of it also net a chunk -- so it says the slab serves, never which slab.
+     * The fill below is the witness that the slots being taken are P's own. Kept as a log line
+     * and a held object, with no claim attached.
+     */
+    const singleBracket = await settleBracket(readerSession, packet, () => openBurst(arena, packet, 1));
+    single = singleBracket.result;
 
-    await step("Probing page P's free slots", singleRead, "cost=" + (singleBytes === null ? "?" : hex(singleBytes)));
-    last = singleRead;
+    await step("Probing page P's free slots", settledSample(singleBracket.after),
+               "settled=" + (singleBracket.bytes === null ? "unread" : hex(singleBracket.bytes)) +
+               " [" + describeSettle(singleBracket.before) + " -> " +
+               describeSettle(singleBracket.after) + "]");
+    last = settledSample(singleBracket.after);
 
-    children = openBurst(arena, packet, ORDER.synchronizerFill);
+    /*
+     * The fill: the 127 children take the retire's freed slots back, so the settled delta must
+     * be exactly 0xfe0. A page-sized reading would mean the children carved a page of their
+     * own and P's slab is not the one being filled.
+     */
+    const filled = await settleBracket(readerSession, packet,
+                                       () => openBurst(arena, packet, ORDER.synchronizerFill));
+    children = filled.result;
 
     if (!children.ok) {
         return {ok: false, stage: "children", detail: children.detail,
@@ -4572,14 +4706,13 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step, wind
             victim: null, mixLights, hold: held.hold, fine: held.fine, last};
     }
 
-    const filled = sampleFree(readerSession, packet);
-    const fillBytes = filled.ok && singleRead.ok ? singleRead.free - filled.free : null;
     const fillExpected = ORDER.synchronizerFill * OBJECT_BYTES;
+    const filledSample = settledSample(filled.after);
 
-    await step("Filling page P", filled, "children=" + children.objects.length +
-               " expected=" + hex(fillExpected) +
-               (fillBytes === null ? "" : fillBytes === fillExpected ? " exact" : " MISMATCH"));
-    last = filled;
+    await step("Filling page P", filledSample, "children=" + children.objects.length +
+               " settled=" + describeSettledBytes(filled.bytes, fillExpected) +
+               " [" + describeSettle(filled.before) + " -> " + describeSettle(filled.after) + "]");
+    last = filledSample;
 
     /*
      * The window passes, serial: they eat the hold's echo plus the faucet's refill,
@@ -5807,21 +5940,28 @@ async function runGroomingPipeline(readerSession, packet) {
         }
 
         /*
-         * The pin. One page of class-2 anchors has to cost exactly one page: cheaper
-         * means the slab still had a page's worth of free slots, dearer means the burst carved
-         * more than one page. Either way the reservation is not the single full page the aim
-         * assumes, and this reading says so without needing a hit to prove it.
+         * The pin. One page of class-2 anchors has to cost exactly one page: cheaper means the
+         * slab already had a page's worth of free slots, dearer means the burst carved more
+         * than one. Either way the reservation is not the single full page the aim assumes,
+         * and the settled bracket says so without needing a hit.
+         *
+         * In the fork this same step (pinReservationOwner, 128 objects on cmd 400) CREATES the
+         * reservation page: the anchors are the page the group releases before its guards.
+         * Here P is built earlier by the synchronizer, so the anchors hold a second page and
+         * the reading is the whole of their contribution.
          */
         if (!earlyFailed) {
-            pin = openBurst(arena, packet, PAGE_OBJECTS);
-            const pinned = sampleFree(readerSession, packet);
-            const pinBytes = targeted.ok && pinned.ok ? targeted.free - pinned.free : null;
+            const pinned = await settleBracket(readerSession, packet,
+                                               () => openBurst(arena, packet, PAGE_OBJECTS));
+            pin = pinned.result;
 
-            await step("Pinning the class-2 page", pinned, "anchors=" + (pin.ok ? pin.objects.length : 0) +
-            " expected=" + hex(EXPECTED_PAGE_BYTES) +
-            (pinBytes === null ? "" : pinBytes === EXPECTED_PAGE_BYTES ? " exact" : " MISMATCH"));
+            await step("Pinning the class-2 page", settledSample(pinned.after),
+                       "anchors=" + (pin.ok ? pin.objects.length : 0) +
+                       " settled=" + describeSettledPage(pinned.bytes) +
+                       " [" + describeSettle(pinned.before) + " -> " +
+                       describeSettle(pinned.after) + "]");
 
-            last = pinned;
+            last = settledSample(pinned.after);
         }
 
         /*
