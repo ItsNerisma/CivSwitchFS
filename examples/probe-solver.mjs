@@ -2128,10 +2128,16 @@ function closePopulation(population) {
  *
  *   gap burst    (GAP_PAGES * 128 + GAP_EDGE) * 0x20 -- every object is a chunk, so the amount
  *                is chunk-level and a shortfall is chunks taken from holes already there
+ *   pressure     40 pages of chunks, kept alive: the competitor count the best-fit rule sees
  *   gap close    a settled delta of 0 would mean the pages parked instead of returning: the
  *                deferred return only materialises them on a page demand
  *   fence        33 chunks, and a page demand, which is what materialises the parked pages
- *   pressure     40 pages of chunks, kept alive: the competitor count the best-fit rule sees
+ *
+ * The gap's burst stays held through the pressure and the groups on purpose. Closed first, its
+ * pages are a short extent like any other and the pressure eats them (measured 2026-12-10: the
+ * pressure drained 41 pages, the fence then took a page from elsewhere, and the span carved
+ * away from P). The close runs right before the fence, so the run it leaves is the one the
+ * fence's page demand materialises, and no page demand sits between them.
  *
  * The gap's burst arenas go back as soon as their objects are closed; only the fence and the
  * pressure stay, and the caller owns every arena in `live`.
@@ -2162,24 +2168,6 @@ async function buildGapAndPressure(readerSession, packet, step) {
                "objects=" + burst.result.count +
                " settled=" + describeSettledBytes(burst.bytes, gapExpected) +
                " sessions=" + liveSessions);
-
-    const closed = await settleBracket(readerSession, packet, () => {
-        let released = 0;
-
-        for (const batch of burst.result.batches) {
-            released += closeChildren(batch.arena.session, batch.objects, packet);
-        }
-
-        return released;
-    });
-
-    await step("Closing the gap burst", settledSample(closed.after),
-               "closed=" + closed.result + "/" + burst.result.count +
-               " settled=" + (closed.bytes === null ? "unread" : hex(closed.bytes)) +
-               " sessions=" + liveSessions);
-
-    /* The burst's arenas are empty: closing them is one IPC each and gives the sessions back. */
-    closePopulation(burst.result.arenas);
 
     const pressure = await settleBracket(readerSession, packet,
                                          () => openPopulation(packet, pressureObjects, "the pressure"));
@@ -2215,11 +2203,29 @@ async function buildGapAndPressure(readerSession, packet, step) {
                                                   groupObjects * GROUP_OBJECT_BYTES + groups.result.arenas.length * SESSION_BYTES) +
                " sessions=" + liveSessions + "/" + SESSION_CEILING);
 
+    const closed = await settleBracket(readerSession, packet, () => {
+        let released = 0;
+
+        for (const batch of burst.result.batches) {
+            released += closeChildren(batch.arena.session, batch.objects, packet);
+        }
+
+        return released;
+    });
+
+    await step("Closing the gap burst", settledSample(closed.after),
+               "closed=" + closed.result + "/" + burst.result.count +
+               " settled=" + (closed.bytes === null ? "unread" : hex(closed.bytes)) +
+               " sessions=" + liveSessions);
+
+    /* The burst's arenas are empty: closing them is one IPC each and gives the sessions back. */
+    closePopulation(burst.result.arenas);
+
     /*
-     * The fence last, once the pressure has removed every one-page extent. Opened before it, the
-     * fence's single page came from wherever the smallest extent was, not from the gap's bottom,
-     * and the whole stack above it shifted by that page. Here the smallest one-page extent left is
-     * the gap's own run, so the fence takes its bottom page and P lands on the one above.
+     * The fence right after the close, so the only page-demanding allocation between the parked
+     * return and this one is the fence itself: it takes the gap's bottom page and P lands on the
+     * one above. The pressure and the groups ran while the burst was still open, so they could
+     * not drain the run the fence is about to bound.
      */
     const fence = await settleBracket(readerSession, packet,
                                       () => openPopulation(packet, GAP_EDGE, "the gap fence"));
