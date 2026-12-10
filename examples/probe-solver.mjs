@@ -4665,7 +4665,9 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step, wind
 
         return closed;
     });
-    const retireExpected = (PAGE_OBJECTS - 1) * OBJECT_BYTES;
+    /* A close frees, so its settled delta is negative: the bracket subtracts the after-level
+     * from the before-level, and the 127 chunks landing raise the free. */
+    const retireExpected = -(PAGE_OBJECTS - 1) * OBJECT_BYTES;
     const pageP = settledSample(retired.after);
 
     await step("Retiring page P's temporaries", pageP, "retired=" + retired.result + "/" +
