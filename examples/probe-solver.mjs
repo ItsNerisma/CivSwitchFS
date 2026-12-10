@@ -4525,12 +4525,33 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
             decision = {action: "abort", reason: "a wave worker did not join"};
         }
 
+        /*
+         * Per worker, not just counts: which one still had its completion byte at zero when the
+         * trigger copied (so its chunks were live), and the raw first word of its reply. The
+         * guards send a bare 0x301 rename, so their packet holds a raw reply, not a CMIF box;
+         * the word is logged as it reads, and a value uniform across the seven is what says all
+         * seven sends came back in the same shape. A rename that silently failed would show up
+         * here first.
+         */
+        const waveWorkers = [
+            ...waveGuards.map(item => ({item, slot: item.index, label: "g" + item.index})),
+            ...attemptDrainers.map(item =>
+                ({item, slot: WAVE_GUARDS + item.index, label: "d" + item.index}))
+        ];
+        const doneText = waveWorkers.map(entry =>
+            entry.label + ":" + (Number(read8(prepared.parkedBuf + BigInt(entry.slot))) & 0xff))
+            .join(",");
+        const replyText = waveWorkers.map(entry =>
+            entry.label + ":0x" + (Number(read32(entry.item.packet)) >>> 0).toString(16)).join(",");
+
         const sweepText = [
             "Sweeping f=" + fTry,
             "repeat=" + repeat + "/" + SWEEP_ATTEMPTS_PER_F,
             "drainers=" + attemptDrainers.length + "/" + parkedDrainers,
             "guards=" + waveGuards.length + "/" + parkedGuards,
             "parked=" + parked + "/" + plan.totalWorkers,
+            "done=" + doneText,
+            "replyRaw=" + replyText,
             "readback=" + verdict,
             "geometry=" + (adjacency.verdict === "proven" ? "proven" :
                 adjacency.verdict + ":" + adjacency.premise),
