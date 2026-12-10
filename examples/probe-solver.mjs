@@ -34,7 +34,8 @@
 
 import coreRuntime from "../src/core/runtime.mjs";
 import {nulWrites} from "../src/core/helpers/wave.mjs";
-import {decideSweepAction, DRAIN_MAX_F, planDrainComposition} from "./probe-solver-f.mjs";
+import {decideSweepAction, DRAIN_MAX_F, judgeAdjacency, planDrainComposition}
+    from "./probe-solver-f.mjs";
 /*
  * `log` comes from the live global lookup on purpose: the visuals patch reassigns
  * `globalThis.log` at run time, and a destructured import from the core API map would hold
@@ -3730,6 +3731,16 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
     const closeBytes = beforeRelease.ok && released.ok
         ? released.free - beforeRelease.free : 0;
 
+    /*
+     * The two readings the adjacency verdict needs, kept apart: `churnBytes` is what moved
+     * between the close and the guards on its own, `applyBytes` is the page the apply burst
+     * materialised. Only the second one is the release's page.
+     */
+    const churnBytes = beforeRelease.ok && releaseControl.ok
+        ? releaseControl.free - beforeRelease.free : null;
+    const applyBytes = releaseControl.ok && released.ok
+        ? released.free - releaseControl.free : null;
+
     const kickBytes = base.free - released.free;
     const kickLabel = kick.ok ? kick.objects.length : 0;
 
@@ -3786,9 +3797,9 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
         " drainers=" + prepared.drainers.length +
         " after-fill=" + hex(beforeRelease.ok ? beforeRelease.free : 0) +
         " wait=" + hex(releaseControl.ok ? releaseControl.free : 0) +
-        " churn=" + signedHex(beforeRelease.ok && releaseControl.ok
-        ? releaseControl.free - beforeRelease.free : 0) +
+        " churn=" + (churnBytes === null ? "?" : signedHex(churnBytes)) +
         " base=" + hex(base.free) + " release=" + signedHex(closeBytes) +
+        " apply=" + (applyBytes === null ? "?" : signedHex(applyBytes)) +
         " kick=" + signedHex(kickBytes) + " clones=" + signedHex(cloneCost));
 
     /*
@@ -3806,6 +3817,14 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
     let lastAttempt = null;
 
     let retriesLeft = SWEEP_PARKING_RETRIES;
+
+    /*
+     * How many attempts carried a proven adjacency, and which premise the others failed. The
+     * verdict is observational: it labels the attempt and never changes the sweep's decision.
+     * A miss under a proven verdict is the reading that matters, because it means the copy
+     * landed where the geometry says and the victim's slab was not above the released page.
+     */
+    const geometryTally = {proven: 0, unread: 0, refused: {}};
 
     for (let step = 0; step < (DRAIN_MAX_F + 1) * SWEEP_ATTEMPTS_PER_F; step++) {
         const fTry = Math.floor(step / SWEEP_ATTEMPTS_PER_F);
@@ -4106,6 +4125,24 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
             .length;
         const parked = parkedGuards + parkedDrainers;
         const joinedAll = joined.every(item => item === 1);
+
+        const adjacency = judgeAdjacency({
+            releaseBytes: applyBytes,
+            churnBytes,
+            cloneBytes: cloneCost,
+            charges: reported,
+            parkedCount: parked,
+            expectedParked: plan.totalWorkers,
+            firstAttempt: step === 0
+        });
+
+        if (adjacency.verdict === "refused") {
+            geometryTally.refused[adjacency.premise] =
+                (geometryTally.refused[adjacency.premise] || 0) + 1;
+        } else {
+            geometryTally[adjacency.verdict]++;
+        }
+
         let decision = decideSweepAction({
             readback: verdict,
             parkedCount: parked,
@@ -4124,6 +4161,8 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
             "guards=" + waveGuards.length + "/" + parkedGuards,
             "parked=" + parked + "/" + plan.totalWorkers,
             "readback=" + verdict,
+            "geometry=" + (adjacency.verdict === "proven" ? "proven" :
+                adjacency.verdict + ":" + adjacency.premise),
             "free=" + (after.ok && attemptStart.ok ? signedHex(after.free - attemptStart.free) : "?"),
             "dose=" + (attemptDose ? "page" : "chunks"),
             "action=" + decision.action,
@@ -4150,7 +4189,7 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
         lastAttempt = {fTry, repeat, plan, verdict, hit, reported, waited, hold, commitLaunched,
             after, readbackAfter, verdicts, fireLaunched, fireAttempts, drainersLaunched,
             drainAttempts, joined, joinedAll, parked, parkedGuards, parkedDrainers,
-            decision, attemptDrainers, attemptCommit, attemptTrigger};
+            decision, attemptDrainers, attemptCommit, attemptTrigger, adjacency};
 
         /* The terminal case: the walk reached the largest composition it can build and the
          * readback still reads original. That is not "f is too high" any more, it is the
@@ -4192,6 +4231,15 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
         Number(read8(prepared.signal + BigInt(DRAIN_DONE_BASE + drainer.index * 8))) & 0xff)
         .join(",") +
         " trigger=" + (Number(read8(prepared.signal + BigInt(DONE_TRIGGER))) & 0xff));
+
+    const refusedText = Object.entries(geometryTally.refused)
+        .map(([premise, count]) => premise + ":" + count).join(",");
+
+    note("Judging the geometry: proven=" + geometryTally.proven +
+        " refused=" + (refusedText || "none") +
+        " unread=" + geometryTally.unread +
+        (geometryTally.proven > 0 && hit < 0
+            ? " -- a proven miss points at the page above the release" : ""));
 
     note("Sweep verdict: f=" + plan.f + " action=" + decision.action +
         " reason=" + decision.reason);

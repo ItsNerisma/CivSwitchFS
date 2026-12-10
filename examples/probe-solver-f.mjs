@@ -97,3 +97,111 @@ export function decideSweepAction({readback, parkedCount, expectedParked, retrie
 
     return {action: "advance", reason: "parking came short and no retry is budgeted"};
 }
+
+/* ----- Adjacency verdict ----- */
+
+/*
+ * The aim assumes two page facts: the guards' class-42 slab carves the page the release
+ * returned, and the victim's class-51 slab starts at that page + 0x1000. Neither address is
+ * readable (cmd 1009 has no free-page counter for the expHeap, and a byte total cannot count
+ * pages while slabs hold free chunks), so the verdict below does not measure them. It checks
+ * the premises that, together with the allocator's rules, are the proof:
+ *
+ *   release  the apply burst materialised exactly one page. Fewer means the page never left
+ *            its slab; more means a bigger block came back, and the 0x1000 step no longer
+ *            holds whatever the guards carve.
+ *   churn    the window between the close and the guards moved nothing. A page freed after
+ *            ours would sit at the head of the one-page list, and the guards would take it.
+ *   clones   the guards' clones cost chunks, not a page. A clone that carves a page takes the
+ *            head before the renames do.
+ *   dose     the guards' window paid a page plus four chunks. Four chunks alone mean the
+ *            class-42 slabs had free chunks and no page was carved.
+ *   parking  both handlers were still in the service when the trigger fired. A handler that
+ *            returned released its chunks, and the dose then cannot frame the page.
+ *
+ * A "proven" verdict followed by `readback=original` is the evidence that the copy landed
+ * where the geometry says and the victim was not there: the page above the released one is
+ * the leg the chain does not gate, and the one the fork's manufactured gap forces.
+ *
+ * Only a wave's first attempt can read the release premise: later attempts carve the page
+ * their predecessor freed, so the verdict reports "unread" instead of a guess.
+ */
+export const ADJACENCY_RELEASE_FLOOR = 0xD00;
+export const ADJACENCY_RELEASE_CEILING = 0x1100;
+export const ADJACENCY_CHURN_CEILING = 0x800;
+export const ADJACENCY_CLONE_CEILING = 0x800;
+/*
+ * The dose the proof accepts is the window's *whole* frame: one page plus the guards' four
+ * chunks (0x1CC0), within the 0x40..0xB0 the request's own transients leave behind. It is
+ * tighter than the wave's own gate on purpose: that one must not refuse a sound window, this
+ * one must not call a broken window proven. A charge near 0x1610 means a page and two chunks,
+ * so one guard's chunks were allocated before the reset and the frame is not the four chunks.
+ */
+export const ADJACENCY_DOSE_FLOOR = 0x1C00;
+export const ADJACENCY_DOSE_CEILING = 0x1D00;
+
+function isReadable(value) {
+    return typeof value === "number" && Number.isFinite(value);
+}
+
+/**
+ * Judge whether the adjacency's premises held for one sweep attempt.
+ *
+ * The verdict is observational: it says which premise was read, which failed, or that the
+ * attempt cannot be judged. A refusal names the first premise that failed, in the order the
+ * chain depends on them.
+ *
+ * @param {{releaseBytes: number|null, churnBytes: number|null, cloneBytes: number|null,
+ *     charges: Array<number|null>, parkedCount: number, expectedParked: number,
+ *     firstAttempt: boolean}} attempt
+ * @returns {{verdict: "proven" | "refused" | "unread", premise: string | null}}
+ */
+export function judgeAdjacency({releaseBytes, churnBytes, cloneBytes, charges,
+    parkedCount, expectedParked, firstAttempt}) {
+    if (!firstAttempt) {
+        return {verdict: "unread", premise: "release"};
+    }
+
+    if (!isReadable(releaseBytes)) {
+        return {verdict: "unread", premise: "release"};
+    }
+
+    if (releaseBytes < ADJACENCY_RELEASE_FLOOR || releaseBytes > ADJACENCY_RELEASE_CEILING) {
+        return {verdict: "refused", premise: "release"};
+    }
+
+    if (!isReadable(churnBytes)) {
+        return {verdict: "unread", premise: "churn"};
+    }
+
+    if (Math.abs(churnBytes) > ADJACENCY_CHURN_CEILING) {
+        return {verdict: "refused", premise: "churn"};
+    }
+
+    if (!isReadable(cloneBytes)) {
+        return {verdict: "unread", premise: "clones"};
+    }
+
+    if (Math.abs(cloneBytes) > ADJACENCY_CLONE_CEILING) {
+        return {verdict: "refused", premise: "clones"};
+    }
+
+    const readable = (charges || []).filter(isReadable);
+
+    if (!readable.length) {
+        return {verdict: "unread", premise: "dose"};
+    }
+
+    const inBand = readable.some(charge =>
+        charge >= ADJACENCY_DOSE_FLOOR && charge <= ADJACENCY_DOSE_CEILING);
+
+    if (!inBand) {
+        return {verdict: "refused", premise: "dose"};
+    }
+
+    if (parkedCount < expectedParked) {
+        return {verdict: "refused", premise: "parking"};
+    }
+
+    return {verdict: "proven", premise: null};
+}
