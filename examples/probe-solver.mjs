@@ -231,7 +231,13 @@ const EARLY_ANCHOR_EXTRAS = 2;
  * on another boot, with no error code before the death), so SESSION_CEILING keeps the whole
  * chain well under it: a refusal costs a run, crossing costs a console.
  */
-const GAP_PAGES = 10;
+/*
+ * Six pages, not ten. The pressure only has to beat what the front would prefer, and the front's
+ * three-page request prefers anything from 3 to (gap - 2) pages, so a ten-page gap demands that
+ * every extent up to nine pages be eaten -- a bar a hundred pages of population did not clear.
+ * At six the bar is four, and the slack is one page: fence 1 + P 1 + the slab 3 = 5.
+ */
+const GAP_PAGES = 6;
 const GAP_EDGE = 33;
 const PRESSURE_PAGES = 40;
 /*
@@ -2163,21 +2169,6 @@ async function buildGapAndPressure(readerSession, packet, step) {
     /* The burst's arenas are empty: closing them is one IPC each and gives the sessions back. */
     closePopulation(burst.result.arenas);
 
-    const fence = await settleBracket(readerSession, packet,
-                                      () => openPopulation(packet, GAP_EDGE, "the gap fence"));
-
-    if (!fence.result.ok) {
-        return {ok: false, live, detail: fence.result.detail};
-    }
-
-    live.push(...fence.result.arenas);
-
-    await step("Fencing the gap", settledSample(fence.after),
-               "objects=" + fence.result.count +
-               " settled=" + describeSettledBytes(fence.bytes,
-                                                  GAP_EDGE * OBJECT_BYTES + SESSION_BYTES) +
-               " sessions=" + liveSessions);
-
     const pressure = await settleBracket(readerSession, packet,
                                          () => openPopulation(packet, pressureObjects, "the pressure"));
 
@@ -2198,6 +2189,13 @@ async function buildGapAndPressure(readerSession, packet, step) {
 
     live.push(...groups.result.arenas);
 
+    await step("Holding the pressure", settledSample(pressure.after),
+               "pages=" + PRESSURE_PAGES +
+               " objects=" + pressure.result.count +
+               " settled=" + describeSettledBytes(pressure.bytes,
+                                                  pressureObjects * OBJECT_BYTES + arenasFor(pressureObjects) * SESSION_BYTES) +
+               " sessions=" + liveSessions + "/" + SESSION_CEILING);
+
     await step("Holding the 0xD0 groups", settledSample(groups.after),
                "groups=" + PRESSURE_GROUPS + " objects=" + groupObjects +
                " pages=" + PRESSURE_GROUPS * 3 +
@@ -2205,12 +2203,27 @@ async function buildGapAndPressure(readerSession, packet, step) {
                                                   groupObjects * GROUP_OBJECT_BYTES + groups.result.arenas.length * SESSION_BYTES) +
                " sessions=" + liveSessions + "/" + SESSION_CEILING);
 
-    await step("Holding the pressure", settledSample(pressure.after),
-               "pages=" + PRESSURE_PAGES +
-               " objects=" + pressure.result.count +
-               " settled=" + describeSettledBytes(pressure.bytes,
-                                                  pressureObjects * OBJECT_BYTES + arenasFor(pressureObjects) * SESSION_BYTES) +
-               " sessions=" + liveSessions + "/" + SESSION_CEILING);
+    /*
+     * The fence last, once the pressure has removed every one-page extent. Opened before it, the
+     * fence's single page came from wherever the smallest extent was, not from the gap's bottom,
+     * and the whole stack above it shifted by that page. Here the smallest one-page extent left is
+     * the gap's own run, so the fence takes its bottom page and P lands on the one above.
+     */
+    const fence = await settleBracket(readerSession, packet,
+                                      () => openPopulation(packet, GAP_EDGE, "the gap fence"));
+
+    if (!fence.result.ok) {
+        closePopulation(live);
+        return {ok: false, live: [], detail: fence.result.detail};
+    }
+
+    live.push(...fence.result.arenas);
+
+    await step("Fencing the gap", settledSample(fence.after),
+               "objects=" + fence.result.count +
+               " settled=" + describeSettledBytes(fence.bytes,
+                                                  GAP_EDGE * OBJECT_BYTES + SESSION_BYTES) +
+               " sessions=" + liveSessions);
 
     return {ok: true, live, gapObjects, pressureObjects};
 }
