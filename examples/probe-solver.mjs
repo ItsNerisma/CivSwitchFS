@@ -234,6 +234,23 @@ const EARLY_ANCHOR_EXTRAS = 2;
 const GAP_PAGES = 10;
 const GAP_EDGE = 33;
 const PRESSURE_PAGES = 40;
+/*
+ * The second lever: cmd 1200 groups. A group is 59 objects of 0xD0, one three-page slab, so each
+ * group competes for exactly the extent the victim's slab wants, and a batched burst carries
+ * 480 objects (eight groups, 24 pages) in one session against the class-2 route's 3.75 pages.
+ * Twenty groups are 60 pages for three arenas.
+ */
+const PRESSURE_GROUPS = 20;
+const GROUP_CMD = 1200;
+const GROUP_OBJECT_BYTES = 208;
+const GROUP_PAGE_BYTES = 0x3000;
+/*
+ * The early chain's keep in pages, before the population's own bytes. The sum (keep + population)
+ * must fit what the entry drain leaves (2.0-2.3 MB on the 2026-12-10 boots), and the window's
+ * room is (base - floor): 441 pages leave 178 lights, above the 61 and 153 the fronts of the day
+ * came at, where 481 left 201.
+ */
+const EARLY_KEEP_PAGES = 441;
 const SESSION_CEILING = 20;
 
 /*
@@ -2046,6 +2063,40 @@ async function openPopulation(packet, count, label) {
     return {ok: true, arenas, batches, count: opened};
 }
 
+/*
+ * The cmd-1200 population: 59 objects (a three-page slab) per group, batched 480 objects to an
+ * arena. One session carries eight groups, so twenty groups cost three arenas where the class-2
+ * route would have spent twenty-six.
+ */
+async function openGroups(packet, groups) {
+    const arenas = [];
+    const objects = [];
+    let opened = 0;
+    const total = groups * 59;
+
+    while (opened < total) {
+        const batch = Math.min(BULK_OBJECT_LIMIT, total - opened);
+        const arena = createArena(packet);
+
+        if (!arena) {
+            return {ok: false, arenas, objects, detail: "group arena " + arenas.length + " failed"};
+        }
+
+        arenas.push(arena);
+
+        const burst = openCommandBurst(arena, packet, batch, GROUP_CMD);
+
+        if (!burst.ok) {
+            return {ok: false, arenas, objects, detail: "group burst: " + burst.detail};
+        }
+
+        objects.push(...burst.objects);
+        opened += batch;
+    }
+
+    return {ok: true, arenas, objects};
+}
+
 function closePopulation(population) {
     for (const arena of population) {
         closeHandle(arena.session);
@@ -2136,6 +2187,23 @@ async function buildGapAndPressure(readerSession, packet, step) {
     }
 
     live.push(...pressure.result.arenas);
+
+    const groupObjects = PRESSURE_GROUPS * 59;
+    const groups = await settleBracket(readerSession, packet, () => openGroups(packet, PRESSURE_GROUPS));
+
+    if (!groups.result.ok) {
+        closePopulation(live);
+        return {ok: false, live: [], detail: groups.result.detail};
+    }
+
+    live.push(...groups.result.arenas);
+
+    await step("Holding the 0xD0 groups", settledSample(groups.after),
+               "groups=" + PRESSURE_GROUPS + " objects=" + groupObjects +
+               " pages=" + PRESSURE_GROUPS * 3 +
+               " settled=" + describeSettledBytes(groups.bytes,
+                                                  groupObjects * GROUP_OBJECT_BYTES + groups.result.arenas.length * SESSION_BYTES) +
+               " sessions=" + liveSessions + "/" + SESSION_CEILING);
 
     await step("Holding the pressure", settledSample(pressure.after),
                "pages=" + PRESSURE_PAGES +
@@ -2575,6 +2643,27 @@ function openBurst(arena, packet, count) {
     }
 
     return {ok: true, session: arena.session, root: arena.root, objects: page.objects};
+}
+
+/*
+ * A burst of any command on one arena. cmd 1200 objects are 0xD0 each (a three-page slab per 59),
+ * so a batched burst is also the only cheap way to compete for three-page extents: 480 of them
+ * fit one session where 128-per-page objects would need six.
+ */
+function openCommandBurst(arena, packet, count, command) {
+    const objects = [];
+
+    for (let index = 0; index < count; index++) {
+        const opened = openDomainCommand(arena.session, arena.root, command, packet);
+
+        if (!opened.ok) {
+            return {ok: false, objects, detail: "object " + index + " result=" + hex(opened.result)};
+        }
+
+        objects.push(opened.object);
+    }
+
+    return {ok: true, objects};
 }
 
 function releaseBurst(burst, packet) {
@@ -4780,9 +4869,11 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step, wind
      * on the 14:40 runs, 22 lights short of the pre-population 195. Raising the hold's stop by
      * exactly the population's cost leaves the window the room it had before the pressure.
      */
-    const pressureKeepBytes = PRESSURE_PAGES * EXPECTED_PAGE_BYTES +
-        Math.ceil(PRESSURE_PAGES * PAGE_OBJECTS / BULK_OBJECT_LIMIT) * SESSION_BYTES;
-    const holdKeepBytes = (GROOM_TAIL_PAGES + 1) * EXPECTED_PAGE_BYTES + pressureKeepBytes;
+    const class2Arenas = Math.ceil(PRESSURE_PAGES * PAGE_OBJECTS / BULK_OBJECT_LIMIT);
+    const groupArenas = Math.ceil(PRESSURE_GROUPS * 59 / BULK_OBJECT_LIMIT);
+    const pressureKeepBytes = PRESSURE_PAGES * EXPECTED_PAGE_BYTES + class2Arenas * SESSION_BYTES +
+        PRESSURE_GROUPS * GROUP_PAGE_BYTES + groupArenas * SESSION_BYTES;
+    const holdKeepBytes = EARLY_KEEP_PAGES * EXPECTED_PAGE_BYTES + pressureKeepBytes;
     const held = await holdBelowKeep({arena, readerSession, packet, keepBytes: holdKeepBytes,
         slotsLeft: BULK_OBJECT_LIMIT, label: "Holding below the keep"});
 
