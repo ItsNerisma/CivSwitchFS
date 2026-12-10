@@ -3084,7 +3084,7 @@ function buildTriggerPacket(packet, source, length) {
  * step bytes at the marker and the NUL that terminates the copy right after them. Each request
  * therefore copies exactly up to its own NUL, which is what writes the zero.
  */
-function buildTriggerWrites(packet, source, templates) {
+function buildTriggerWrites(packet, source, templates, replies) {
     const steps = [];
     let index = 0;
 
@@ -3097,6 +3097,15 @@ function buildTriggerWrites(packet, source, templates) {
         steps.push({fn: F_SignalToAddress,
             args: [source + BigInt(terminator), 0n, 1n, 0n]});
         steps.push(waveSend(packet));
+
+        /*
+         * The seven copies share one packet, so each reply overwrites the last and only the
+         * final one survives. Copy the reply's first word out right after its own send: seven
+         * slots, labelled by the path end each copy installs, the way the production harness
+         * names its waves. A copy whose reply differs from its siblings is the one that failed.
+         */
+        steps.push({fn: GADGET_MEMCPY,
+            args: [replies + BigInt(index * 8), packet, 8n, 0n]});
         index++;
     }
 
@@ -3652,6 +3661,7 @@ function preparePlacementWave(readerSession) {
      * to decide anything: the readback is the verdict.
      */
     const accounting = [allocPage(0x2000), allocPage(0x2000)];
+    const writeReplies = allocPage(0x100);
 
     accounting.forEach(buffer => buildCounterPacket(buffer));
 
@@ -3673,7 +3683,8 @@ function preparePlacementWave(readerSession) {
         waveMarkDone(signal + BigInt(START_TRIGGER))
     ];
 
-    triggerSteps.push(...buildTriggerWrites(triggerPacket, triggerSource, triggerTemplates));
+    triggerSteps.push(...buildTriggerWrites(triggerPacket, triggerSource, triggerTemplates,
+                                            writeReplies));
 
     /*
      * The guard and drainer completion bytes, copied the instant the copy has left: a byte
@@ -3734,7 +3745,7 @@ function preparePlacementWave(readerSession) {
         mountHandle: mount.handle,
         trigger, triggerHandle, triggerPacket, accounting, dirtyWrites: 0,
         candidate, scheduling, triggerSource, triggerHeaderTemplate, triggerHeaderBytes,
-        triggerHandles, waveFillPaths, armCommit, armCommitMs, parkedBuf,
+        triggerHandles, waveFillPaths, armCommit, armCommitMs, parkedBuf, writeReplies,
         fillPacket: allocPage(0x2000), fillPath: allocPage(0x1000),
         readbackHandles: [candidate],
         gate: freeOffset > 0, freeOffset,
@@ -4552,6 +4563,11 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
         const replyText = waveWorkers.map(entry =>
             entry.label + ":0x" + (Number(read32(entry.item.packet)) >>> 0).toString(16)).join(",");
 
+        const writeEnds = nulWrites(TRIGGER_ALIAS_PREFIX).map(item => item.end);
+        const writesText = writeEnds.map((end, index) =>
+            "e" + end + ":" + read64(prepared.writeReplies + BigInt(index * 8)).toString(16))
+            .join(",");
+
         const sweepText = [
             "Sweeping f=" + fTry,
             "repeat=" + repeat + "/" + SWEEP_ATTEMPTS_PER_F,
@@ -4560,6 +4576,7 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
             "parked=" + parked + "/" + plan.totalWorkers,
             "done=" + doneText,
             "replyRaw=" + replyText,
+            "writes=" + writesText,
             "readback=" + verdict,
             "geometry=" + (adjacency.verdict === "proven" ? "proven" :
                 adjacency.verdict + ":" + adjacency.premise),
