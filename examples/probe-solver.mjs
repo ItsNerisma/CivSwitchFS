@@ -34,7 +34,7 @@
 
 import coreRuntime from "../src/core/runtime.mjs";
 import {nulWrites} from "../src/core/helpers/wave.mjs";
-import {decideSweepAction, DRAIN_MAX_F, judgeAdjacency, planDrainComposition, settledLevel,
+import {decideSweepAction, judgeAdjacency, planDrainComposition, settledLevel,
     SETTLE_MAX_POLLS, SETTLE_POLL_MS, SYNCHRONIZER_PERMANENT_INDEX} from "./probe-solver-f.mjs";
 /*
  * `log` comes from the live global lookup on purpose: the visuals patch reassigns
@@ -2821,7 +2821,15 @@ const SWEEP_PARKING_RETRIES = 0;
  * measured somewhere else, which is the measurement the campaign needs before it can trust a
  * multi-f sweep at all.
  */
-const SWEEP_ATTEMPTS_PER_F = 2;
+/*
+ * One attempt, at f = 0. The early chain hands over exactly one victim and the first attempt is
+ * the only one that carves P: from the second on, P is already carved and the victim already
+ * released, so the geometry under test is no longer the one the device built. A later attempt
+ * cannot hit, and its shots cost console stability -- the 15:56 run died in the teardown after
+ * fourteen of them. The f axis measured a quantity the late chain needed; this one does not.
+ */
+const SWEEP_ATTEMPTS_PER_F = 1;
+const SWEEP_MAX_F = 0;
 /* Snapshots of the two completion bytes while the handlers come in. */
 /*
  * The trigger fires 200 us after the guard gate, on the worker's own sleep, so its request
@@ -4197,7 +4205,7 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
      */
     const geometryTally = {proven: 0, unread: 0, refused: {}};
 
-    for (let step = 0; step < (DRAIN_MAX_F + 1) * SWEEP_ATTEMPTS_PER_F; step++) {
+    for (let step = 0; step < (SWEEP_MAX_F + 1) * SWEEP_ATTEMPTS_PER_F; step++) {
         const fTry = Math.floor(step / SWEEP_ATTEMPTS_PER_F);
         const repeat = step % SWEEP_ATTEMPTS_PER_F;
         const plan = planDrainComposition(fTry);
@@ -4586,8 +4594,8 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
         /* The terminal case: the walk reached the largest composition it can build and the
          * readback still reads original. That is not "f is too high" any more, it is the
          * range's end, and the free list is longer than the drainers can absorb. */
-        if (decision.action === "advance" && step >= (DRAIN_MAX_F + 1) * SWEEP_ATTEMPTS_PER_F - 1) {
-            decision.reason = "the range is exhausted at f=" + DRAIN_MAX_F +
+        if (decision.action === "advance" && step >= (SWEEP_MAX_F + 1) * SWEEP_ATTEMPTS_PER_F - 1) {
+            decision.reason = "the range is exhausted at f=" + SWEEP_MAX_F +
                 ": the free list is longer than the drainers can absorb";
         }
 
@@ -6268,10 +6276,12 @@ async function runGroomingPipeline(readerSession, packet) {
          * than one. Either way the reservation is not the single full page the aim assumes,
          * and the settled bracket says so without needing a hit.
          *
-         * In the fork this same step (pinReservationOwner, 128 objects on cmd 400) CREATES the
-         * reservation page: the anchors are the page the group releases before its guards.
-         * Here P is built earlier by the synchronizer, so the anchors hold a second page and
-         * the reading is the whole of their contribution.
+         * The fork's step is the same object: pinReservationOwner opens 128 objects on cmd 400
+         * and checks the delta for 0x1000. Its page is not the one the wave releases -- that
+         * page is built by installReservationReleaseRequests from the reservation's own 128
+         * objects. So the fork's pin also holds a second page, and here, where P is built
+         * earlier by the synchronizer, the reading is the whole of the anchors' contribution
+         * (PLACE-28).
          */
         if (!earlyFailed) {
             const pinned = await settleBracket(readerSession, packet,
