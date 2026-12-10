@@ -2140,7 +2140,8 @@ async function buildGapAndPressure(readerSession, packet, step) {
     await step("Holding the pressure", settledSample(pressure.after),
                "pages=" + PRESSURE_PAGES +
                " objects=" + pressure.result.count +
-               " settled=" + describeSettledBytes(pressure.bytes, pressureObjects * OBJECT_BYTES) +
+               " settled=" + describeSettledBytes(pressure.bytes,
+                                                  pressureObjects * OBJECT_BYTES + arenasFor(pressureObjects) * SESSION_BYTES) +
                " sessions=" + liveSessions + "/" + SESSION_CEILING);
 
     return {ok: true, live, gapObjects, pressureObjects};
@@ -4773,7 +4774,15 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step, wind
      * the buddy's head does not move, and the apparatus below carves P at the head of
      * what the hold left.
      */
-    const holdKeepBytes = (GROOM_TAIL_PAGES + 1) * EXPECTED_PAGE_BYTES;
+    /*
+     * The keep pays for the pressure. The population runs after the hold, so its bytes come out
+     * of the room the window needs to reach a front: measured at 175 cached lights and no front
+     * on the 14:40 runs, 22 lights short of the pre-population 195. Raising the hold's stop by
+     * exactly the population's cost leaves the window the room it had before the pressure.
+     */
+    const pressureKeepBytes = PRESSURE_PAGES * EXPECTED_PAGE_BYTES +
+        Math.ceil(PRESSURE_PAGES * PAGE_OBJECTS / BULK_OBJECT_LIMIT) * SESSION_BYTES;
+    const holdKeepBytes = (GROOM_TAIL_PAGES + 1) * EXPECTED_PAGE_BYTES + pressureKeepBytes;
     const held = await holdBelowKeep({arena, readerSession, packet, keepBytes: holdKeepBytes,
         slotsLeft: BULK_OBJECT_LIMIT, label: "Holding below the keep"});
 
