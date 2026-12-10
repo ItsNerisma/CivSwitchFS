@@ -622,11 +622,11 @@ const DOMAIN_BOX = 0x20;
 const DOMAIN_RESULT = 0x28;
 const DOMAIN_OBJECT = 0x30;
 /*
- * The boot settle, before anything reads the heap. It is off: a probe launched right after
- * another one already finds the work done, and the measured runs read the same either way.
- * Raise it to 1000 to let a fresh boot finish the work it has in flight before the first read.
+ * The boot settle, before anything reads the heap: 100 ms lets the first frame after the
+ * loader's answer pass before the first read, without paying the second the earlier value
+ * cost. Raise it to 1000 on a boot whose first read lands mid-frame.
  */
-const START_DELAY_MS = 0;
+const START_DELAY_MS = 100;
 
 export async function run() {
     /* The visual patch, the same line the main payload runs: one styled log surface on the
