@@ -2014,6 +2014,9 @@ function describeSettledBytes(bytes, expected) {
  * the 500th object, so BULK_OBJECT_LIMIT is the safe load per arena. The returned arenas are the
  * caller's, and closing one is the whole release.
  */
+/* One fsp-srv session costs 0x1C0 of heap (ALLOC-65), and the populations open several. */
+const SESSION_BYTES = 0x1C0;
+
 async function openPopulation(packet, count, label) {
     const arenas = [];
     const batches = [];
@@ -2084,9 +2087,11 @@ async function buildGapAndPressure(readerSession, packet, step) {
         return {ok: false, live: burst.result.arenas, detail: burst.result.detail};
     }
 
+    const gapExpected = gapObjects * OBJECT_BYTES + arenasFor(gapObjects) * SESSION_BYTES;
+
     await step("Holding the gap burst", settledSample(burst.after),
                "objects=" + burst.result.count +
-               " settled=" + describeSettledBytes(burst.bytes, gapObjects * OBJECT_BYTES) +
+               " settled=" + describeSettledBytes(burst.bytes, gapExpected) +
                " sessions=" + liveSessions);
 
     const closed = await settleBracket(readerSession, packet, () => {
@@ -2118,7 +2123,8 @@ async function buildGapAndPressure(readerSession, packet, step) {
 
     await step("Fencing the gap", settledSample(fence.after),
                "objects=" + fence.result.count +
-               " settled=" + describeSettledBytes(fence.bytes, GAP_EDGE * OBJECT_BYTES) +
+               " settled=" + describeSettledBytes(fence.bytes,
+                                                  GAP_EDGE * OBJECT_BYTES + SESSION_BYTES) +
                " sessions=" + liveSessions);
 
     const pressure = await settleBracket(readerSession, packet,
@@ -4745,7 +4751,8 @@ async function holdBelowKeep({arena, readerSession, packet, keepBytes, slotsLeft
  * On any exit the caller receives every array it must release, success or miss: the shared
  * cleanup closes them all.
  */
-async function runEarlyVictimPlacement({readerSession, packet, arena, step, windowArenas = []}) {
+async function runEarlyVictimPlacement({readerSession, packet, arena, step, windowArenas = [],
+    population = []}) {
     const mixLights = [];
     let last = sampleFree(readerSession, packet);
     let synchronizer = null;
@@ -4780,6 +4787,24 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step, wind
                " fine=" + (held.fine?.ok ? held.fine.objects.length : 0) + "/" + held.fineObjects +
                " keep=" + hex(holdKeepBytes));
     last = held.held;
+
+    /*
+     * The gap and the pressure, after the hold and before P. The order is the hold's: its stop is
+     * a byte level (the keep), so a population taken before it eats the room the hold needs to
+     * pay the lake, the hold opens nothing, and the window drills a refilled cache without ever
+     * reaching a front (measured 2026-12-10, three runs, 135 cached lights each). Taken after,
+     * the lake is already paid and the population only removes the extents the front would
+     * otherwise prefer.
+     */
+    const built = await buildGapAndPressure(readerSession, packet, step);
+
+    if (!built.ok) {
+        return {ok: false, stage: "population", detail: built.detail,
+            synchronizer: null, single: null, children: null, victim: null,
+            mixLights, hold: held.hold, fine: held.fine, last};
+    }
+
+    population.push(...built.live);
 
     /*
      * 5e. The apparatus page P, at the head of what the hold left. The bracket settles, so the
@@ -5484,25 +5509,8 @@ async function runGroomingPipeline(readerSession, packet) {
                 }
             }
 
-            /*
-             * The gap and the pressure, before the hold and before P: the pressure must eat the
-             * extents smaller than the gap while the heap is at its highest, and P must then be
-             * carved at the gap's free base (PLACE-27). A refusal here skips the wave the same
-             * way a failed placement does.
-             */
-            const built = await buildGapAndPressure(readerSession, packet, step);
-
-            if (!built.ok) {
-                note("PIPELINE: the gap and the pressure failed (" + built.detail + "), the wave is skipped");
-                earlyFailed = true;
-            } else {
-                population.push(...built.live);
-            }
-
-            const early = earlyFailed ? {ok: false, stage: "population", detail: "the population was refused",
-                synchronizer: null, single: null, children: null, victim: null, mixLights: [], hold: [],
-                fine: null, last}
-                : await runEarlyVictimPlacement({readerSession, packet, arena, step, windowArenas});
+            const early = await runEarlyVictimPlacement({readerSession, packet, arena, step,
+                windowArenas, population});
 
             synchronizer = early.synchronizer;
             single = early.single;
