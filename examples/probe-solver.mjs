@@ -223,6 +223,9 @@ const EARLY_WINDOW_SETTLE_MS = 400;
  * landing is still in flight and the pass would eat it mid-flight (log 194623, the
  * e2/e3/e4 treadmill passes). */
 const EARLY_PASS_RECOVER_BYTES = 0x60000;
+/* Two floor passes without a front is the refill race's signature; the third would only
+ * deepen the next entry's poison. */
+const EARLY_WINDOW_FLOOR_BUDGET = 2;
 const EARLY_FINE_MAX_LIGHTS = 400;
 /* The faucet can put a chunk on the freelist's head between the boundary and the anchor
  * (measured: the coin flip lost at ~40 chunks a second, log 162916) -- two extra holders
@@ -4108,6 +4111,12 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step}) {
      * during the run (measured: log 180534 drilled 792 without a floor). */
     let windowLightsEaten = 0;
 
+    /* The refill race's bail counter: two full floor passes without a front means the
+     * supply outlasts the drill (ALLOC-59: a missed window's returned gross is the next
+     * entry's standing stock), and a front resets it -- the recycle-miss chains keep
+     * their attempts. */
+    let floorStopsInARow = 0;
+
 
     /*
      * A floor-declined pass costs only the settle: the previous pass's closes are still
@@ -4174,6 +4183,8 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step}) {
          * reads "check". The extra holders eat whatever else lands and take the span's next
          * slots: any holder keeps the span alive through the boundary's close.
          */
+        floorStopsInARow = 0;
+
         const anchors = [mini.anchor];
 
         for (let extra = 0; extra < EARLY_ANCHOR_EXTRAS; extra++) {
