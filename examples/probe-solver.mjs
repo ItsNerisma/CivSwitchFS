@@ -2998,13 +2998,6 @@ const START_GUARD_BASE = 0x590;
 /* Raised by each guard just before its send, so the payload can see all four in flight. */
 const GATE_GUARD_LAUNCHED_BASE = 0x5c0;
 /*
- * One release gate per guard, so the JS can read the counter between the two renames: the
- * charge of the first rename says whether its two chunks came from the old class-42 slab or
- * from P, and that split is the c the aim depends on. One gate cannot be read between.
- */
-const GATE_GUARD_RELEASE_BASE = 0x640;
-const GUARD_SAMPLE_SETTLE_NS = 300000n;
-/*
  * The payload raises this once those four bytes read 1, and the trigger waits on it. The trigger
  * cannot wait on the guard bytes themselves: F_WaitForAddress is an event wait, it returns when
  * the address changes, not when it already holds the value. The trigger starts after the guards,
@@ -3334,7 +3327,7 @@ function preparePlacementWave(readerSession) {
         const started = signal + BigInt(START_GUARD_BASE + index * 8);
         const done = signal + BigInt(DONE_GUARD_BASE + index * 8);
         const worker = makeWaveWorker([
-            waveWait(signal + BigInt(GATE_GUARD_RELEASE_BASE + index * 8)),
+            waveWait(signal + BigInt(GATE_GROUP_RELEASED)),
             waveSleep(GUARD_DELAYS_NS[index]),
             waveMarkDone(started),
             waveMarkDone(signal + BigInt(GATE_GUARD_LAUNCHED_BASE + index * 8)),
@@ -4411,32 +4404,6 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
 
         call_rop(F_SignalToAddress,
                  prepared.signal + BigInt(GATE_GROUP_RELEASED), 1n, 0n, 0x7FFFFFFFn);
-
-        /*
-         * The split, read between the two renames. The counter's free is the minimum since the
-         * last read, so the difference between two reads is the peak the interval allocated:
-         * 0x660 for two chunks taken from the old slab, 0x1660 when the pair had to carve P.
-         * A first pair from the old slab followed by a pair from P is c = 2; both pairs from P
-         * is c = 4. The number is logged, never acted on yet.
-         */
-        const guardSplits = [];
-        let guardBaseline = sampleFree(readerSession, packet);
-
-        for (let guardIndex = 0; guardIndex < waveGuards.length; guardIndex++) {
-            call_rop(F_SignalToAddress,
-                     prepared.signal + BigInt(GATE_GUARD_RELEASE_BASE + guardIndex * 8),
-                     1n, 0n, 0x7FFFFFFFn);
-            call_rop(F_Sleep, GUARD_SAMPLE_SETTLE_NS);
-
-            const guardSample = sampleFree(readerSession, packet);
-
-            guardSplits.push(guardSample?.ok && guardBaseline?.ok
-                ? guardBaseline.free - guardSample.free : null);
-            guardBaseline = guardSample;
-        }
-
-        note("Splitting the guard chunks: " + guardSplits.map(value =>
-            value === null ? hex(value) : signedHex(value)).join(","));
 
         if (prepared.pad && padHandle) {
             call_rop(F_SignalToAddress,
