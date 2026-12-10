@@ -2921,10 +2921,12 @@ const RELEASE_LEAD_NS = 2000000n;
  * The law is d = 0x1000 - c: the trigger's 0x301 scratch is one chunk of a class-42 page, and
  * the descriptor array is chunk 0 of the class-51 slab one page above it. c is the scratch's
  * offset in its page, and it is the one term the chain never measured. Its two states are the
- * dose's own signatures: 0x1D20 is a page plus four chunks (both renames in P, c = 0xCC0,
- * d = 0x340), 0x1990 a page plus three (c = 0x990, d = 0x670), 0x16C0 a page plus one rename's
- * two (c = 0x660, d = 0x9A0, refused by the FS: 0xCE01 on all seven sends at a 0x9B3
- * descriptor, measured 2026-12-10, so that state is unreachable with the short path).
+ * dose's own signatures, and only two states exist: the guards take their chunks by pairs (two
+ * paths per rename), so P holds either four chunks (0x1D20, c = 0xCC0, d = 0x340) or two
+ * (0x16C0, c = 0x660, d = 0x9A0). Three chunks never happens, and the two-chunk state is
+ * unreachable anyway: the FS refuses a 0x9B3 descriptor (0xCE01 on all seven sends, measured
+ * 2026-12-10). So the four-chunk runs are the only ones this aim can hit, and a 0x1610 charge
+ * marks a run this aim must ignore.
  */
 /*
  * Six, the value the page-carving runs used: 0x1d20 (page + four chunks + transient) and
@@ -2933,7 +2935,7 @@ const RELEASE_LEAD_NS = 2000000n;
  * dose is known.
  */
 const SCRATCH_FILL = 6;
-const TRIGGER_AIM = 0x670;
+const TRIGGER_AIM = 0x340;
 const TRIGGER_HEADER_BYTES = 0x12;
 const TRIGGER_PATH_BYTES = TRIGGER_AIM + TRIGGER_HEADER_BYTES + 1;
 /*
