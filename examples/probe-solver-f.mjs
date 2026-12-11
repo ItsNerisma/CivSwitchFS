@@ -140,6 +140,11 @@ export const ADJACENCY_CLONE_CEILING = 0x800;
  * parking snapshot instead: a handler whose completion byte is still clear had not returned,
  * so its two chunks were alive when the trigger took its fifth. Four chunks alone (0xCC0) mean
  * no page was carved in the window, and the guards were served by a partial slab.
+ *
+ * The attempt's drainers hold their own class-42 chunks through the trigger (the f stock,
+ * not the page's dose), so the ceiling widens by those chunks. Without the widening a sound
+ * warm attempt reads 0x2270 -- a page, the guards' four and a long drainer's two -- and the
+ * page premise would refuse it.
  */
 export const ADJACENCY_DOSE_FLOOR = 0xF00;
 export const ADJACENCY_DOSE_CEILING = 0x1D00;
@@ -157,11 +162,11 @@ function isReadable(value) {
  *
  * @param {{releaseBytes: number|null, churnBytes: number|null, cloneBytes: number|null,
  *     charges: Array<number|null>, parkedCount: number, expectedParked: number,
- *     firstAttempt: boolean}} attempt
+ *     firstAttempt: boolean, drainerChunks?: number}} attempt
  * @returns {{verdict: "proven" | "refused" | "unread", premise: string | null}}
  */
 export function judgeAdjacency({releaseBytes, churnBytes, cloneBytes, charges,
-    parkedCount, expectedParked, firstAttempt}) {
+    parkedCount, expectedParked, firstAttempt, drainerChunks = 0}) {
     if (!firstAttempt) {
         return {verdict: "unread", premise: "release"};
     }
@@ -196,8 +201,9 @@ export function judgeAdjacency({releaseBytes, churnBytes, cloneBytes, charges,
         return {verdict: "unread", premise: "dose"};
     }
 
+    const ceiling = ADJACENCY_DOSE_CEILING + drainerChunks * DRAIN_CHUNK_BYTES;
     const inBand = readable.some(charge =>
-        charge >= ADJACENCY_DOSE_FLOOR && charge <= ADJACENCY_DOSE_CEILING);
+        charge >= ADJACENCY_DOSE_FLOOR && charge <= ceiling);
 
     if (!inBand) {
         return {verdict: "refused", premise: "dose"};

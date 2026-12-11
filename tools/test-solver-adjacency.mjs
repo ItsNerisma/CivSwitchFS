@@ -97,6 +97,15 @@ assert.deepEqual(judge({charges: [null, 0x1C80]}), {verdict: "proven", premise: 
                  "one readable sample in band is enough");
 assert.deepEqual(judge({charges: [0x1CC0, 0xF00]}), {verdict: "proven", premise: null},
                  "a page plus four chunks is the frame's signature");
+assert.deepEqual(judge({charges: [0x2270], parkedCount: 3, expectedParked: 3, drainerChunks: 2}),
+                 {verdict: "proven", premise: null},
+                 "the drainer's two chunks widen the ceiling: a page, four guards and a long drainer");
+assert.deepEqual(judge({charges: [0x2270]}), {verdict: "refused", premise: "dose"},
+                 "without the drainer count the same reading is beyond the page and four guards");
+assert.deepEqual(judge({charges: [0x2360], drainerChunks: 2}), {verdict: "proven", premise: null},
+                 "the widened ceiling still admits a page and four chunks plus the drainer");
+assert.deepEqual(judge({charges: [0x2370], drainerChunks: 2}), {verdict: "refused", premise: "dose"},
+                 "beyond the widened ceiling the frame is not ours");
 assert.deepEqual(judge({charges: [null, null]}), {verdict: "unread", premise: "dose"},
                  "no accounting reply cannot be judged");
 assert.deepEqual(judge({charges: []}), {verdict: "unread", premise: "dose"},
