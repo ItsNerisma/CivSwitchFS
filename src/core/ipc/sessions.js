@@ -9,6 +9,23 @@
  * closeHandle() when it is done.
  */
 function openFspSession() {
+    return openFspSessionDiagnostic().handle;
+}
+
+/**
+ * Open a fresh fsp-srv session and name the step that refused it.
+ *
+ * openFspSession collapses three distinct refusals into a zero handle, which is all the
+ * payload needs and not enough for a capacity probe: a full service port, an exhausted sm
+ * handle and a refused SetCurrentProcess call for different answers.
+ *
+ * @param {bigint} [pktBuf] Optional caller-owned 0x2000 packet, reused across a session
+ * ladder so the probe does not allocate one page per open.
+ * @returns {{handle: number, step: string, rc: number, result: number, transport: number}}
+ * step is "ok", "sm-service", "handle", "transport" or "set-process"; the handle is 0
+ * unless step is "ok".
+ */
+function openFspSessionDiagnostic(pktBuf) {
     call_rop(SM_Initialize);
     var name = allocRawTracked(16);
     writeStr(name, "fsp-srv");
@@ -18,31 +35,37 @@ function openFspSession() {
     call_rop(SM_Finalize);
 
     if (rc !== 0n) {
-        return 0;
+        return {handle: 0, step: "sm-service", rc: Number(rc), result: 0, transport: 0};
     }
 
     var handle = Number(read32(out)) >>> 0;
 
     if (!handle) {
-        return 0;
+        return {handle: 0, step: "handle", rc: 0, result: 0, transport: 0};
     }
 
     // SetCurrentProcess (cmd 1, with send_pid=true in the special header).
-    var buf = allocPage(0x2000);
+    var buf = pktBuf || allocPage(0x2000);
     prepPacket(buf, 4, (10 | 0x80000000) >>> 0, []);
     write32(buf + 0x08n, 1n);
     write64(buf + 0x0Cn, 0n);
     write32(buf + 0x20n, 0x49434653n);
     write32(buf + 0x28n, 1n);
-    sendIPC(handle, buf);
+    var transport = Number(sendIPC(handle, buf)) >>> 0;
+
+    if (transport !== 0) {
+        closeHandle(handle);
+        return {handle: 0, step: "transport", rc: 0, result: 0, transport};
+    }
+
     var reply = cmifReply(buf);
 
     if (reply.result !== 0) {
         closeHandle(handle);
-        return 0;
+        return {handle: 0, step: "set-process", rc: 0, result: reply.result, transport: 0};
     }
 
-    return handle;
+    return {handle, step: "ok", rc: 0, result: 0, transport: 0};
 }
 
 /*

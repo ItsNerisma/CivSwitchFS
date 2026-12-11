@@ -30,6 +30,8 @@
     "example:victime-tot:logs": "node tools/send.mjs --save-logs --entry examples/probe-victime-tot.mjs",
     "example:storm": "node tools/send.mjs --entry examples/probe-storm.mjs",
     "example:storm:logs": "node tools/send.mjs --save-logs --entry examples/probe-storm.mjs",
+    "example:drain-capacity": "node tools/send.mjs --entry examples/probe-drain-capacity.mjs",
+    "example:drain-capacity:logs": "node tools/send.mjs --save-logs --entry examples/probe-drain-capacity.mjs",
     "lint": "node tools/lint-globals.mjs --check && oxlint --deny-warnings && node tools/lint-predicates.mjs",
     "lint:fix": "oxlint --fix && npm run format",
     "lint:globals": "node tools/lint-globals.mjs",

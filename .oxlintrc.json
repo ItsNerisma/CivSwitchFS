@@ -148,6 +148,7 @@
         "openContentStorageDiagnostic": "writable",
         "openDomainSession": "writable",
         "openFspSession": "writable",
+        "openFspSessionDiagnostic": "writable",
         "openLogRelay": "writable",
         "openReservationGroup": "writable",
         "parseLogRelayHost": "writable",
