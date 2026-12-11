@@ -133,6 +133,29 @@ function parseArgs(args) {
     return options;
 }
 
+/*
+ * `--entry` takes a path or a bare example name: `probe-solver` means
+ * `examples/probe-solver.mjs`, which is what the operator types. Resolved once, before anything
+ * is sent, so a typo cannot cost a boot.
+ */
+function resolveEntry(entry) {
+    if (!entry) {
+        return "";
+    }
+
+    if (existsSync(path.resolve(ROOT, entry))) {
+        return entry;
+    }
+
+    const asExample = path.join("examples", entry.endsWith(".mjs") ? entry : entry + ".mjs");
+
+    if (existsSync(path.resolve(ROOT, asExample))) {
+        return asExample;
+    }
+
+    throw new Error("Entry not found: " + entry + " (also tried " + asExample + ")");
+}
+
 /* Validate before touching anything: a typo must not cost a boot. */
 function validate(options) {
     if (!options.ip) {
@@ -155,9 +178,7 @@ function validate(options) {
         throw new Error("--label must be lowercase letters, digits and dashes");
     }
 
-    if (options.entry && !existsSync(path.resolve(ROOT, options.entry))) {
-        throw new Error("Entry not found: " + options.entry);
-    }
+    options.entry = resolveEntry(options.entry);
 }
 
 function sendArgs(options) {
@@ -232,10 +253,29 @@ function runOnce(options, index) {
         logPath: logPath,
         cleanedUp: cleaned,
         markers: matchedMarkers(log, options.markers || DEFAULT_MARKERS),
-        /* The tail only: the whole stream is already in the session's .out file, and a
-         * manifest nobody can read at a glance defeats the point of keeping one. */
+        log: log || "",
+        output: output,
+        /* The tail only, for the manifest: the whole stream is in the session's .out file, and
+         * a manifest nobody can read at a glance defeats the point of keeping one. */
         outputTail: output.slice(-1200)
     };
+}
+
+/*
+ * One block per run: the tool's own output, then the payload's log stream. Keeping both in one
+ * file is the point -- the per-run log stays where --save-logs put it, for a single run, and the
+ * session file reads as the whole session without opening six files.
+ */
+function formatRunBlock(run) {
+    const head = `\n===== run ${run.index} at ${run.startedAt} ` +
+        `(${run.cleanedUp ? "clean" : "NO CLEANUP"}, ${run.logPath || "no log"}) =====\n`;
+
+    if (!run.log) {
+        return `${head}-- no payload log was written --\n${run.output}`;
+    }
+
+    return `${head}--- tool output ---\n${run.output}\n--- payload log ${run.logPath} ---\n` +
+        `${run.log}${run.log.endsWith("\n") ? "" : "\n"}`;
 }
 
 function main() {
@@ -266,7 +306,7 @@ function main() {
         const run = runOnce(options, index);
 
         runs.push(run);
-        appendFileSync(outputPath, `===== run ${index} =====\n${run.output}\n`, "utf8");
+        appendFileSync(outputPath, formatRunBlock(run), "utf8");
         console.log(`-- run ${index}: ${run.cleanedUp ? "clean" : "NO CLEANUP"} ` +
             `(${Math.round(run.durationMs / 1000)} s, ${run.logPath || "no log"}) --`);
 
@@ -283,7 +323,8 @@ function main() {
         runsRequested: options.runs,
         runsCompleted: runs.filter(run => run.cleanedUp).length,
         outputPath: path.relative(ROOT, outputPath),
-        runs: runs
+        /* The log text lives in the .out file, not here: a manifest is for looking things up. */
+        runs: runs.map(run => Object.assign({}, run, {log: undefined, output: undefined}))
     }, null, 4)}\n`, "utf8");
 
     console.log("\n-- session summary --");
