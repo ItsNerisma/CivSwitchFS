@@ -35,7 +35,7 @@
 
 import coreRuntime from "../src/core/runtime.mjs";
 import {nulWrites} from "../src/core/helpers/wave.mjs";
-import {decideSweepAction, judgeAdjacency, planDrainComposition, settledLevel,
+import {classifyLanding, decideSweepAction, judgeAdjacency, planDrainComposition, settledLevel,
     SETTLE_MAX_POLLS, SETTLE_POLL_MS, SYNCHRONIZER_PERMANENT_INDEX} from "./probe-solver-f.mjs";
 /*
  * `log` comes from the live global lookup on purpose: the visuals patch reassigns
@@ -210,9 +210,23 @@ const EARLY_WINDOW_SETTLE_MS = 400;
  * landing is still in flight and the pass would eat it mid-flight (log 194623, the
  * e2/e3/e4 treadmill passes). */
 const EARLY_PASS_RECOVER_BYTES = 0x60000;
-/* Two floor passes without a front is the refill race's signature; the third would only
- * deepen the next entry's poison. */
-const EARLY_WINDOW_FLOOR_BUDGET = 2;
+/*
+ * Three floor passes, and the third now runs on its own fresh arena. The passes are independent
+ * draws from the same stock distribution, not a deepening of one drill: a failed pass closes its
+ * lights, and the landing measurement puts the free back within 2 ms, so pass N starts from the
+ * same level pass 1 did (measured 0x2177d0 vs 0x217990, keys 2026-12-10). The corpus confirms it
+ * -- pass 2 fronts at 18 % against pass 1's 17 %. The rate per run is therefore 1 - (1 - p)^n:
+ * at p = 0.17, two passes buy 31 %, three buy 43 %. That is the cheapest lever left, because a
+ * pass costs no net coverage and only server time.
+ */
+const EARLY_WINDOW_FLOOR_BUDGET = 4;
+/* The prime's dose: the observed releases that shifted a front early ran 172-232 lights, so 180
+ * sits inside that band. It costs 180 opens plus 180 closes (about 5 s) and returns every byte. */
+const EARLY_PRIME_PASS_ONE = true;
+const EARLY_PRIME_LIGHTS = 180;
+/* The partition probe: one light per population arena, after the run's outcome is decided. */
+const PARTITION_PROBE = true;
+const PARTITION_PROBE_ARENAS = 8;
 const EARLY_FINE_MAX_LIGHTS = 400;
 /* The faucet can put a chunk on the freelist's head between the boundary and the anchor
  * (measured: the coin flip lost at ~40 chunks a second, log 162916) -- two extra holders
@@ -240,24 +254,50 @@ const EARLY_ANCHOR_EXTRAS = 2;
  */
 const GAP_PAGES = 6;
 const GAP_EDGE = 33;
-const PRESSURE_PAGES = 40;
+const PRESSURE_PAGES = 8;
 /*
  * The second lever: cmd 1200 groups. A group is 59 objects of 0xD0, one three-page slab, so each
  * group competes for exactly the extent the victim's slab wants, and a batched burst carries
  * 480 objects (eight groups, 24 pages) in one session against the class-2 route's 3.75 pages.
- * Twenty groups are 60 pages for three arenas.
+ * Forty groups are 120 pages for five arenas.
+ *
+ * 2026-12-11, the dose comes down to 20. The groups are the direct competitor for the front: the
+ * request it makes is three pages, and the gap is six pages holding fence 1 + P 1 + the slab 3,
+ * so the extents to clear run from three to four pages -- a handful, not forty. Each group costs
+ * 2.5 lights of room, and room is what the window drills, so twenty groups hand back 34 lights
+ * (window start 0x2184d0 -> 0x2544d0, room 232 -> 266) and lift the prime's own ceiling. The
+ * geometry is not left to trust: the fence, page P and the fill each log `exact` when the run
+ * lands inside the gap, and the victim's address is checked every run.
+ *
+ * The earlier buddy test raised 20 -> 40 and saw nothing, which is consistent: if twenty groups
+ * already clear every three-page extent, forty buys no geometry and only pays room.
  */
 const PRESSURE_GROUPS = 20;
 const GROUP_CMD = 1200;
 const GROUP_OBJECT_BYTES = 208;
 const GROUP_PAGE_BYTES = 0x3000;
 /*
- * The early chain's keep in pages, before the population's own bytes. The sum (keep + population)
- * must fit what the entry drain leaves (2.0-2.3 MB on the 2026-12-10 boots), and the window's
- * room is (base - floor): 441 pages leave 178 lights, above the 61 and 153 the fronts of the day
- * came at, where 481 left 201.
+ * The keep is DERIVED from the entry (2026-12-11). It used to be a constant page count,
+ * which silently assumed a 3.8 MB heap: on a boot that arrives with 3.3 MB the fixed keep left
+ * the hold too little to eat, and the freelist stayed full -- the failure a user on a different
+ * boot would have hit first. The rule is now `keep = entry - dose`, so the dose survives any
+ * heap, and the room absorbs the difference. When the entry cannot pay both, the keep is raised
+ * to `floor + population + apparatus + minimum room` and the dose shrinks instead: the run logs
+ * which branch won, so a lean boot announces its own degradation. What does NOT scale is the
+ * apparatus: the floors and the two pages are absolute, which is why the squeeze grows faster
+ * than the heap shrinks.
  */
-const EARLY_KEEP_PAGES = 441;
+/*
+ * The hold's dose, in lights: what it must eat between the entry and the keep. This is the step
+ * that empties the class-51 freelist before the gap is built, so its size is the geometry's, not
+ * the heap's -- it must not move when a user's boot hands us less free memory. 186 is the dose
+ * the 2026-12-11 runs were tuned at (hold `bulk=186/186`).
+ */
+const EARLY_HOLD_DOSE_LIGHTS = 186;
+/* The window's minimum room, in lights: below this the drill is not worth starting. */
+const EARLY_WINDOW_ROOM_MIN_LIGHTS = 120;
+/* What the apparatus occupies above the window's floor: the gap burst's net, page P, the fence. */
+const EARLY_APPARATUS_BYTES = 0x2000;
 const SESSION_CEILING = 20;
 
 /*
@@ -268,13 +308,15 @@ let liveSessions = 0;
 /*
  * EXP-POP-01: the window's lights on a disposable session. A failed pass's arena is torn
  * down whole, one close that destroys its domain table and every light on it, instead of N
- * object closes, and the next pass re-mines on a second arena. Two are enough because the
- * floor budget bails on the second pass. Both are created before the hold, so nothing
- * allocates between page P's fill and the class-51 carve: the aim assumes the first free
- * run above P is untouched at that moment.
+ * object closes, and the next pass re-mines on a second arena. Three now: the floor budget bails
+ * on the third, and each pass wants its own class-51 supply (ALLOC-75 -- the stock is partitioned
+ * per session, so re-mining on a used arena re-faces lights that table already served). Both were
+ * created before the hold, so nothing allocates between page P's fill and the class-51 carve: the
+ * aim assumes the first free run above P is untouched at that moment. The session ceiling bounds
+ * this: three arenas push the run to roughly 20/20, which is why PRESSURE_PAGES pays for the third.
  */
 const DISPOSABLE_WINDOW = true;
-const WINDOW_ARENA_COUNT = 2;
+const WINDOW_ARENA_COUNT = 4;
 
 /*
  * The conditioning is lights-only: the eight storages the fork's shape opened cost ~0.31 s
@@ -352,13 +394,22 @@ const CLOSE_LANDING_POLL_MS = 200;
 const CLOSE_LANDING_POLLS = 10;
 const COUNTER_JITTER_BYTES = 0xC0;
 /*
- * The wait floor, on top of the landing poll. The counter returns in ~400 ms (landed=poll 2 on
- * every pass), but the class settles later: with the poll alone the window crossed one run in
- * five, while the fixed three seconds it replaced crossed three in five. So the poll stays as
- * the diagnostic -- it says when the bytes are back -- and the floor stays as the wait, because
- * what the next pass needs is not the counter's return.
+ * The wait floor, on top of the landing poll. Its mechanism claim is dead: the landing verdict
+ * of log 200522 read the teardown's whole return at +2 ms and flat for the full 3 s, and the
+ * pass that followed still floor-stopped at its budget cap (ALLOC-69) -- nothing settles
+ * behind the counter. The measured effect stands with its mechanism unknown: the poll alone
+ * crossed one run in five, the fixed three seconds crossed three in five. The living
+ * hypothesis is eat time -- the game is live through the floor and eats the returned head
+ * while we wait, the same storm the deep retry leans on.
+ *
+ * 2026-12-11: set to 1000 ms to test whether that effect scales with the wait. The record is
+ * one crossing in five without a floor and three in five at 3000, so the wait is NOT free to
+ * cut -- it is the difference between a fifth and three fifths of the passes crossing. If 1000
+ * lands between those two, the effect is proportional and the floor is a time/hit-rate dial;
+ * if 1000 reads like 3000, it is a threshold and 400 ms is worth trying; if it reads like no
+ * floor at all, the three seconds were buying the effect and go back up.
  */
-const CLOSE_SETTLE_FLOOR_MS = 3000;
+const CLOSE_SETTLE_FLOOR_MS = 1000;
 /*
  * The landing curve (EXP-POP-01). cmd 1009 reports the minimum free since the last read and
  * clears on every call, so the sample taken right after the closes still reports the interval
@@ -369,17 +420,49 @@ const CLOSE_SETTLE_FLOOR_MS = 3000;
  */
 const LANDING_CURVE = true;
 const LANDING_CURVE_MS = [0, 2, 5, 10, 20, 50, 100, 200, 400, 1000];
+/*
+ * The landing verdict, measurement only: the close pass's own wait is the evidence window,
+ * and the run's durations do not move. The curve keeps its offsets, the target polls keep
+ * their cadence and their early exit, and the dead floor becomes a 100 ms sampling grid --
+ * the nominal 3 s grows only by the reads' own round trips. Every closePassAndMeasure call
+ * logs one verdict, so one run carries the release paths side by side: the entry drain's
+ * retries (per-object closes), the window's first floor-stop (the arena teardown), and the
+ * later floor-stops (per-object again). Read each against the pass that follows: a
+ * "steps-late" or "steps-then-eaten" verdict says the wait left before the landing finished
+ * (the fix is a landing-driven gate); an "eaten-after-max" verdict says the bytes came back
+ * and the live game consumed them (the fix is not a wait); a "stable" verdict under a
+ * treadmill pass is the old floor's claim caught in the act -- the class settles later than
+ * the counter, and the signal to wait for is the pass's own serves, not the counter.
+ */
+const LANDING_VERDICT = true;
+/* The floor's sampling step: fine enough to see an inter-tranche gap as a flat pair. */
+const LANDING_VERDICT_STEP_MS = 100;
 const LIGHT_TEMPLATE_STRIDE = 0x80;
 const COARSE_TAIL_BYTES = 0x20000;
 /*
  * The late drain's floors, at the mix, where the wave will actually see the state. The fine
  * phase stops above the wave's free floor plus the victim and the pin the recycle will
- * spend (~0x6000), so a boundary it finds leaves the wave's gate satisfied. The coarse
+ * spend, so a boundary it finds leaves the wave's gate satisfied. That headroom was 0x6000
+ * until 2026-12-11 and it was short: ALLOC-77 measured a front at the end of a room costing
+ * 0x5790 (the fresh page) then 0x9330 (the placement), 0xAC70 in all, and one run placed its
+ * victim and still lost the wave at `free=0x72d90 < 0x78000` for want of 0x4e70. The headroom
+ * is now 0xB000, which costs 2.9 lights of reach and turns that class of run into a fired
+ * wave. The coarse
  * phase leaves the fine a 0x20000 tail. The fine's own cap is the floor: a fixed count
  * cut a hunt short once (measured 2026-12-08 16:50: 64 lights stopped while the budget
  * allowed ~80), so the cap only guards a runaway and the floor does the stopping.
  */
-const MIX_FINE_FLOOR_BYTES = WAVE_FREE_FLOOR_BYTES + 0x6000;
+const MIX_FINE_FLOOR_BYTES = WAVE_FREE_FLOOR_BYTES + 0xB000;
+/*
+ * The wave's own headroom above its floor, 2026-12-11. The floor was calibrated on the FILE
+ * SYSTEM's working room, not on the wave's: the launch then allocates its guards, drainers and
+ * clones on top. Two freezes bracket the numbers -- one wave launched with 0x2C90 of margin and
+ * froze with `clones=0` (no room to clone), while every wave that completed had at least 0x1B810.
+ * A 0x10000 margin therefore skips the starved launch and keeps every wave that ever worked.
+ * It does not explain the other freeze (0x1da250 of margin, `clones=2`, WAVE-31): that one is
+ * not a budget case, and no octet threshold separates it.
+ */
+const WAVE_LAUNCH_MARGIN_BYTES = 0x10000;
 const MIX_FINE_MAX_LIGHTS = 256;
 /*
  * The victim fill's runaway guard. The fill races the resistant thread's deposit: it drains
@@ -420,21 +503,25 @@ const VICTIM_TAKE_ATTEMPTS = 3;
  * hold cannot give up what the burst, the parking and the wave's own working room need.
  */
 /*
- * The admission rule (ALLOC-47, recalibrated): the crossing depth is a NOISY proxy of the
- * server's congestion, not a clean predictor -- the first frontier (130) was fit on three
- * points and the two unmapped boots broke it (a 148-crossing boot WON its mix, a
- * 99-crossing boot lost at one light short). The data supports an extremes-only filter:
- * the band 196-265 never won in six samples, while the band 38-163 went two wins in four.
- * The frontier 180 rejects the never-won extremes and admits the mixed band -- it doubles
- * the observed hit rate without rejecting any measured winner. Recalibrate when new data
- * lands; if a shallow crossing ever drowns twice more, the rule dies with the proxy.
+ * The admission rule, measured to its bones (2026-12-10, the full corpus): the crossing
+ * depth is a RATE, not a gate. Across 125 early-chain runs, reaching the wave reads ~42%
+ * under a crossing of 200, ~16% past it, 0% past 350 -- a soft gradient with both outcomes
+ * in every band below it, and the same index 166 winning (log 200642) and losing
+ * (log 191430) the same day. The six-sample base this frontier was cut from ("the band
+ * 196-265 never won") is refuted: the corpus counts wins at 208, 214, 258, 274, 277, 289,
+ * 302, 307 and 313. The refusal must not re-arm on that base; a frontier anywhere under
+ * 350 throws away live boots. The mechanism is ALLOC-69/70's: the crossing photographs
+ * the lake at the drain, while the window faces the lake PLUS the construction refill
+ * (13-35 chunks/s) PLUS the closes' re-entry cadence. And "reaching the wave" is the
+ * wrong target to gate on: all 33 fired runs read readback=original, so nothing predicts
+ * the hit until E moves.
  */
 const ADMISSION_MAX_CROSSING = 180;
 /*
- * Recalibration experiment (operator decision, 2026-12-10): deep crossings run on instead of
- * stopping the boot. The ADMISSION note still fires, so every outcome stays attributable; a
- * win past 180 recalibrates the frontier, a loss extends the 196-265 ledger (0/6 so far).
- * Flip back to true to restore the refusal.
+ * Deep crossings run on, and stay on (operator decision 2026-12-10, confirmed by the
+ * corpus): the refusal's base is refuted -- nine wins past 180 in the ledger -- so
+ * flipping it back would reject live boots for a rate. The ADMISSION note still fires so
+ * every outcome stays attributable.
  */
 const ADMISSION_REFUSE_DEEP_CROSSING = false;
 const ENTRY_DRAIN_MAX_LIGHTS = 480;
@@ -473,10 +560,38 @@ const ENTRY_DRAIN_FLOOR_BYTES = 0x110000;
  */
 const EARLY_ENTRY_DRAIN_FLOOR_BYTES = 0x94000;
 /*
+ * The short entry drain, 2026-12-10: the drain's depth does not reduce the stock the window
+ * faces (ALLOC-75 -- the two draw from independent class-51 supplies, correlation r = +0.11
+ * where a shared one would give -1), so every light the drain eats is coverage the window
+ * loses. What the drain leaves behind it, the hold eats anyway: the window's room is
+ * (min(keep, free after drain) - floor) / light, so a short drain alone changes nothing --
+ * it only raises the CEILING on the keep, and the keep is the knob. Raised together, the
+ * room goes from 117-175 lights to ~230. The drain keeps its diagnostic value as a coarse
+ * lake reading; it stops being the gate, which is why the no-boundary exit no longer
+ * refuses and the deep retries stand down.
+ */
+const SHORT_ENTRY_DRAIN = true;
+const SHORT_ENTRY_DRAIN_FLOOR_BYTES = 0x2f0000;
+/* Read by nothing else: with the drain off, the hold carries the whole `entry - keep` dose. */
+const ENTRY_DRAIN = false;
+/*
+ * The one floor the pipeline's entry drain actually runs to, whichever chain the selector
+ * armed. Every reader of the drain's level -- the drain call itself, and the deep retry's
+ * recovery poll -- must share this single name: the poll once borrowed the late chain's
+ * floor and stranded a lean boot under an unreachable target.
+ */
+const ACTIVE_ENTRY_DRAIN_FLOOR_BYTES = EARLY_VICTIM ?
+    (SHORT_ENTRY_DRAIN ? SHORT_ENTRY_DRAIN_FLOOR_BYTES : EARLY_ENTRY_DRAIN_FLOOR_BYTES) :
+    ENTRY_DRAIN_FLOOR_BYTES;
+/*
  * The deep-entry retry, measured by the resend cure (ALLOC-56: a deep refusal at 17:58:40
- * crossed at 145 lights one resend later on the same boot). The cure's agent is the game's
- * catch-up storm, the one incinerator the payload cannot be -- every close of ours returns.
- * The order the logs taught: the closes' returns land in the FS's batch pass (~5 s after
+ * crossed at 145 lights one resend later on the same boot). The cure's first measured agent
+ * was the game's catch-up storm, the one incinerator the payload cannot be -- every close of
+ * ours returns. That agent is sufficient, not necessary: log 203544 cured a 442-light crest
+ * refusal with the eat at zero seconds and the counter flat throughout, the re-drain crossing
+ * at 64 against a head the closes had put back on the server's own cadence (ALLOC-70), and
+ * the idle menu offers no storm at all (204 s of freeze ate nothing, the probe below). The
+ * order the logs taught: the closes' returns land in the FS's batch pass (~5 s after
  * the closes, not with them), and the storm can only eat what has LANDED -- the first
  * attempt (log 175608) ran its storm while the chunks were still in flight and re-froze
  * exactly when they landed, a kitchen swept before the food arrived. The sequence is:
@@ -490,6 +605,13 @@ const EARLY_ENTRY_DRAIN_FLOOR_BYTES = 0x94000;
  * trough-shot.
  */
 const EARLY_DEEP_RETRIES = 3;
+/*
+ * The deep retry is stood down for good: its trigger is "no front at all", which the drain no
+ * longer produces because the drain is off (ALLOC-80), and the window carries the forage. The
+ * constant stays so the cycle count in the dead path still reads, and `ENTRY_DRAIN` restores the
+ * whole chain (retries included) if the drain ever comes back.
+ */
+const ENTRY_DEEP_RETRY_BUDGET = ENTRY_DRAIN ? EARLY_DEEP_RETRIES : 0;
 /*
  * The storm window, off. Ten windows of three unfrozen seconds (four runs, 2026-12-10,
  * `logs/20261210-1115*` and `-1116*`) moved the counter by 0xC0 in total -- the counter's own
@@ -529,9 +651,14 @@ const EARLY_DEEP_RETRY_POLL_STEP_MS = 500;
  * accepted under this regime -- four occurrences, cause unknown, gates ruled out; a dead run
  * costs a reboot, a live one reaches the sweep.
  *
- * Currently OFF: the unfrozen series and the frozen one read the same refusals on 2026-12-10,
- * and the frozen regime costs the hang gamble for nothing measurable, so the comparison closes
- * with the pause off and the pipeline runs against the live menu.
+ * Currently OFF, and the experiment is closed on a measured negative: with the pause on, the
+ * silence bench read ~0.0 lights/s across three runs (14 of 15 threads paused, the resistant
+ * one refusing as always) and the window still bailed at 175/172 cached lights with no front --
+ * identical to the unfrozen runs of the same day (ALLOC-74). The arena is silent when frozen,
+ * so the supply the window fights was never the game's deposit; it is class stock a front does
+ * not exhaust. The pause costs the hang gamble for zero measured effect, so it stays off until
+ * a run has a reason to silence the arena that the counter can show. The bench below stays
+ * armed: run live, it measures the game's own contribution as the control.
  */
 const PAUSE_GAME_THREADS = false;
 /*
@@ -543,6 +670,17 @@ const PAUSE_GAME_THREADS = false;
  * thread handled (paused earlier or starved by priority), never to subsidize the drain.
  */
 const FREEZE_LEAD_MS = 0;
+/*
+ * The silence bench: a frozen second with nothing of ours running says what the arena does on
+ * its own. It answered its question and is OFF: under the pause it read ~0.0 lights/s on three
+ * runs (ALLOC-74) and with the game live it read the same ~0.0 on six windows, so the menu
+ * deposits nothing either way -- and the instrument can only see heap-level movement, not the
+ * class stock that actually varies. It stays coded for a regime where a deposit is plausible
+ * (a save load, an in-game session), where its two windows would tell a one-shot settlement
+ * from a sustained flow; armed here it costs 1.5 s of construction and measures nothing.
+ */
+const SILENCE_BENCH = false;
+const SILENCE_BENCH_WINDOWS_MS = [500, 1000];
 
 /*
  * The attribution probe: a non-destructive span-inventory measurement. It opens lights one
@@ -2246,6 +2384,25 @@ async function buildGapAndPressure(readerSession, packet, step) {
     return {ok: true, live, gapObjects, pressureObjects};
 }
 
+/**
+ * Read the counter across a quiet window, with nothing of ours running.
+ *
+ * cmd 1009 answers with the minimum free since the previous read, so the pre-window sample is
+ * the trough of whatever ran just before (the pause itself allocates). A window with no
+ * deposit therefore reads back the same value: the level never leaves its own minimum. A
+ * climb is a deposit, and dividing it by the light's own bytes names its rate.
+ */
+async function probeSilenceWindow(readerSession, packet, windowMs) {
+    const before = sampleFree(readerSession, packet);
+
+    await waitMs(windowMs);
+
+    const after = sampleFree(readerSession, packet);
+    const delta = before.ok && after.ok ? after.free - before.free : null;
+
+    return {before, after, delta, windowMs};
+}
+
 function describeSettledPage(bytes) {
     if (bytes === null) {
         return "unread";
@@ -2469,6 +2626,55 @@ function closeChildren(session, objects, packet) {
 }
 
 /*
+ * The verdict's log line: the classification first, then the evidence series run-length
+ * compressed -- a point prints only when the level moves, plus the tail, so the steps and the
+ * declines stay visible without a line per sample.
+ */
+function describeLandingVerdict(verdict) {
+    if (!verdict.ok) {
+        return "verdict=unread reason=" + verdict.reason + " samples=" + verdict.samples;
+    }
+
+    let flatText;
+
+    if (verdict.flatAtMs === null) {
+        flatText = "none";
+    } else {
+        flatText = "+" + verdict.flatAtMs + "ms";
+    }
+
+    return "verdict=" + verdict.verdict +
+        " flat=" + flatText +
+        " max=" + hex(verdict.maxFree) +
+        " tail=" + hex(verdict.lastFree);
+}
+
+function landingSeriesText(series) {
+    const points = [];
+    let previousFree = null;
+    let tailPushed = false;
+
+    for (const point of series) {
+        if (previousFree !== null && point.free === previousFree) {
+            tailPushed = false;
+            continue;
+        }
+
+        points.push("+" + point.t + ":" + hex(point.free));
+        previousFree = point.free;
+        tailPushed = true;
+    }
+
+    if (!tailPushed && series.length > 0) {
+        const lastPoint = series[series.length - 1];
+
+        points.push("+" + lastPoint.t + ":" + hex(lastPoint.free));
+    }
+
+    return "series=[" + points.join(" ") + "]";
+}
+
+/*
  * One cycle owns its domain session, the way the reserve-and-release arms that
  * already passed on this build do it. Reusing one session across cycles left the
  * domain table state of a cycle visible to the next one, which no earlier run
@@ -2490,12 +2696,15 @@ function closeChildren(session, objects, packet) {
  * and every light on it, instead of one close per light. The landing watch is identical, so
  * the two modes' returns are comparable line for line.
  */
+
 async function closePassAndMeasure(lights, packet, readerSession, label, targetFree, wholeArena) {
     if (lights.length === 0) {
         return;
     }
 
     const before = sampleFree(readerSession, packet);
+    /* The landing evidence: every sample the pass's own wait takes, t in ms since the closes. */
+    const landingSeries = [];
     let failures = 0;
     let sessionClose = 0;
     let accepted = 0;
@@ -2556,6 +2765,7 @@ async function closePassAndMeasure(lights, packet, readerSession, label, targetF
             } else {
                 curve.push("+" + offset + "ms:" +
                     (base === null ? hex(sample.free) : signedHex(sample.free - base)));
+                landingSeries.push({t: offset, free: sample.free});
             }
         }
 
@@ -2581,6 +2791,7 @@ async function closePassAndMeasure(lights, packet, readerSession, label, targetF
         }
 
         lastFree = sample.free;
+        landingSeries.push({t: settleMs, free: lastFree});
 
         if (target !== null && lastFree + COUNTER_JITTER_BYTES >= target) {
             landedAt = polls + 1;
@@ -2589,8 +2800,25 @@ async function closePassAndMeasure(lights, packet, readerSession, label, targetF
     }
 
     if (settleMs < CLOSE_SETTLE_FLOOR_MS) {
-        await waitMs(CLOSE_SETTLE_FLOOR_MS - settleMs);
-        settleMs = CLOSE_SETTLE_FLOOR_MS;
+        if (LANDING_VERDICT) {
+            /* The floor becomes the verdict's evidence window: the pad samples instead of
+             * sleeping blind, and the reads' own round trips are the only added time. */
+            while (settleMs < CLOSE_SETTLE_FLOOR_MS) {
+                const step = Math.min(LANDING_VERDICT_STEP_MS, CLOSE_SETTLE_FLOOR_MS - settleMs);
+
+                await waitMs(step);
+                settleMs += step;
+
+                const padSample = sampleFree(readerSession, packet);
+
+                if (padSample.ok) {
+                    landingSeries.push({t: settleMs, free: padSample.free});
+                }
+            }
+        } else {
+            await waitMs(CLOSE_SETTLE_FLOOR_MS - settleMs);
+            settleMs = CLOSE_SETTLE_FLOOR_MS;
+        }
     }
 
     const returned = before.ok && lastFree !== null ? lastFree - before.free : null;
@@ -2613,6 +2841,13 @@ async function closePassAndMeasure(lights, packet, readerSession, label, targetF
         " toTarget=" + (toTarget === null ? "?" : signedHex(toTarget)) +
         " landed=" + (landedAt > 0 ? "poll " + landedAt + "/" + polls : "no (" + polls + " polls)") +
         " settle=" + settleMs + "ms -- " + verdict);
+
+    if (LANDING_VERDICT) {
+        const landing = classifyLanding(landingSeries);
+
+        note(label + ": landing " + describeLandingVerdict(landing) +
+            " " + landingSeriesText(landingSeries));
+    }
 }
 
 function createArena(packet) {
@@ -2847,7 +3082,15 @@ const SWEEP_PARKING_RETRIES = 0;
  * fourteen of them. The f axis measured a quantity the late chain needed; this one does not.
  */
 const SWEEP_ATTEMPTS_PER_F = 1;
-const SWEEP_MAX_F = 0;
+/*
+ * 2026-12-11: the protocol's diff (PROTOCOLE-RUN-DECISIF.md) is applied. WAVE-29 consequence 1
+ * says a single f=0 attempt always fires cold -- sixteen copies, one at n=9 -- and T=f+4 needs
+ * an attempt already preceded or a throwaway warm-up. Seven attempts up the f axis give both:
+ * only the run's first attempt is cold, and the compositions grow to DRAIN_MAX_F=6. The early
+ * chain hands over one victim and only the first attempt carves P, so this is a measurement of
+ * the miss's decomposition, not a second chance at a hit.
+ */
+const SWEEP_MAX_F = 6;
 /* Snapshots of the two completion bytes while the handlers come in. */
 /*
  * The trigger fires 200 us after the guard gate, on the worker's own sleep, so its request
@@ -3006,7 +3249,13 @@ const GATE_GUARD_LAUNCHED_BASE = 0x5c0;
 const FIRE_GATE = 0x5e0;
 /* Poll step and bound for the guard launch bytes: 20 us, so the copy leaves that soon after. */
 const FIRE_POLL_NS = 20000n;
-const FIRE_POLL_SLICES = 100;
+/*
+ * 400 slices, nominal 8 ms. The 4000 that replaced 100 on 2026-12-11 was only ever meant to
+ * separate "the worker is late" from "the worker never registers", and WAVE-34 retired the
+ * question: the launch byte was being read at the wrong address, the worker was always fine.
+ * One slice measures ~190 us rather than the nominal 20, so this budget is around 76 ms.
+ */
+const FIRE_POLL_SLICES = 400;
 /*
  * The pad: one CreateFile, a write, so it parks behind the commit's writes like a rename but
  * takes a single path chunk. Two guards hold the four chunks the head class-42 slab still has
@@ -3027,6 +3276,15 @@ const GATE_DRAINER_RELEASE = 0x3f0;
 const DRAIN_START_BASE = 0x620;
 const DRAIN_DONE_BASE = 0x660;
 const GATE_DRAINER_LAUNCHED_BASE = 0x6a0;
+/*
+ * Where a handler says it has *reached* its gate, before waiting on it. The main thread polls
+ * these before it opens the release gate, which turns the blind WAVE_SETTLE_NS sleep into a
+ * proof of state: `waveWait` blocks, so a mark here means the open will reach that worker.
+ * Eight slots from 0x700, past the last launch byte at 0x6c0, inside the same 0x1000 page the
+ * attempt already memset. The drainer that missed its launch on 2026-12-11 08:40 and froze the
+ * console was waiting on exactly this guarantee.
+ */
+const GATE_PARKED_BASE = 0x700;
 const WAVE_SETTLE_NS = 2000000n;
 /*
  * The reference's releaseSettleDelayNs, in milliseconds, spent by yielding to the game loop
@@ -3220,7 +3478,7 @@ function waveScheduling(base, index) {
     return {priority: base.priority + index * WAVE_PRIORITY_STEP, core: base.core};
 }
 
-function launchWaveWorker(worker, handle) {
+function launchWaveWorker(worker, handle, role) {
     call_rop(GADGET_MEMCPY, worker.frame, worker.backup, BigInt(worker.size));
 
     /*
@@ -3236,7 +3494,25 @@ function launchWaveWorker(worker, handle) {
     const raw = createRawWorker(worker.frame, worker.scheduling,
                                 {stack: worker.stack, handleBuf: worker.handleBuf});
 
-    startRawWorker(raw);
+    /*
+     * createRawWorker reports svcCreateThread's failure in `rc` and leaves `handle` at zero.
+     * startRawWorker already refuses to start such a worker, but the caller counted the object
+     * as launched -- `active` only filters nulls -- so an attempt could open a gate for a thread
+     * that does not exist and then wait on a reply that never comes (WAVE-31). The core's own
+     * orchestration checks `rc` for the same reason; this path did not. Return null so the
+     * caller's count sees the shortfall, and log the code so the failure has a name.
+     */
+    if (raw.rc !== 0) {
+        note("Wave worker not created: role=" + (role || "?") + " rc=0x" + raw.rc.toString(16));
+        return null;
+    }
+
+    const startRc = startRawWorker(raw);
+
+    if (startRc !== 0) {
+        note("Wave worker not started: role=" + (role || "?") + " rc=0x" + startRc.toString(16));
+        return null;
+    }
 
     return raw;
 }
@@ -3326,7 +3602,9 @@ function preparePlacementWave(readerSession) {
 
         const started = signal + BigInt(START_GUARD_BASE + index * 8);
         const done = signal + BigInt(DONE_GUARD_BASE + index * 8);
+        const parked = signal + BigInt(GATE_PARKED_BASE + index * 8);
         const worker = makeWaveWorker([
+            waveMarkDone(parked),
             waveWait(signal + BigInt(GATE_GROUP_RELEASED)),
             waveSleep(GUARD_DELAYS_NS[index]),
             waveMarkDone(started),
@@ -3337,10 +3615,10 @@ function preparePlacementWave(readerSession) {
              * right after the rename's reply, so the sweep line can place every guard
              * against the commit's write burst and the trigger's copy. */
             waveTick()
-        ], [4], waveScheduling(scheduling, GUARD_PRIORITY_BASE + index));
+        ], [5], waveScheduling(scheduling, GUARD_PRIORITY_BASE + index));
 
-        guards.push({index, handle, source, destination, packet, started, done, worker,
-            tickDone: 6});
+        guards.push({index, handle, source, destination, packet, started, done, parked, worker,
+            tickDone: 7});
     }
 
     /*
@@ -3385,12 +3663,23 @@ function preparePlacementWave(readerSession) {
         buildGuardPacket(packet, source, destination, sourceBytes, destinationBytes);
 
         const started = signal + BigInt(DRAIN_START_BASE + index * 8);
+        /*
+         * The launch byte's own address, carried on the object. The poll used to read the first
+         * `count` slots of the base instead, which only works while the selected drainers are a
+         * contiguous prefix. They are not: the composition picks the short drainer (index 3) at
+         * odd f, so the byte was written at 0x6b8 and read at 0x6a0, and the attempt was declared
+         * unarmed while the worker was fine (2026-12-11, idx=3 launchedAddr=0x6b8, parked=1
+         * started=1 done=1). Every "a worker never armed" reading before that day is suspect.
+         */
+        const launched = signal + BigInt(GATE_DRAINER_LAUNCHED_BASE + index * 8);
         const done = signal + BigInt(DRAIN_DONE_BASE + index * 8);
+        const parked = signal + BigInt(GATE_PARKED_BASE + (WAVE_MAX_DRAINERS + index) * 8);
         const worker = makeWaveWorker([
+            waveMarkDone(parked),
             waveWait(signal + BigInt(GATE_DRAINER_RELEASE)),
             waveSleep(DRAIN_STEP_NS * BigInt(index)),
             waveMarkDone(started),
-            waveMarkDone(signal + BigInt(GATE_DRAINER_LAUNCHED_BASE + index * 8)),
+            waveMarkDone(launched),
             waveSend(packet),
             waveMarkDone(done),
             /* Same completion tick as the guards: the drainers launch first, so their
@@ -3398,10 +3687,10 @@ function preparePlacementWave(readerSession) {
              * the tick is what says whether the f this drainer was meant to spend survived
              * the choreography or went back to the free list. */
             waveTick()
-        ], [4], waveScheduling(scheduling, GUARD_PRIORITY_BASE + index));
+        ], [5], waveScheduling(scheduling, GUARD_PRIORITY_BASE + index));
 
         drainers.push({index, short, handle, source, destination, packet, sourceBytes,
-            destinationBytes, started, done, worker, tickDone: 6});
+            destinationBytes, started, done, parked, launched, worker, tickDone: 7});
     }
 
     /*
@@ -3798,6 +4087,63 @@ function preparePlacementWave(readerSession) {
  * set after its send returns, so an unset byte means the request is still parked in the
  * server, which is the state the dose needs.
  */
+
+/*
+ * How long to wait for an attempt's threads to leave their chains before the next attempt
+ * reuses their frames. The chains are short (a wait, a send, a tick), so anything close to this
+ * means the join failed and the frame must not be reused.
+ */
+const JOIN_TIMEOUT_NS = 200000000n;
+
+/* Open every gate an attempt might be parked on, so its threads can run their chains to the end. */
+function openWaveGates(signal) {
+    for (const gate of [GATE_COMMIT_RELEASE, GATE_DRAINER_RELEASE, GATE_GROUP_RELEASED,
+        GATE_PAD_RELEASE]) {
+        call_rop(F_SignalToAddress, signal + BigInt(gate), 1n, 0n, 0x7FFFFFFFn);
+    }
+}
+
+/*
+ * Wait for each launched raw thread to exit. There is no other join in this file: a worker owns
+ * a frame page and a 64 KiB stack page, both reused by the next attempt's GADGET_MEMCPY and
+ * memset. Clobbering them under a live thread sends it into a rewritten instruction stream,
+ * which is what a console freeze looks like from here. Every reuse must be preceded by this.
+ */
+function joinWaveWorkers(workers, timeoutNs) {
+    let joined = 0;
+    let stuck = 0;
+
+    for (const worker of workers) {
+        if (!worker || !worker.handle) {
+            continue;
+        }
+
+        if (waitRawThread(worker.handle, timeoutNs)) {
+            joined++;
+        } else {
+            stuck++;
+        }
+    }
+
+    return {joined: joined, stuck: stuck};
+}
+
+/*
+ * How many of the given slots have been marked by their worker. Same synchronous poll as
+ * `waitForWaveGate`, but over a list, and it returns the count reached instead of a slice
+ * number: the caller decides whether a short count aborts the attempt.
+ */
+function countParked(slots) {
+    let parked = 0;
+
+    for (const address of slots) {
+        if (Number(read8(address)) & 0xff) {
+            parked++;
+        }
+    }
+
+    return parked;
+}
 
 /* Poll a worker's flag from the payload thread, synchronously: the game loop stays out. */
 function waitForWaveGate(address) {
@@ -4270,6 +4616,9 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
      * previous one left, and a retry at a given f is a whole boot.
      */
     let lastAttempt = null;
+    /* The previous attempt's raw threads, so the next one can join them before it reuses their
+     * frame and stack pages. Without this the only guarantee was a comment. */
+    let lastLaunched = [];
 
     let retriesLeft = SWEEP_PARKING_RETRIES;
 
@@ -4290,6 +4639,13 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
             continue;
         }
 
+        /*
+         * The phase notes below cost nothing: no allocation, no IPC, no counter read. A read
+         * would pin a block (~7 KB) until the next flush, and twenty-two of them once drained the
+         * wave's own megabyte and killed the service mid-sweep -- so the instrument has to
+         * locate the death first, and only then pay for a reading where the state matters.
+         */
+        note("Sweeping the grid: f=" + fTry + " repeat=" + repeat + " composing");
         const attemptDrainers = selectDrainers(prepared.drainers, plan);
         const expectedDrainers = plan.longDrainers + plan.shortDrainers;
 
@@ -4300,6 +4656,23 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
         }
 
         if (lastAttempt) {
+            /*
+             * Join the previous attempt's threads before anything reuses their pages. This is
+             * the step the comment below used to assert without doing: a guard still in flight
+             * when the next attempt restored the same frame and memset the same 64 KiB stack
+             * sent it into a rewritten instruction stream, which is a console freeze. Measured
+             * 2026-12-11: run 2 read `f=1 guards=2/2 done=g0:0,g1:0` and died at `f=2`, while
+             * run 1 with the same shape at `f=3` survived because those guards had finished.
+             * A thread that will not join ends the sweep: no later f can be committed safely.
+             */
+            const previous = joinWaveWorkers(lastLaunched, JOIN_TIMEOUT_NS);
+
+            if (previous.stuck > 0) {
+                note("Sweeping the grid: previous attempt joined=" + previous.joined +
+                    " stuck=" + previous.stuck + " action=abort, a thread outlived its attempt");
+                break;
+            }
+
             /*
              * Clear every gate and completion byte left by the previous attempt. Its workers
              * are joined by now, so no waiter can be rearmed by the reset.
@@ -4352,12 +4725,39 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
 
         const launched = [
             prepared.commit
-                ? launchWaveWorker(prepared.commit, prepared.commit.sendHandles) : null,
-            ...attemptDrainers.map(drainer => launchWaveWorker(drainer.worker, drainer.handle)),
-            ...waveGuards.map(guard => launchWaveWorker(guard.worker, guard.handle)),
-            launchWaveWorker(prepared.trigger, prepared.triggerHandles)
+                ? launchWaveWorker(prepared.commit, prepared.commit.sendHandles, "commit") : null,
+            ...attemptDrainers.map(drainer =>
+                launchWaveWorker(drainer.worker, drainer.handle, "drainer" + drainer.index)),
+            ...waveGuards.map(guard =>
+                launchWaveWorker(guard.worker, guard.handle, "guard" + guard.index)),
+            launchWaveWorker(prepared.trigger, prepared.triggerHandles, "trigger")
         ];
         const active = launched.filter(worker => worker !== null);
+        lastLaunched = active;
+
+        /*
+         * Wait for every drainer and guard to report that it reached its gate, rather than
+         * assuming WAVE_SETTLE_NS covered the thread start-up. A worker that never got there is
+         * not a slow worker: opening its gate changes nothing, the attempt has no reply to wait
+         * for, and the console freezes on that wait (WAVE-31). The sleep stays after the check
+         * so the only variable this change moves is the proof of state.
+         */
+        const parkedSlots = [
+            ...attemptDrainers.map(drainer => drainer.parked),
+            ...waveGuards.map(guard => guard.parked)
+        ];
+        let parkedAtGate = countParked(parkedSlots);
+
+        for (let wait = 0; wait < WAVE_SLICES && parkedAtGate < parkedSlots.length; wait++) {
+            call_rop(F_Sleep, WAVE_SLICE_NS);
+            parkedAtGate = countParked(parkedSlots);
+        }
+
+        if (parkedAtGate < parkedSlots.length) {
+            note("Sweeping the grid: f=" + fTry + " parked at gate=" + parkedAtGate +
+                "/" + parkedSlots.length + " action=skip, a handler never reached its gate");
+            continue;
+        }
 
         /* Let every worker reach its gate before the signal, as the production wave does. */
         call_rop(F_Sleep, WAVE_SETTLE_NS);
@@ -4373,6 +4773,7 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
                      prepared.signal + BigInt(GATE_COMMIT_RELEASE), 1n, 0n, 0x7FFFFFFFn);
 
             commitLaunched = waitForWaveGate(prepared.signal + BigInt(GATE_COMMIT_LAUNCHED));
+            note("Sweeping the grid: f=" + fTry + " commit launched=" + commitLaunched);
         }
 
         call_rop(F_Sleep, RELEASE_LEAD_NS);
@@ -4390,16 +4791,87 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
                      prepared.signal + BigInt(GATE_DRAINER_RELEASE), 1n, 0n, 0x7FFFFFFFn);
 
             for (; drainAttempts < FIRE_POLL_SLICES; drainAttempts++) {
-                drainersLaunched = countLaunched(prepared.signal,
-                                                 GATE_DRAINER_LAUNCHED_BASE,
-                                                 attemptDrainers.length);
+                drainersLaunched = attemptDrainers.filter(drainer =>
+                    (Number(read8(drainer.launched)) & 0xff) !== 0).length;
 
                 if (drainersLaunched === attemptDrainers.length) {
                     break;
                 }
 
+                /*
+                 * Re-signal every slice. F_WaitForAddress is an *event* wait -- it returns when
+                 * the address changes, not when it already holds the value, as the FIRE_GATE
+                 * comment records from the 2026-12-07 measurement. A worker that registers after
+                 * the single signal therefore waits out its full 5 s timeout, and every later
+                 * reuse of its frame and stack page then runs under a live thread. One signal is
+                 * a race; a pulse per slice is not.
+                 */
+                call_rop(F_SignalToAddress,
+                         prepared.signal + BigInt(GATE_DRAINER_RELEASE), 1n, 0n, 0x7FFFFFFFn);
                 call_rop(F_Sleep, FIRE_POLL_NS);
             }
+        }
+
+        note("Sweeping the grid: f=" + fTry + " drainers launched=" + drainersLaunched +
+            "/" + attemptDrainers.length + " polls=" + drainAttempts);
+
+        /*
+         * A short launch cannot be allowed to run. The 2026-12-11 08:40 freeze landed exactly
+         * here: `f=1` read `drainers launched=0/1 polls=100`, the sweep went on with a worker
+         * that had never signalled, and the console froze before the attempt's own line. Every
+         * worker this attempt armed is still parked on its gate, so the attempt has no reply to
+         * wait for and no composition left to measure. The top of the next iteration resets the
+         * signal page, which releases whatever this attempt armed.
+         */
+        if (drainersLaunched < attemptDrainers.length) {
+            /*
+             * The chain is parked -> wait -> sleep -> started -> launched -> send. Reading the
+             * three bytes at the point of failure splits it in two: parked only means the thread
+             * ran its first instruction, started means the wait returned and the failure is the
+             * sleep, and nothing past parked with 760 ms of pulsing means the wait itself never
+             * released. These are read8 calls on our own signal page, so the reading costs the
+             * heap nothing.
+             */
+            note("Sweeping the grid: f=" + fTry + " launched=" + drainersLaunched +
+                "/" + attemptDrainers.length + " action=skip, a worker never armed; parked=" +
+                attemptDrainers.map(drainer => Number(read8(drainer.parked)) & 0xff).join(",") +
+                " started=" + attemptDrainers.map(drainer =>
+                Number(read8(prepared.signal + BigInt(DRAIN_START_BASE + drainer.index * 8))) & 0xff)
+                .join(",") +
+                " done=" + attemptDrainers.map(drainer => Number(read8(drainer.done)) & 0xff).join(",") +
+                " idx=" + attemptDrainers.map(drainer => drainer.index).join(",") +
+                " launchedAddr=" + attemptDrainers.map(drainer =>
+                hex(GATE_DRAINER_LAUNCHED_BASE + drainer.index * 8)).join(",") +
+                " page=" + [GATE_DRAINER_RELEASE, GATE_GROUP_RELEASED, GATE_COMMIT_RELEASE,
+                START_GUARD_BASE, GATE_GUARD_LAUNCHED_BASE, DRAIN_START_BASE, DRAIN_DONE_BASE,
+                GATE_DRAINER_LAUNCHED_BASE, GATE_PARKED_BASE].map(offset =>
+                hex(offset) + ":" + (Number(read8(prepared.signal + BigInt(offset))) & 0xff)).join(" "));
+
+            /*
+             * The attempt is abandoned, but its threads are not: the one that never armed is
+             * still inside its wait, and the guards are parked on a gate that was never opened.
+             * They own the frame and stack pages the next attempt is about to overwrite, so the
+             * gates are opened and the threads joined before anything is reused.
+             */
+            openWaveGates(prepared.signal);
+            const flushed = joinWaveWorkers(active, JOIN_TIMEOUT_NS);
+            note("Sweeping the grid: f=" + fTry + " flush joined=" + flushed.joined +
+                " stuck=" + flushed.stuck);
+
+            /*
+             * A thread that will not leave its chain still owns its frame and stack page, and
+             * the next attempt relaunches the same worker objects -- the guards are relaunched
+             * every attempt by construction. Overwriting those pages under a live thread is
+             * what crashes the console (2026-12-11 08:40 and 08:52 both died one step after a
+             * reuse). So a stuck join ends the sweep: the attempt is abandoned, and so is every
+             * later f, because none of them can be composed safely.
+             */
+            if (flushed.stuck > 0) {
+                note("Sweeping the grid: f=" + fTry + " action=abort, a thread will not join");
+                break;
+            }
+
+            continue;
         }
 
         call_rop(F_SignalToAddress,
@@ -4447,6 +4919,10 @@ async function runPlacementWave({readerSession, packet, arena, block, prepared})
                 break;
             }
 
+            /* Same event-wait race as the drainers: a guard that registers after the single
+             * signal sleeps out its 5 s timeout, so the gate is re-signalled each slice. */
+            call_rop(F_SignalToAddress,
+                     prepared.signal + BigInt(GATE_GROUP_RELEASED), 1n, 0n, 0x7FFFFFFFn);
             call_rop(F_Sleep, FIRE_POLL_NS);
         }
 
@@ -5008,7 +5484,24 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step, wind
     const groupArenas = Math.ceil(PRESSURE_GROUPS * 59 / BULK_OBJECT_LIMIT);
     const pressureKeepBytes = PRESSURE_PAGES * EXPECTED_PAGE_BYTES + class2Arenas * SESSION_BYTES +
         PRESSURE_GROUPS * GROUP_PAGE_BYTES + groupArenas * SESSION_BYTES;
-    const holdKeepBytes = EARLY_KEEP_PAGES * EXPECTED_PAGE_BYTES + pressureKeepBytes;
+    /*
+     * The keep, derived: the dose first, the room as the flexible half. `doseKeep` is what keeps
+     * the hold's meal at EARLY_HOLD_DOSE_LIGHTS; `roomFloor` is the lowest keep that still leaves
+     * the window a room, and it wins only when the heap cannot pay both.
+     */
+    const doseKeepBytes = (last.ok ? last.free : 0) - EARLY_HOLD_DOSE_LIGHTS * LIGHT_BYTES_ESTIMATE;
+    const roomFloorBytes = MIX_FINE_FLOOR_BYTES + pressureKeepBytes + EARLY_APPARATUS_BYTES +
+        EARLY_WINDOW_ROOM_MIN_LIGHTS * LIGHT_BYTES_ESTIMATE;
+    const holdKeepBytes = Math.max(doseKeepBytes, roomFloorBytes);
+
+    if (roomFloorBytes > doseKeepBytes) {
+        note("The keep is room-bound: entry " + (last.ok ? hex(last.free) : "?") +
+            " cannot pay both the " + EARLY_HOLD_DOSE_LIGHTS + "-light dose and the " +
+            EARLY_WINDOW_ROOM_MIN_LIGHTS + "-light minimum room; the dose shrinks to ~" +
+            (last.ok ? Math.floor((last.free - roomFloorBytes) / LIGHT_BYTES_ESTIMATE) : "?") +
+            " lights");
+    }
+
     const held = await holdBelowKeep({arena, readerSession, packet, keepBytes: holdKeepBytes,
         slotsLeft: BULK_OBJECT_LIMIT, label: "Holding below the keep"});
 
@@ -5144,6 +5637,50 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step, wind
      * a held attempt stays held through the wave, because the lake stays drained exactly
      * as long as its eaters hold it.
      */
+    /*
+     * The prime, 2026-12-11 (ALLOC-78). A close of mass shifts the front's INDEX without
+     * touching its rate: pass 1, which follows no release, fronts at a median of 76 lights,
+     * while pass 2, always preceded by a teardown, fronts at a median of 58 and twice as often
+     * under 60 -- and the two pass-3 fronts on record both landed at index 0. Pass 1 never
+     * benefits from that, so this opens a batch on the main arena and closes it again before
+     * the window starts: the chunks churn the class's bins, the free returns to where it was,
+     * and the geometry above page P never moves (the effect crosses arenas -- the teardowns
+     * that produced it churned one table and the next pass fronted on another). The batch is
+     * sized to the observed releases (172-232 lights) while staying clear of the window floor;
+     * a prime that would dig into the room is skipped rather than half-done.
+     */
+    if (EARLY_PRIME_PASS_ONE) {
+        const primeStart = sampleFree(readerSession, packet);
+        const primeDig = EARLY_PRIME_LIGHTS * LIGHT_BYTES_ESTIMATE;
+
+        if (!primeStart.ok || primeStart.free - primeDig < MIX_FINE_FLOOR_BYTES + 0x40000) {
+            note("Priming the class: skipped, free=" + (primeStart.ok ? hex(primeStart.free) : "?") +
+                " leaves no room for " + EARLY_PRIME_LIGHTS + " lights above the floor");
+        } else {
+            const primed = await batchOpenLights(arena, EARLY_PRIME_LIGHTS, borrowThreadScheduling());
+
+            /*
+             * The close goes through the teardown path on purpose. The counter is back at +2 ms
+             * (ALLOC-61, ALLOC-69), so nothing needs waiting for the level's sake -- but every
+             * teardown that ever shifted a front early ran this path, with its three-second
+             * settle floor and its landing watch. A bare close here would change two things at
+             * once, and a null result could not say whether the close failed or the settle was
+             * the missing ingredient.
+             */
+            if (primed.length > 0) {
+                await closePassAndMeasure(primed, packet, readerSession, "Priming the class",
+                                          primeStart.free, false);
+            }
+
+            const primeAfter = sampleFree(readerSession, packet);
+
+            note("Priming the class: opened " + primed.length + "/" + EARLY_PRIME_LIGHTS +
+                " lights and closed them through the teardown path, free " +
+                hex(primeStart.free) + " -> " + (primeAfter.ok ? hex(primeAfter.free) : "?") +
+                " -- the bins are churned, the level is back");
+        }
+    }
+
     let victim = null;
     let spentAttempts = 0;
     let readbackCandidates = [];
@@ -5201,7 +5738,8 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step, wind
             floorStopsInARow++;
 
             if (floorStopsInARow >= EARLY_WINDOW_FLOOR_BUDGET) {
-                note("Hunting the boundary (pass " + pass + "): two floor passes without a front -- the supply outlasts the drill;" +
+                note("Hunting the boundary (pass " + pass + "): " + floorStopsInARow + " floor passes without a front (budget " +
+                    EARLY_WINDOW_FLOOR_BUDGET + ") -- the supply outlasts the drill;" +
                     " bailing to keep the next entry's poison under its cap");
                 break;
             }
@@ -5336,6 +5874,41 @@ async function runEarlyVictimPlacement({readerSession, packet, arena, step, wind
                 windowLightsEaten + " lights -- the lake was refilling during the run, let the game settle and resend",
             synchronizer, single, children, victim: null, mixLights,
             hold: held.hold, fine: held.fine, last: missed.ok ? missed : last};
+    }
+
+    /*
+     * The partition probe (ALLOC-75): the class-51 stock is per session, so the twenty arenas
+     * the population already holds are twenty supplies we have never touched -- every light this
+     * pipeline ever opened went to the main arena or a window arena. One light per arena, costed
+     * against the free counter, says whether a population table serves span chunks at all, and
+     * `front` on one of them says it has class-51 state but no stock of its own. It runs after
+     * the outcome is decided, so it cannot disturb the geometry it is meant to inform.
+     */
+    if (PARTITION_PROBE && population.length > 0) {
+        const findings = [];
+
+        for (const probeArena of population.slice(0, PARTITION_PROBE_ARENAS)) {
+            const before = sampleFree(readerSession, packet);
+            const opened = openDomainCommand(probeArena.session, probeArena.root, LIGHT_CMD, packet);
+            const after = sampleFree(readerSession, packet);
+
+            if (!opened.ok) {
+                findings.push("open-failed");
+                continue;
+            }
+
+            const cost = before.ok && after.ok ? classifyTargetCost(before.free - after.free, LIGHT_BYTES_ESTIMATE) : "unknown";
+            findings.push(cost);
+
+            if (closeDomainObjectNow(probeArena.session, opened.object, packet) !== 0) {
+                findings.push("close-failed");
+            }
+        }
+
+        const cached = findings.filter(cost => cost === "cached").length;
+        note("Probing the population's partitions: " + cached + " cached of " + findings.length +
+            " arenas -- " + findings.join(",") +
+            (cached > 0 ? " (stock lives on population tables)" : " (no class-51 stock on population tables)"));
     }
 
     /* The post-window sample: the pipeline's wave gate and the pin's bracket both read
@@ -5492,16 +6065,65 @@ async function runGroomingPipeline(readerSession, packet) {
         note("Unfrozen comparison run: the game stays live through the pipeline");
     }
 
-    let preDrain = saturateSpanClass(readerSession, packet, arena, "Draining the span arena",
-                                     EARLY_VICTIM ? EARLY_ENTRY_DRAIN_FLOOR_BYTES : ENTRY_DRAIN_FLOOR_BYTES,
-                                     ENTRY_DRAIN_MAX_LIGHTS);
+    /*
+     * The silence bench, before anything of ours allocates: with the game frozen and the
+     * pipeline idle, the counter's own drift is the measurement ALLOC-73 leaves open. Flat
+     * twice means the frozen arena deposits nothing and the window's supply was stock the
+     * drain never exhausted; a climb names the resistant thread's rate and the freeze is not
+     * the lever. It sits here because the drain comes next and would dirty the reading.
+     */
+    if (SILENCE_BENCH) {
+        const benchReadings = [];
 
+        for (const windowMs of SILENCE_BENCH_WINDOWS_MS) {
+            const probe = await probeSilenceWindow(readerSession, packet, windowMs);
+
+            if (probe.delta === null) {
+                benchReadings.push("+" + windowMs + "ms:read-error");
+                continue;
+            }
+
+            const rate = probe.delta / (windowMs / 1000) / LIGHT_BYTES_ESTIMATE;
+
+            benchReadings.push("+" + windowMs + "ms:" + signedHex(probe.delta) +
+                " (~" + rate.toFixed(1) + " lights/s)");
+        }
+
+        let gameLabel;
+
+        if (pausedGame && pausedGame.paused.length > 0) {
+            gameLabel = "frozen";
+        } else {
+            gameLabel = "live";
+        }
+
+        note("Silence bench (game " + gameLabel + "): " + benchReadings.join(" ") +
+            (pausedGame && pausedGame.paused.length === 0 ? " -- the pause did not take" : ""));
+    }
+
+    /*
+     * The entry drain is OFF (2026-12-11, ALLOC-80 and the 13-run census). It was the level
+     * oracle of a model we no longer hold: the drain's depth does not reduce the stock the
+     * window faces, its crossing does not predict that stock, and what it leaves unconsumed the
+     * hold eats anyway -- `drain + hold = entry - keep`, a fixed total, so removing it changes
+     * the room by nothing. Its 100 lights cost ~1.4 s of serial server time each run.
+     *
+     * What it does cost to remove is the only CLASSIFIED consumption before page P: the hold
+     * opens in batches and never reads the per-object cost, so a lean boot that starts carving
+     * pages inside the hold would now do so silently. That is the trade, and the `exact`
+     * landings of the fence and page P are the tell -- they go inexact if a stray carve has
+     * moved the buddy's head.
+     */
+    let preDrain = ENTRY_DRAIN ?
+        saturateSpanClass(readerSession, packet, arena, "Draining the span arena",
+                          ACTIVE_ENTRY_DRAIN_FLOOR_BYTES, ENTRY_DRAIN_MAX_LIGHTS) :
+        {entries: [], boundary: null, anchor: null, startFree: last.ok ? last.free : null};
     /* The attempts' light counts, for the exit's regime tell: a re-drain that eats the full
      * budget again says the storm shaved nothing (a standing lake), a shorter one says the
      * troughs are moving and a resend can catch one. */
     const deepAttemptCounts = [preDrain.entries.length];
 
-    for (let deepRetry = 1; !preDrain.boundary && deepRetry <= EARLY_DEEP_RETRIES; deepRetry++) {
+    for (let deepRetry = 1; !preDrain.boundary && deepRetry <= ENTRY_DEEP_RETRY_BUDGET; deepRetry++) {
         /* The failed drain's lights go back and the game gets its threads: the freeze's
          * starved catch-up is the only incinerator (every close of ours returns), but it can
          * only eat what has landed -- so the poll comes first (the counter's climb IS the
@@ -5517,7 +6139,7 @@ async function runGroomingPipeline(readerSession, packet) {
         let pollSpent = 0;
 
         while (recovered.ok && pollSpent < EARLY_DEEP_RETRY_POLL_MS &&
-               recovered.free < ENTRY_DRAIN_FLOOR_BYTES + EARLY_DEEP_RETRY_RECOVER_BYTES) {
+               recovered.free < ACTIVE_ENTRY_DRAIN_FLOOR_BYTES + EARLY_DEEP_RETRY_RECOVER_BYTES) {
             await waitMs(EARLY_DEEP_RETRY_POLL_STEP_MS);
             pollSpent += EARLY_DEEP_RETRY_POLL_STEP_MS;
             recovered = sampleFree(readerSession, packet);
@@ -5555,7 +6177,7 @@ async function runGroomingPipeline(readerSession, packet) {
         }
 
         preDrain = saturateSpanClass(readerSession, packet, arena, "Retrying the drain (cycle " + deepRetry + ")",
-                                     EARLY_VICTIM ? EARLY_ENTRY_DRAIN_FLOOR_BYTES : ENTRY_DRAIN_FLOOR_BYTES,
+                                     ACTIVE_ENTRY_DRAIN_FLOOR_BYTES,
                                      ENTRY_DRAIN_MAX_LIGHTS);
         deepAttemptCounts.push(preDrain.entries.length);
     }
@@ -5603,7 +6225,19 @@ async function runGroomingPipeline(readerSession, packet) {
      * slots), and a boot refused twice is past every in-run lever -- the reboot resets the
      * lake to the fresh ~400.
      */
-    if (!preDrain.boundary) {
+    if (!preDrain.boundary && SHORT_ENTRY_DRAIN && ENTRY_DRAIN) {
+        /*
+         * The short drain's normal exit: no front is the expected shape, not a refusal. The
+         * drain spent its budget on the class-51 supply it uses and the window inherits the
+         * rest of the coverage; the crossing this run logs is the drained count, which keeps
+         * the lake reading the corpus already carries.
+         */
+        note("The short drain stopped at its budget: " + entryLights.length +
+            " lights, no front -- the window carries the forage; free=" +
+            (last.ok ? hex(last.free) : "?"));
+    }
+
+    if (!preDrain.boundary && !SHORT_ENTRY_DRAIN) {
         /* The regime tell: every attempt eating the same full budget means the storm shaved
          * nothing -- the menu has no work to burn and the lake is standing; anything shorter
          * means the troughs moved under us and a resend can catch one (measured: logs 180410
@@ -5651,7 +6285,7 @@ async function runGroomingPipeline(readerSession, packet) {
      * The admission rule: a crossing that is TOO DEEP is as condemned as no crossing -- the
      * depth is the server-congestion reading that predicts the mix's stock (ALLOC-47).
      */
-    const admissionCrossing = entryLights.length - 1;
+    const admissionCrossing = preDrain.boundary ? entryLights.length - 1 : entryLights.length;
 
     if (admissionCrossing > ADMISSION_MAX_CROSSING) {
         let admissionVerdict;
@@ -6454,13 +7088,15 @@ async function runGroomingPipeline(readerSession, packet) {
          * ate the wave's working room, because a starved sweep crashes the service instead of
          * measuring anything.
          */
-        if (victim && targeted.ok && targeted.free >= WAVE_FREE_FLOOR_BYTES) {
+        if (victim && targeted.ok && targeted.free >= WAVE_FREE_FLOOR_BYTES + WAVE_LAUNCH_MARGIN_BYTES) {
             fired = await runPlacementWave({readerSession, packet, arena, block: pageBlock,
                 prepared: wave});
         } else {
             if (victim) {
                 note("PIPELINE: free=" + hex(targeted.ok ? targeted.free : 0) +
-                    " is under the wave floor " + hex(WAVE_FREE_FLOOR_BYTES) + ", the wave is skipped");
+                    " is under the wave floor " + hex(WAVE_FREE_FLOOR_BYTES + WAVE_LAUNCH_MARGIN_BYTES) +
+                    " (floor " + hex(WAVE_FREE_FLOOR_BYTES) + " + launch margin " +
+                    hex(WAVE_LAUNCH_MARGIN_BYTES) + "), the wave is skipped");
             } else {
                 let skipReason;
 

@@ -331,3 +331,94 @@ export function settledLevel(readings, {maxPolls = SETTLE_MAX_POLLS} = {}) {
 
     return {ok: false, reason: "unsettled", polls: used, moved};
 }
+
+/*
+ * The landing verdict, the 2026-12-10 protocol's instrument. A failed release has two
+ * signatures a fixed wait cannot tell apart: tranches still in flight when the next phase
+ * started (the wait left too early), or the return landed and the live game ate it back
+ * (no wait can help). The verdict reads the samples a close pass already collects over its
+ * own wait and names the regime: "steps-late" -- a level the counter certified rose again,
+ * so the landing was still running; "eaten-after-max" -- the counter peaked then declined,
+ * so the bytes came back and were consumed; "stable" -- neither. A pass that still
+ * misbehaves against a stable verdict settles the third regime the old floor comment claims:
+ * the class settles later than the counter (CLOSE_SETTLE_FLOOR_MS, 1-in-5 against 3-in-5
+ * crossings) -- and that regime's signal is the pass's own serves, not this counter.
+ *
+ * The step threshold walks between the noise and the signal: the counter jitters 0x50, the
+ * measured tranche was 0x1080, one light is 0x1C48 -- 0x1000 rejects the jitter and accepts
+ * both real events.
+ */
+export const LANDING_STEP_BYTES = 0x1000;
+
+/**
+ * Classify a close pass's landing samples.
+ *
+ * @param {Array<{t: number, free: number}>} series Chronological samples; t is milliseconds
+ * since the closes finished, free is the counter reading. The first sample belongs to the
+ * interval before the closes (ALLOC-61: it reads the trough), and the classifier tolerates
+ * it because every decision needs a pair or a margin, never a single reading.
+ * @param {{stepBytes?: number}} options stepBytes overrides the tranche/eat threshold.
+ * @returns {{ok: boolean, reason?: string, verdict: string, flatAtMs: number|null,
+ * maxFree: number|null, lastFree: number|null, samples: number}} verdict is one of
+ * "stable", "steps-late", "steps" (climbed without ever pausing), "eaten-after-max",
+ * "steps-then-eaten", or "unread" with ok false.
+ */
+export function classifyLanding(series, {stepBytes = LANDING_STEP_BYTES} = {}) {
+    const points = [];
+
+    for (const point of series || []) {
+        if (point && Number.isFinite(point.t) && Number.isFinite(point.free)) {
+            points.push(point);
+        }
+    }
+
+    if (points.length < 3) {
+        return {ok: false, reason: "too-few-samples", verdict: "unread",
+            flatAtMs: null, maxFree: null, lastFree: null, samples: points.length};
+    }
+
+    let flatIndex = null;
+
+    for (let index = 1; index < points.length; index++) {
+        if (points[index].free === points[index - 1].free) {
+            flatIndex = index;
+            break;
+        }
+    }
+
+    let maxIndex = 0;
+
+    for (let index = 1; index < points.length; index++) {
+        if (points[index].free > points[maxIndex].free) {
+            maxIndex = index;
+        }
+    }
+
+    const maxFree = points[maxIndex].free;
+    const lastFree = points[points.length - 1].free;
+    let steps;
+
+    if (flatIndex === null) {
+        steps = maxFree - points[0].free > stepBytes;
+    } else {
+        steps = maxIndex >= flatIndex && maxFree - points[flatIndex].free > stepBytes;
+    }
+
+    const eaten = maxIndex < points.length - 1 && maxFree - lastFree > stepBytes;
+
+    let verdict;
+
+    if (steps && eaten) {
+        verdict = "steps-then-eaten";
+    } else if (steps) {
+        verdict = flatIndex === null ? "steps" : "steps-late";
+    } else if (eaten) {
+        verdict = "eaten-after-max";
+    } else {
+        verdict = "stable";
+    }
+
+    return {ok: true, verdict,
+        flatAtMs: flatIndex === null ? null : points[flatIndex].t,
+        maxFree, lastFree, samples: points.length};
+}
