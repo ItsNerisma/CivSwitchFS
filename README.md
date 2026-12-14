@@ -6,6 +6,11 @@ CivSwitchFS races `fsp-srv` heap allocations to rewrite a content-storage cache 
 
 Semi-untethered: install the persistent payload once over the network, then every launch runs from the game save with no computer needed.
 
+> [!NOTE]
+> This branch is the heap solver experiment, driven by [probe-solver.mjs](examples/probe-solver.mjs) and [probe-solver-f.mjs](examples/probe-solver-f.mjs). The solver ported the so1anum fork's deterministic placement to this build: build the N=1 free-page state and fire a single copy at the floor aim.
+> It never landed a confirmed alias on the console, so the production exploit lives on [main](https://github.com/ItsNerisma/CivSwitchFS/tree/main).
+> The branch stays online as research material: the probes, the host tests under [tools/](tools/) and the measurements they produced are still useful.
+
 > [!WARNING]
 > Each failed wave writes path bytes at an unknown heap address. The exploit includes abort guards, heap-counter verification, and post-wave safety checks, but the risk is not zero. Read [BRICK_RISKS.md](BRICK_RISKS.md) for the failure states and when to hard reboot.
 
