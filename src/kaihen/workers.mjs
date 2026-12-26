@@ -3,8 +3,8 @@
 // and pm-launch) built on CivSwitchFS's raw-thread frames.
 
 import runtime from "../core/runtime.mjs";
-import {check, khLog, hex, readU64LE, readU32LE, readNative, track,
-    verifySdkCode, arenaSlots, writeNative} from "./state.mjs";
+import {check, hex, readU64LE, readU32LE, readNative,
+    verifySdkCode} from "./state.mjs";
 import {readFs} from "./endpoint.mjs";
 import {exportHandle} from "./objects.mjs";
 import {cancelThread, stubCallU64, NATIVE} from "./pm.mjs";
@@ -45,7 +45,7 @@ export function makeEvent(context, name) {
     void rc;
     const bytes = readNative(address, 8);
     check(bytes[0] === 0 && bytes[1] === 1 && readU32LE(bytes, 4) === 0,
-        "event " + name + " did not initialize unsignaled");
+          "event " + name + " did not initialize unsignaled");
     return address;
 }
 
@@ -74,30 +74,29 @@ export async function prepareApiWorkers(context) {
     }
     const matches = Object.values(groups).filter(rows => rows.length === 7);
     check(matches.length === 1,
-        "API-worker group is not unique (" + matches.length + " groups)");
+          "API-worker group is not unique (" + matches.length + " groups)");
     const workers = [];
     for (const node of matches[0]) {
         const current = await readFs(context, node.address, 0x1c0);
         check(current[0x40] === 3 && readU32LE(current, 0x1b0) === node.handle &&
             readU64LE(current, 0x68) === node.entry,
-            "API thread " + hex(node.address) + " changed");
+              "API thread " + hex(node.address) + " changed");
         const copy = await exportHandle(context, node.handle,
-            "FS API thread " + node.id);
+                                        "FS API thread " + node.id);
         const out = allocPage(0x40);
         runtime.write64(out, 0n);
         const identity = stubCallU64(NATIVE.threadId, out, copy.handle);
         check(identity.rc === 0 && identity.value === node.id,
-            "copied API thread " + node.id + " identity check failed (rc=" +
+              "copied API thread " + node.id + " identity check failed (rc=" +
             hex(identity.rc) + " value=" + identity.value + ")");
         workers.push({address: node.address, sourceHandle: node.handle,
             id: node.id, entry: node.entry, handle: copy.handle});
     }
     const cancellations = workers.map(worker => cancelThread(worker.handle));
     check(cancellations.every(rc => rc === 0),
-        "API worker cancellation was rejected: " +
+          "API worker cancellation was rejected: " +
         cancellations.map(hex).join(","));
     context.apiWorkers = workers;
-    await khLog("api workers bound: " + workers.map(w => hex(w.id)).join(" "));
     return workers;
 }
 
@@ -121,15 +120,15 @@ export function prepareGatedWorker(context, requests, label) {
     const frame = buildRawFrame(calls);
     const scheduling = borrowThreadScheduling();
     check(scheduling && scheduling.priority > 0,
-        "no borrowed thread scheduling for " + label);
+          "no borrowed thread scheduling for " + label);
     const worker = createRawWorker(frame.frame, scheduling);
     check(worker && worker.rc === 0 && worker.handle,
-        "raw worker creation failed for " + label + " rc=" + hex(worker && worker.rc));
+          "raw worker creation failed for " + label + " rc=" + hex(worker && worker.rc));
     startRawWorker(worker);
     check(worker.started, label + " thread failed to start");
     // The worker must still be parked on the gate event.
     check(readFrameResult(frame.frame, 0) === runtime.FRAME_SENTINEL,
-        label + " passed its start gate before release");
+          label + " passed its start gate before release");
     const prepared = {label, gate, frame, worker, sendIndices, requests,
         released: false, joined: false};
     context.worker = prepared;
@@ -153,12 +152,12 @@ export function workerFinished(prepared) {
         value !== runtime.FRAME_SENTINEL);
 }
 
-export function joinGatedWorker(prepared, timeoutMs = 60000) {
+export async function joinGatedWorker(prepared, timeoutMs = 60000) {
     const until = Date.now() + timeoutMs;
     while (!workerFinished(prepared)) {
         check(Date.now() < until, prepared.label +
             " did not finish; retaining its frame and handles");
-        runtime.waitMs(10);
+        await runtime.waitMs(10);
     }
     const waitRc = waitRawThread(prepared.worker.handle, 1000000000n);
     check(waitRc === 0, prepared.label + " wait after completion failed: " + hex(waitRc));

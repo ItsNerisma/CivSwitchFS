@@ -3,11 +3,11 @@
 // the PC launcher drives with embedded base64 payloads.
 
 import runtime from "../core/runtime.mjs";
-import {check, hex, readU64LE, readU32LE, readNative, writeNative,
-    track, arenaSlots, bytesToHex, u64Bytes} from "./state.mjs";
+import {check, hex, readU64LE, readNative, writeNative,
+    track, arenaSlots, u64Bytes} from "./state.mjs";
 import {cmifSend, requireOk} from "./wire.mjs";
 
-const {closeHandle, allocPage, writeStr} = runtime;
+const {closeHandle, writeStr} = runtime;
 
 const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -16,11 +16,20 @@ export function base64Decode(text) {
     let bits = 0, acc = 0;
     for (let i = 0; i < text.length; i++) {
         const code = text.charCodeAt(i);
-        if (code === 61) break; // '='
+
+        if (code === 61) {
+            break;
+        } // '='
+
         const value = B64.indexOf(text[i]);
-        if (value < 0) continue;
+
+        if (value < 0) {
+            continue;
+        }
+
         acc = (acc << 6) | value;
         bits += 6;
+
         if (bits >= 8) {
             bits -= 8;
             out.push((acc >> bits) & 0xff);
@@ -31,19 +40,34 @@ export function base64Decode(text) {
 
 // -- SD filesystem ---------------------------------------------------------
 
+// One plain fsp-srv root clone serves the SD open, the notifier open and the
+// bootstrap's fs_root argument. Cloning once avoids a second plain root and a
+// duplicate cmd-18 probe in the bootstrap.
+export function ensurePlainFsRoot(context) {
+    if (context.fsRootPlain) {
+        return context.fsRootPlain;
+    }
+
+    const plain = runtime.cloneObject(context.fspSrv.handle,
+                                      context.fspSrv.rootObj);
+    check(plain > 0, "plain root clone for the SD card failed");
+    context.fsRootPlain = plain;
+    track(context, plain, "fs-root-plain");
+    return plain;
+}
+
 // OpenSdCardFileSystem (cmd 18) through a PLAIN root clone: domain routing
 // would deliver the filesystem as a domain object id, but every SD path
 // command needs a plain session handle.
 export function openSdCard(context) {
-    if (globalThis.__KH.sd) return globalThis.__KH.sd;
-    if (!context.fsRootPlain) {
-        const plain = runtime.cloneObject(context.fspSrv.handle,
-            context.fspSrv.rootObj);
-        check(plain > 0, "plain root clone for the SD card failed");
-        context.fsRootPlain = plain;
+    const plain = ensurePlainFsRoot(context);
+
+    if (globalThis.__KH.sd) {
+        return globalThis.__KH.sd;
     }
+
     const slots = arenaSlots(context);
-    const reply = cmifSend(context.fsRootPlain, {
+    const reply = cmifSend(plain, {
         pkt: slots.pkt, cmd: 18, input: [], rawWords: 8
     });
     requireOk(reply, "OpenSdCardFileSystem");
@@ -51,7 +75,18 @@ export function openSdCard(context) {
     check(handle, "SD filesystem open returned no handle");
     track(context, handle, "sdcard");
     globalThis.__KH.sd = handle;
+    // This handle demonstrably answered cmd 18, so the same plain root is
+    // proven for the bootstrap's own OpenSdCardFileSystem.
+    context.fsRootPlainProven = true;
     return handle;
+}
+
+// Forget the cached plain SD session once it has been converted to a domain
+// (donor.mjs). A later SD path command reopens a fresh plain session.
+export function clearSdCardCache(handle) {
+    if (globalThis.__KH && globalThis.__KH.sd === handle) {
+        globalThis.__KH.sd = null;
+    }
 }
 
 function pathPacket(context, handle, cmd, path, extra) {
@@ -80,14 +115,17 @@ export function ensureSdDirectories(context, sd, target) {
     for (const part of parts) {
         directory += "/" + part;
         const present = sdGetEntryType(context, sd, directory);
-        if (present.transport === 0 && present.result !== 0)
+
+        if (present.transport === 0 && present.result !== 0) {
             sdCreateDirectory(context, sd, directory);
+        }
     }
 }
 
 // Remove a file if it exists (idempotent restage).
 export function removeSdFile(context, sd, path) {
     const present = sdGetEntryType(context, sd, path);
+
     if (present.transport === 0 && present.result === 0) {
         const removed = pathPacket(context, sd, 1, path);
         requireOk(removed, "remove stale " + path);
@@ -97,15 +135,15 @@ export function removeSdFile(context, sd, path) {
 // Create a file with the given size.
 export function createSdFile(context, sd, path, size) {
     const created = pathPacket(context, sd, 0, path,
-        [0, 0, 0, 0, 0, 0, 0, 0].concat(u64Bytes(BigInt(size))));
+                               [0, 0, 0, 0, 0, 0, 0, 0].concat(u64Bytes(BigInt(size))));
     requireOk(created, "create " + path);
 }
 
 export function sdOpenFile(context, sd, path, mode) {
     const reply = pathPacket(context, sd, 8, path,
-        [mode & 0xff, 0, 0, 0]);
+                             [mode & 0xff, 0, 0, 0]);
     check(reply.transport === 0 && reply.result === 0 && reply.moves.length === 1,
-        "open " + path + " failed: transport=" + hex(reply.transport) +
+          "open " + path + " failed: transport=" + hex(reply.transport) +
         " result=" + hex(reply.result));
     return reply.moves[0];
 }
@@ -164,13 +202,16 @@ export function sdReadFile(context, sd, path, maxLen) {
     try {
         const size = sdFileSize(context, handle);
         check(size > 0n && size <= BigInt(maxLen || 0x100000),
-            path + " size " + size + " out of bounds");
+              path + " size " + size + " out of bounds");
         const parts = [];
-        for (let at = 0n; at < size; at += 0x10000n)
+        for (let at = 0n; at < size; at += 0x10000n) {
             parts.push(sdReadFileChunk(context, handle, Number(at),
-                Number(size - at > 0x10000n ? 0x10000n : size - at)));
+                                       Number(size - at > 0x10000n ? 0x10000n : size - at)));
+        }
         let out = [];
-        for (const part of parts) out = out.concat(part);
+        for (const part of parts) {
+            out = out.concat(part);
+        }
         return {bytes: out, size: Number(size)};
     } finally {
         closeHandle(handle);
@@ -183,12 +224,13 @@ export function sdWriteFile(context, sd, path, bytes) {
     ensureSdDirectories(context, sd, path);
     removeSdFile(context, sd, path);
     const created = pathPacket(context, sd, 0, path,
-        [0, 0, 0, 0, 0, 0, 0, 0].concat(u64Bytes(BigInt(bytes.length))));
+                               [0, 0, 0, 0, 0, 0, 0, 0].concat(u64Bytes(BigInt(bytes.length))));
     requireOk(created, "create " + path);
     const handle = sdOpenFile(context, sd, path, 3);
     try {
-        for (let at = 0; at < bytes.length; at += 0x10000)
+        for (let at = 0; at < bytes.length; at += 0x10000) {
             sdWriteFileChunk(context, handle, at, bytes.slice(at, at + 0x10000));
+        }
     } finally {
         closeHandle(handle);
     }
@@ -204,11 +246,17 @@ export function stagingStatus(context) {
     const out = {};
     for (const [name, item] of Object.entries(globalThis.__KH_MANIFEST || {})) {
         const entry = sdGetEntryType(context, sd, item.path);
+
         if (entry.transport === 0 && entry.result === 0) {
             const handle = sdOpenFile(context, sd, item.path, 1);
-            try { out[name] = sdFileSize(context, handle).toString(); }
-            finally { closeHandle(handle); }
-        } else out[name] = null;
+            try {
+                out[name] = sdFileSize(context, handle).toString();
+            } finally {
+                closeHandle(handle);
+            }
+        } else {
+            out[name] = null;
+        }
     }
     return out;
 }
@@ -250,13 +298,4 @@ export function stageFinish(context, name) {
     sdCommit(context, openSdCard(context));
     delete staging[name];
     return {ok: true, size: entry.size};
-}
-
-// Flag file: when /kaihen/civswitchfs-skipcheck exists, the chain skips
-// file-identity checks (sizes vs the pinned manifest) so a different
-// kaiHEN build can be run; presence is still required.
-export function sdSkipCheckPresent(context) {
-    const sd = openSdCard(context);
-    const probe = sdGetEntryType(context, sd, "/kaihen/civswitchfs-skipcheck");
-    return probe.transport === 0 && probe.result === 0;
 }

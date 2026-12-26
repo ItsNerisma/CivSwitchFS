@@ -11,7 +11,7 @@
 //     triggered after all (restores the run46 read)
 
 import runtime from "../core/runtime.mjs";
-import {check, khLog, hex, readU64LE, readU32LE, arenaSlots, arenaAlloc,
+import {check, khLog, hex, readU64LE, arenaSlots, arenaAlloc,
     track, u64Bytes} from "./state.mjs";
 import {readFs, writeFs} from "./endpoint.mjs";
 import {cmifSend, bareSendTransport, buildCmif} from "./wire.mjs";
@@ -26,11 +26,9 @@ export async function sessionBlockProbe(context, title) {
     const ep = context.ep;
     const layout = context.layout;
     check(owned && target && context.loaderCopy && ep && ep.armed && layout,
-        "session-block requires the loader-copy state");
+          "session-block requires the loader-copy state");
 
     const object = BigInt(target.object);
-    const pairBytes = await readFs(context, target.entry + 0x20, 0x10);
-    const metadata = readU64LE(pairBytes, 8);
     const holderVptr = BigInt(layout.holderVptr);
     const refField = target.object + 0x38;
 
@@ -44,7 +42,10 @@ export async function sessionBlockProbe(context, title) {
         const bytes = await readFs(context, winStart, WIN_LEN);
         const hits = [];
         for (let k = FIELD_BACK; k + 0x20 <= WIN_LEN; k += 8) {
-            if (readU64LE(bytes, k) !== obj) continue;
+            if (readU64LE(bytes, k) !== obj) {
+                continue;
+            }
+
             hits.push({at: k,
                 meta: readU64LE(bytes, k + 8),
                 id: readU64LE(bytes, k + 0x10),
@@ -71,8 +72,11 @@ export async function sessionBlockProbe(context, title) {
             input: [owned.root & 0xff, owned.root >> 8 & 0xff,
                 owned.root >> 16 & 0xff, owned.root >> 24 & 0xff],
             rawWords: 9});
-        if (reply.transport === 0 && reply.moves && reply.moves.length)
+
+        if (reply.transport === 0 && reply.moves && reply.moves.length) {
             copyHandle = track(context, reply.moves[0], "sb-copy");
+        }
+
         await khLog("SB1 copy transport=" + hex(reply.transport) +
             " handle=" + hex(copyHandle));
     } finally {
@@ -86,7 +90,7 @@ export async function sessionBlockProbe(context, title) {
     await khLog("SB2 new rows=" + fresh.length + " " +
         fresh.map(h => hex(winStart + h.at)).join(" "));
     check(fresh.length >= 1 && fresh.length <= 4,
-        "expected 1-4 new registration rows, got " + fresh.length);
+          "expected 1-4 new registration rows, got " + fresh.length);
     const domainRows = preDom.filter(h => h.holder === holderVptr);
     await khLog("SB2 domain rows=" + domainRows.length + " " +
         domainRows.map(h => hex(winStart + h.at)).join(" "));
@@ -105,8 +109,9 @@ export async function sessionBlockProbe(context, title) {
     check(watches.length <= 60, "too many watch fields: " + watches.length);
     const readAll = async () => {
         const out = [];
-        for (const w of watches)
+        for (const w of watches) {
             out.push(readU64LE(await readFs(context, w.addr, 8), 0));
+        }
         return out;
     };
     let last = await readAll();
@@ -139,7 +144,12 @@ export async function sessionBlockProbe(context, title) {
     const refEnd = readU64LE(await readFs(context, refField, 8), 0);
     await khLog("SB4 post-trail send rc=" + hex(rc) + " ref=" +
         hex(Number(refEnd & 0xffffffffn)));
-    if (copyHandle) try { runtime.closeHandle(copyHandle); }
-    catch (error) { /* dead */ }
+
+    if (copyHandle) {
+        try {
+            runtime.closeHandle(copyHandle);
+        } catch { /* dead */ }
+    }
+
     return {ok: true};
 }

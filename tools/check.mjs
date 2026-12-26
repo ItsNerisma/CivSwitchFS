@@ -14,7 +14,7 @@ import {
     CORE_DIR,
     CORE_FILES,
     CORE_GLOBALS,
-    coreBindingNames,
+    coreApiNames,
     MAX_PAYLOAD_BYTES,
     ROOT,
     SRC_DIR
@@ -51,7 +51,7 @@ for (const file of CORE_FILES) {
  * Every coreRuntime property a payload module uses has to exist in the injected
  * core. That way a removed core helper fails here instead of on the console.
  */
-const availableBindings = new Set([...coreBindingNames(), ...CORE_GLOBALS]);
+const availableBindings = new Set([...coreApiNames(), ...CORE_GLOBALS]);
 const payloadFiles = [
     path.join(SRC_DIR, "core.js"),
     path.join(SRC_DIR, "core", "steps", "setup.mjs"),
@@ -91,6 +91,113 @@ const missingBindings = [...usedBindings]
 if (missingBindings.length) {
     throw new Error("payload uses missing core bindings: " +
         missingBindings.join(", "));
+}
+
+/*
+ * The kaiHEN chain runs against the same injected core runtime. Scan its
+ * runtime.* accesses and destructures so a removed core helper fails here
+ * instead of mid-chain on the console.
+ */
+const chainFiles = [
+    path.join(SRC_DIR, "chain.mjs"),
+    path.join(SRC_DIR, "chain-sd.mjs"),
+    path.join(SRC_DIR, "kaihen.js"),
+    ...walk(path.join(SRC_DIR, "kaihen"))
+];
+const chainBindings = new Set();
+
+function isRuntimeModuleImport(node) {
+    if (node.type !== "ImportDeclaration") {
+        return false;
+    }
+
+    return typeof node.source.value === "string" &&
+        node.source.value.endsWith("runtime.mjs");
+}
+
+function runtimeMemberName(node, runtimeNames) {
+    if (node.type !== "MemberExpression" || node.computed) {
+        return null;
+    }
+
+    if (node.object.type !== "Identifier" || !runtimeNames.has(node.object.name)) {
+        return null;
+    }
+
+    if (node.property.type !== "Identifier") {
+        return null;
+    }
+
+    return node.property.name;
+}
+
+function runtimeDestructuredProperties(node, runtimeNames) {
+    if (node.type !== "VariableDeclarator" || !node.init) {
+        return null;
+    }
+
+    if (node.init.type !== "Identifier" || !runtimeNames.has(node.init.name)) {
+        return null;
+    }
+
+    if (node.id.type !== "ObjectPattern") {
+        return null;
+    }
+
+    return node.id.properties;
+}
+
+for (const file of chainFiles) {
+    const source = fs.readFileSync(file, "utf8");
+    const ast = acorn.parse(source, {ecmaVersion: "latest", sourceType: "module"});
+    const runtimeNames = new Set();
+
+    walkAst(ast, node => {
+        if (!isRuntimeModuleImport(node)) {
+            return;
+        }
+
+        for (const specifier of node.specifiers) {
+            if (specifier.type === "ImportDefaultSpecifier") {
+                runtimeNames.add(specifier.local.name);
+            } else if (specifier.type === "ImportSpecifier") {
+                chainBindings.add(specifier.imported.name);
+            }
+        }
+    });
+
+    walkAst(ast, node => {
+        const memberName = runtimeMemberName(node, runtimeNames);
+
+        if (memberName) {
+            chainBindings.add(memberName);
+        }
+
+        const properties = runtimeDestructuredProperties(node, runtimeNames);
+
+        if (!properties) {
+            return;
+        }
+
+        for (const property of properties) {
+            if (property.type !== "Property") {
+                continue;
+            }
+
+            const key = property.key.type === "Identifier" ?
+                property.key.name : property.key.value;
+            chainBindings.add(key);
+        }
+    });
+}
+
+const missingChainBindings = [...chainBindings]
+    .filter(name => !availableBindings.has(name))
+    .sort();
+
+if (missingChainBindings.length) {
+    throw new Error("kaiHEN chain uses missing core bindings: " +
+        missingChainBindings.join(", "));
 }
 
 // Flag adjacent strings that would fit together on one line.
@@ -148,6 +255,7 @@ function assertConditionalLayout(files) {
         const relativePath = path.relative(ROOT, file);
         const sourceType = file.endsWith(".mjs") ||
             relativePath === "src/core.js" ||
+            relativePath === "src/kaihen.js" ||
             relativePath.startsWith("tools/") ||
             relativePath.startsWith("examples/")
             ? "module" : "script";

@@ -49,13 +49,15 @@ npm install
    to delete your save file and reinstall it occasionally. [This esp32 LDN
    approach](https://github.com/SeanHeuc/CivSwitch/tree/main/esp32-ldn-civ7)
    is highly recommended.
-1. Download our kaiHEN 20261201 release for SD card use
-   (`kaiHEN-20261201-civswitchfs.zip`, e.g. from
-   [here](https://github.com/s8n/CivSwitchFS-kaiHEN/releases/)), copy the
-   contents of its `sdcard/` folder to the root of your microSD card, also
-   copy `bootstrap.bin` to `/kaihen/bin/bootstrap.bin` (our chain reads it
-   from the card, unlike upstream's own acquisition tool), and then insert
-   the card **before** you start.
+1. Download a kaiHEN release for SD card use: the latest official
+   (`kaiHEN-20261201.1.zip` from
+   [ouncebrew/kaihen releases](https://github.com/ouncebrew/kaihen/releases/),
+   or our CivSwitchFS-kaiHEN release if you use the split persistent install,
+   which adds `payload.js`). Copy the contents of its `sdcard/` folder to the
+   root of your microSD card. For `20261201.1`, also copy `bootstrap.bin` from
+   the zip root to `/kaihen/bootstrap.bin` by hand; newer releases already
+   include it at `sdcard/kaihen/bootstrap.bin`. Insert the card **before** you
+   start.
 2. Set up a network connection that won't get you Nintendo server access.
    Be very careful with this. If you don't know how to do this right,
    DO NOT USE THIS YET. It's not worth the risk of getting the blacklist
@@ -72,12 +74,19 @@ npm install
    ```
 
 5. Wait for about a minute while the save file is set up.
-6. Close Civilization VII normally. All subsequent starts of Civ 7 will automatically acquire FS then run kaiHEN.
+6. Close Civilization VII normally. All subsequent starts of Civ 7 will automatically acquire FS then run kaiHEN; a successful chain closes Civilization VII cleanly by itself once the HEN startup record is verified.
 7. After finishing the CivSwitchFS-kaiHEN runs, hold R while opening a switch 2 game.
    The first time, HEN only records the game's signing policy and the game starts
    as usual. The next R-held launch opens hbmenu. If it doesn't work, restart your system and run Civ7 to try again.
 8. HEN lasts until the console restarts. To use homebrew again after a restart, go into Civ7 and hit load again.
 
+**Note for the current official release (`20261201.1`):** upstream placed
+`bootstrap.bin` under `sdcard/kaihen/` only after that release. Its zip still
+has `bootstrap.bin` at the zip root, so copying `sdcard/` alone leaves
+`/kaihen/bootstrap.bin` missing. Copy that root `bootstrap.bin` to
+`/kaihen/bootstrap.bin` by hand. Builds from upstream `main` and the next
+official release already ship `sdcard/kaihen/bootstrap.bin`, so copying
+`sdcard/` needs no extra step there.
 
 **Tip:** You can go to Civ 7 settings -> Console to disable opening movies.
 
@@ -99,16 +108,40 @@ npm run relay
 
 Leave it running before the game loads the save: a receiver started later only sees the rest of the run. It prints the address it listens on, the file it writes under `logs/`, and this machine's addresses. It will listen as long as it is open, no need to relaunch it between runs.
 
-Note: To run a different kaiHEN build than the one marked as supported by
-the version of CivSwitchFS-kaiHEN you're running, create an empty
-file `/kaihen/civswitchfs-skipcheck` on the card. You'll need to copy over the new sdcard/ folder contents over, alongside putting `bootstrap.bin` to `/kaihen/bin/bootstrap.bin`. No support will be provided for users running unsupported versions.
+The chain reads the official kaiHEN SD layout directly. After promotion it
+checks that the required files are on the card
+(`/kaihen/bootstrap.bin`, `/kaihen/bin/ro/main`, `/kaihen/bin/hen/main`,
+`/kaihen/bin/game/main`, `/kaihen/bin/attach/subsdk`); if one is missing it
+lists the missing paths and stops before launching. Optional files
+(`/hbmenu.nro`, `/kaihen/lib/*`, `/kaihen/system.json`,
+`/switch/ounceshell/ounceshell.nro`) only produce a warning. The old
+`/kaihen/kaihen-civswitch.json` and `/kaihen/civswitchfs-skipcheck` files are
+no longer read. Builds with this tree run (`20261201` and `20261201.1`
+tested); older builds without `/kaihen/bin/attach/subsdk` stop with that path
+listed.
 
-Our releases are cut from the upstream build plus two additions: the
-`kaihen-civswitch.json` support descriptor (lets the payload check it is
-running against a release it knows) and `payload.js` (the kaiHEN chain,
-used by the split persistent install), with upstream's root-level
-`bootstrap.bin` also copied to `sdcard/kaihen/bin/bootstrap.bin` because
-our chain reads it from the card.
+Our releases add `/kaihen/payload.js` for the split persistent install
+(`--split`); the embedded install (`--chain`) and `tools/kaihen.mjs` do not
+need it.
+
+#### Check the SD card from the PC
+
+`check:sd` verifies the same paths as the payload, so you can catch a missing
+file before booting the console. It runs on Linux, macOS and Windows:
+
+```sh
+npm run check:sd -- /run/media/<user>/<card>
+```
+
+```powershell
+npm run check:sd -- "E:\"
+```
+
+The command prints each path as required or optional with its size, exits 0
+when every required file is present, and exits 1 with the missing paths and a
+copy hint otherwise. It also points out a legacy `/kaihen/bin/bootstrap.bin`
+when `/kaihen/bootstrap.bin` is missing. Like the payload, it checks presence
+only, not sizes or release versions.
 
 ### Launch CivSwitchFS by itself (not for end users)
 
@@ -121,15 +154,6 @@ npm run send -- <console-ip>
 
 Wait for **`You just Civ Sevened your machine, congrats`** which obviously means success :tada: !
 Then, the loader automatically shows `Awaiting payload at <ip>:9026` and you are free to send payloads.
-
-### Race timing schedule
-
-~~~js
-var roleDelays = [0, 300000, 350000, 450000, 550000, 650000, 1000000, 1200000, 1300000, 1700000];
-var guardDelays = [150000, 300000];
-~~~
-
-These built-in delays are in [`src/core/config.mjs`](src/core/config.mjs). The wave is deterministic: the shot plan comes from a free run below the descriptor array, the guard dose is the lever on the buffer's distance, and the pin cost is learned then locked. The baseline schedule stays fixed for a run; change the source values to retune it.
 
 ### Controls
 
@@ -151,15 +175,15 @@ These built-in delays are in [`src/core/config.mjs`](src/core/config.mjs). The w
 boot. Once kaiHEN runs, holding R while opening a game starts hbmenu
 instead of the game. kaiHEN normally starts from SmileBASIC (a Switch
 game with a built-in BASIC interpreter); this chain starts it from
-Civilization VII. Targets the **20261201** release on firmware 23.0.1.
+Civilization VII. Targets the **20261201** and **20261201.1** official
+releases (and any build with the same SD tree) on firmware 23.0.1.
 
 On top of the usual setup you need:
 
-- the kaiHEN release unpacked on your computer (the 20261201 zip as
-  extracted, `sdcard/` and `bootstrap.bin` included)
-- an SD card in the console: the first run copies hbmenu, the game loader,
-  the HEN programs and the shared libraries to it, later runs can pass
-  `--no-stage`
+- the official kaiHEN release unpacked on your computer (`sdcard/` and the
+  root `bootstrap.bin` included)
+- an SD card in the console: the first run copies the SD tree to it, later
+  runs can pass `--no-stage`
 
 Run the exploit first, wait for the success line, then the launcher:
 
@@ -168,49 +192,104 @@ npm run send -- <console-ip>      # wait for "You just Civ Sevened"
 node tools/kaihen.mjs <console-ip> --dir /path/to/kaiHEN-20261201
 ```
 
-A successful run ends with:
+A successful run ends with (stage timings are printed on the `STAGES:` line):
 
 ```
+KH: STAGES: endpoint=...ms layout=...ms ... total=...ms
 KH: === HEN IS RUNNING ===
--- kaiHEN is running. Close Civilization VII normally; hold R while opening a Switch 1 or 2 game twice. --
+KH: hold R while opening a Switch 1 or Switch 2 game twice.
+KH: Closing Civilization VII cleanly; hold R while opening a Switch 1 or Switch 2 game twice.
+KH: SDK clean exit ready: GetSelfController cache 0x...
+KH: Calling nn::oe::ExitApplication (ISelfController Exit, clean close).
 ```
 
-Then close Civ 7 normally (don't power off), hold R while opening another
-game twice. The first R-held launch only records the game's signing policy and
-the game starts as usual; the second R-held launch opens hbmenu. kaiHEN
-keeps running until the console restarts.
+The clean exit goes through the game SDK's own `nn::oe::ExitApplication` and
+runs only after the HEN startup record verified (operation `Complete`, result
+0, gate/channel restore success). The cache endpoint is deliberately left
+active: HEN adopts it as its FS-memory channel and keeps using it for layeredfs
+and game arming, so the chain does not retire it after bootstrap. If a stage
+fails before HEN starts, the failure cleanup may try the conditional endpoint
+retire and log `STATE IS UNSAFE` when it cannot prove the drop; the game is
+left open, so follow that line (hard reboot when told), then hold R while
+opening another game twice. The first R-held launch only records the game's
+signing policy and the game starts as usual; the second R-held launch opens
+hbmenu. kaiHEN keeps running until the console restarts.
 
 The launcher stages the SD card, then runs the chain: it re-arms the
-endpoint (the fs write path), reads the domain layout, copies the game's
-loader fs session, builds a donor (a stand-in code filesystem), performs
-the launch (the game's code filesystem is exchanged for kaiHEN's), and
-finally runs the bootstrap NRO, which talks to that loader session copy
-to start the HEN. Everything it prints goes to stdout; tee it if you
-want to keep it.
+endpoint (the fs write path), reads the domain layout (a table-first Loader-root
+lookup in the 0x4000 domain table, with the full capture scan kept as a
+fallback), copies the game's loader fs session, builds a donor (a stand-in code
+filesystem backed by `/main` and `/main.npdm` at the SD card root), performs
+the launch (the game's code filesystem is exchanged for kaiHEN's), and finally
+runs the bootstrap NRO, which talks to that loader session copy to start the
+HEN. Everything it prints goes to stdout; tee it if
+you want to keep it.
+
+The chain opens the SD filesystem once and shares that session across the
+layout check, donor writes and the donor domain conversion; `bootstrap.bin` is
+read before the conversion. The donor pair (`/main` and `/main.npdm`) is written
+at the SD card root, not in the game's save, and retained there. The signed
+`main.npdm` captured from the RO title doubles as the policy cache: later boots
+read `/main.npdm`, skip the RO CodeFS open and capture, and reuse both donor
+files by content. Delete `/main.npdm` to force a fresh capture, for example
+after a firmware update. The donor stage still sends one bare save commit (no
+save files) to flush the chain's write-through entries before HEN starts, as
+described in BRICK_RISKS.md. The endpoint itself stays live for HEN.
+
+Set `globalThis.__KH_NO_CLOSE = true` before the chain (or pass `--no-close` to
+the launcher) to leave the game open. For diagnostics, `__KH_PROOF_DUMP`,
+`__KH_HEALTH_PROBE` and `__KH_VERIFY_DONOR` re-enable the opt-in proofs;
+`__KH_LOG_PAUSE_MS` overrides the per-line log pause.
 
 | Option | Effect |
 |---|---|
-| `--dir DIR` | kaiHEN release folder (default `../kaiHEN-20261201` from the repo root). The 20261201 layout (`sdcard/`), the older flat layout and our SD-shaped layout are auto-detected |
+| `--dir DIR` | official kaiHEN release folder (default `../kaiHEN-20261201` from the repo root). The official layout (root `bootstrap.bin` + `sdcard/`) and an SD-root layout are auto-detected |
 | `--status-only` | report SD state and exit |
 | `--force` | restage files even when their size already matches |
 | `--no-hbmenu`, `--no-programs` | skip staging those files |
 | `--no-stage` | skip the SD probe and staging entirely (files must already be on the card) |
+| `--no-close` | leave Civilization VII open after a successful run (diagnostics; the chain normally closes it cleanly) |
 | `--probes`, `--dx` | also run the debug diagnostics (TS/SR/SB probes / DX experiments; default skip list is `dx,probes`). Their sends close the loader session copy the bootstrap needs. |
 | `--skip A,B` | explicit skip list, overrides the default `dx,probes` |
 
 ### When it fails
 
+- If the log says `required kaiHEN files missing on the SD card`, copy the
+  listed paths from the release's `sdcard/` folder (and its root
+  `bootstrap.bin` to `/kaihen/bootstrap.bin`), then restart the game.
+- After a firmware update, delete `/main.npdm` from the SD card root so the
+  chain captures the RO title's new signed policy instead of reusing the old
+  donor file.
 - If it fails or freezes, restart your console (only hard-restart by holding
   power for 15 seconds, don't close game normally outside of a success) and retry.
 - One kaiHEN launch per console boot. After a run that reached
   `launch complete`, you cannot update or restart kaiHEN without a restart; the launcher
   refuses a second launch on the same boot.
 
+## Updating from CivSwitchFS
+
+The fork records the last synced CivSwitchFS commit in `.civswitchfs-sync.json`.
+To pull newer upstream changes into this workspace:
+
+~~~sh
+npm run sync:civswitchfs -- --dry-run
+npm run sync:civswitchfs
+npm run check
+~~~
+
+The script reads `../CivSwitchFS` by default. Pass `--upstream /path/to/CivSwitchFS` to use another checkout. Files the fork never touched are copied from upstream. Files with kaiHEN deltas go through a three-way merge against the last synced commit, so clean upstream edits merge automatically while the fork changes stay. Commit the fork changes before syncing.
+
+If a conflict appears, resolve the markers in the listed files, then record the merged state:
+
+~~~sh
+npm run sync:civswitchfs -- --mark-synced
+~~~
+
 ## Troubleshooting
 
 If you're having issues with a reduced success rate, etc, you should reset your save fully and reinstall. This is recommended to do when you're updating, especially if you're moving to v2 or onwards (v2 was released 2026-11-18).
 
-- (make sure your kaiHEN files on SD are up to date)
+- (make sure your kaiHEN files on SD are up to date; run `npm run check:sd -- <sd-root>` to verify the layout)
 - Delete your Civ7 save in Settings -> Data Management
 - Remove your cartridge, press + on Civ 7, delete it too (to wipe your cache we think, as it's a cartridge game you can just plug it back in), plug your cartridge back in
 - Boot up civ7, set up civswitch somehow (again, ldn is my favorite), then FIRST make sure you got the most recent copy of this repo locally, then run: `npm run persist:chain -- your.ip.here.blarf`
@@ -250,23 +329,6 @@ examples/            # small payload usage examples
 persist/             # persistence builder inputs, save codec, writer, and installer
 tools/               # build, send, persist, kaiHEN launcher, and checks
 ```
-
-- **`Pin qualified before the candidate storage.`**: the direct path qualified its cache pin and is moving on to candidate setup and alias installation.
-- **`Cache alias readback is original` or `displaced`**: the copy did not confirm an alias at the configured marker. A safe retry keeps the same marker and allocation order. Four consecutive unusable readbacks stop the run.
-- **Every attempt reports `original` while the console is online**: every failing log collected so far comes from a console with the network active. The same consoles succeeded right after switching to airplane mode. Enable airplane mode before launching Civilization VII, then load the save. 
-- **Saving the log of a network run**: `npm run send -- --save-logs <console-ip>` keeps every line in a timestamped file under `logs/` instead of scrolling it on screen. It prints the file path when the run ends and turns verbose summaries on.
-- You can use a persisted save with relay also to gather logs
-- If it doesn't work for you three time, it most likely won't work until you change your heap state (airplane mode, less profile / saves etc)
-- **`STATE IS SAFE TO RESTART`**: cleanup verified that workers stopped, the candidate cache is safe or retired, `/hole` is gone, tracked allocations were released, all PID writes were restored, and no retained endpoint is active. No known hazard forces a hard reboot before shutting down, but the hard reboot stays the lowest-risk exit, and the next run needs it anyway for a fresh heap.
-- **`STATE IS UNSAFE`**: do not close the game or reboot normally. Hard reboot by holding the power button for 15 seconds. See [the hard reboot explanation](BRICK_RISKS.md#why-a-hard-reboot-is-the-safe-option-here).
-- **`STATE IS UNKNOWN`**: cleanup could not be verified. Treat it as unsafe and hard reboot as described above.
-
-If several runs stop at the same alias readback state or memory discovery cannot find an address, start from a fresh Civ VII save and software data:
-
-1. Delete Civ VII save data in **System Settings > Data Management > Delete Save Data**. This also removes CivSwitchFS persistence stored in the game save.
-2. For a physical cartridge, eject it, select Civilization VII on the HOME menu, press **+**, then choose **Data Management > Delete Software**. Reinsert the cartridge afterward.
-3. Set up CivSwitch again, run `npm run persist -- <console-ip>` while its loader is reachable, then restart Civilization VII and load the prepared save.
-
 
 ## License
 

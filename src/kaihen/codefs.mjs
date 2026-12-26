@@ -3,13 +3,11 @@
 // CodeFS session to a domain, and compare adapter types with the donor.
 
 import runtime from "../core/runtime.mjs";
-import {check, khLog, hex, u64Bytes, readU64LE, readU32LE, readNative,
-    track, arenaSlots, bytesToHex, RO_TITLE} from "./state.mjs";
+import {check, hex, u64Bytes, readU64LE, readU32LE, readNative,
+    track, arenaSlots, bytesToHex} from "./state.mjs";
 import {cmifSend, requireOk, oneMovedHandle} from "./wire.mjs";
-import {sendContext, contextLog} from "./wire-context.mjs";
-import {readFs, fsPointer} from "./endpoint.mjs";
-
-const {closeHandle, writeStr} = runtime;
+import {sendContext} from "./wire-context.mjs";
+import {readFs} from "./endpoint.mjs";
 
 // OpenCodeFileSystem routed through a domain session to the Loader's shared-
 // table object id, then copied out as a plain session. Replaces the borrowed-
@@ -20,51 +18,52 @@ const {closeHandle, writeStr} = runtime;
 // the Loader's entry id dispatches to the Loader's object; the returned
 // CodeFS lands as a domain object we copy out through a legitimate entry.
 export async function openCodeFileSystemViaDomain(context, domainHandle,
-        loaderObjectId, title) {
+                                                  loaderObjectId, title) {
     const slots = arenaSlots(context);
-    for (let i = 0; i < 32; i++)
+    for (let i = 0; i < 32; i++) {
         runtime.write8(slots.info + BigInt(i), 0x5cn);
-    for (let i = 0; i < 0x1a4; i++)
+    }
+    for (let i = 0; i < 0x1a4; i++) {
         runtime.write8(slots.info + BigInt(32 + i), 0);
-    for (let i = 0; i < 32; i++)
+    }
+    for (let i = 0; i < 32; i++) {
         runtime.write8(slots.info + BigInt(32 + 0x1a4 + i), 0x5cn);
+    }
     const input = [1, 3, 0, 0, 0, 0, 0, 0].concat(u64Bytes(BigInt(title)));
     const reply = cmifSend(domainHandle, {
         pkt: slots.pkt, cmd: 0, input, domain: loaderObjectId,
         b: [{addr: slots.info + 32n, size: 0x1a4}]
     });
-    await khLog("DX5 domain-routed code-open transport=" + hex(reply.transport) +
-        " result=" + hex(reply.result === undefined ? -1 : reply.result) +
-        " objCount=" + (reply.objCount === undefined ? "-" : reply.objCount) +
-        " moves=" + (reply.moves ? reply.moves.length : "-"));
     requireOk(reply, "DX5 domain-routed OpenCodeFileSystem");
     let codeId = 0;
+
     if (reply.objCount === 1) {
         codeId = Number(runtime.read32(slots.pkt +
             BigInt(reply.at + 32))) >>> 0;   // no inline data: ids at +32
         check(codeId > 0 && codeId <= 0x4000,
-            "DX5 codefs object id out of table range: " + hex(codeId));
-        await khLog("DX5 codefs object id " + hex(codeId));
+              "DX5 codefs object id out of table range: " + hex(codeId));
     } else {
         check(reply.moves.length === 1,
-            "DX5 returned neither a domain object nor a moved handle");
+              "DX5 returned neither a domain object nor a moved handle");
     }
+
     let handle;
+
     if (codeId) {
         // Copy the new object out through its own (legitimate) table entry.
         const copied = cmifSend(domainHandle, {pkt: slots.pkt2, control: true,
             cmd: 1, input: [codeId & 0xff, codeId >> 8 & 0xff,
                 codeId >> 16 & 0xff, codeId >> 24 & 0xff], rawWords: 9});
         handle = oneMovedHandle(copied, "DX5 codefs copy-out");
-        await khLog("DX5 codefs copied out as " + hex(handle));
     } else {
         handle = reply.moves[0];
     }
+
     track(context, handle, "codefs");
     for (let i = 0; i < 32; i++) {
         check(runtime.read8(slots.info + BigInt(i)) === 0x5cn &&
             runtime.read8(slots.info + BigInt(32 + 0x1a4 + i)) === 0x5cn,
-            "code-info output exceeded its buffer");
+              "code-info output exceeded its buffer");
     }
     const info = readNative(slots.info + 32n, 0x1a4);
     const entry = {handle, title: title.toString(),
@@ -92,25 +91,21 @@ export function adoptCodeFileSystem(context, handle, infoAddr, added) {
 export function openCodeFileSystem(context, sourceRootHandle, title) {
     const slots = arenaSlots(context);
     // Guard around the info output to prove it did not overflow.
-    for (let i = 0; i < 32; i++)
+    for (let i = 0; i < 32; i++) {
         runtime.write8(slots.info + BigInt(i), 0x5cn);
-    for (let i = 0; i < 0x1a4; i++)
+    }
+    for (let i = 0; i < 0x1a4; i++) {
         runtime.write8(slots.info + BigInt(32 + i), 0);
-    for (let i = 0; i < 32; i++)
+    }
+    for (let i = 0; i < 32; i++) {
         runtime.write8(slots.info + BigInt(32 + 0x1a4 + i), 0x5cn);
+    }
     const input = [1, 3, 0, 0, 0, 0, 0, 0].concat(u64Bytes(BigInt(title)));
     const reply = cmifSend(sourceRootHandle, {
         pkt: slots.pkt, cmd: 0, input,
         b: [{addr: slots.info + 32n, size: 0x1a4}]
     });
-    if (reply.transport !== 0) {
-        let dump = "";
-        for (let i = 0; i < 16; i++)
-            dump += (dump ? " " : "") + hex(Number(runtime.read32(slots.pkt +
-                BigInt(i * 4))));
-        khLog("OpenCodeFileSystem transport " + hex(reply.transport) +
-            " handle " + hex(sourceRootHandle) + " reply words: " + dump);
-    }
+
     check(reply.transport === 0, "OpenCodeFileSystem transport " + hex(reply.transport));
     check(reply.result === 0, "OpenCodeFileSystem failed: " + hex(reply.result));
     check(reply.moves.length === 1, "OpenCodeFileSystem returned no filesystem");
@@ -119,7 +114,7 @@ export function openCodeFileSystem(context, sourceRootHandle, title) {
     for (let i = 0; i < 32; i++) {
         check(runtime.read8(slots.info + BigInt(i)) === 0x5cn &&
             runtime.read8(slots.info + BigInt(32 + 0x1a4 + i)) === 0x5cn,
-            "code-info output exceeded its buffer");
+              "code-info output exceeded its buffer");
     }
     const info = readNative(slots.info + 32n, 0x1a4);
     const entry = {handle, title: title.toString(),
@@ -141,16 +136,15 @@ export async function captureCodeFile(context, codeObject, name, limit) {
     writeStr(slots.path, "/" + name);
     const opened = sendContext(context, codeObject, {pkt: slots.pkt,
         cmd: 8, x: [{addr: slots.path, size: 0x301}], input: [1, 0, 0, 0]});
-    await contextLog("CC open /" + name, opened);
     check(opened.transport === 0 && opened.result === 0,
-        "code open /" + name + ": transport " + hex(opened.transport) +
+          "code open /" + name + ": transport " + hex(opened.transport) +
         " result " + hex(opened.result === -1 ? 0xffffffff : opened.result));
     const fileObject = opened.added;
     check(fileObject > 0, "code open /" + name + " added no object");
     const sizeReply = sendContext(context, fileObject,
-        {pkt: slots.pkt2, cmd: 4, input: []});
+                                  {pkt: slots.pkt2, cmd: 4, input: []});
     check(sizeReply.transport === 0 && sizeReply.result === 0,
-        "code size /" + name + ": result " + hex(sizeReply.result));
+          "code size /" + name + ": result " + hex(sizeReply.result));
     // Type-6 reply: SFCO, result, then payload — offsets vary; dump and
     // read the first plausible u64 (npdm sizes are 0x1000..0x100000).
     let size = 0n;
@@ -158,16 +152,22 @@ export async function captureCodeFile(context, codeObject, name, limit) {
         if (sizeReply.words[i] === 0x4F434653) {
             const lo = sizeReply.words[i + 2] | (sizeReply.words[i + 3] << 32);
             const lo2 = sizeReply.words[i + 4] | (sizeReply.words[i + 5] << 32);
-            if (lo > 0 && lo <= 0x100000) size = BigInt(lo);
-            else if (lo2 > 0 && lo2 <= 0x100000) size = BigInt(lo2);
-            else size = BigInt(lo);   // keep for the error message
+
+            if (lo > 0 && lo <= 0x100000) {
+                size = BigInt(lo);
+            } else if (lo2 > 0 && lo2 <= 0x100000) {
+                size = BigInt(lo2);
+            } else {
+                size = BigInt(lo);
+            }   // keep for the error message
+
             break;
         }
     }
     const length = limit ? Number(size > BigInt(limit) ? BigInt(limit) : size)
         : Number(size);
     check(length > 0 && length <= 0x100000,
-        "unexpected /" + name + " size " + size + " words [" +
+          "unexpected /" + name + " size " + size + " words [" +
         sizeReply.words.map(w => hex(w)).join(" ") + "]");
     const parts = [];
     for (let at = 0; at < length; at += 0x10000) {
@@ -180,13 +180,15 @@ export async function captureCodeFile(context, codeObject, name, limit) {
                 .concat(u64Bytes(BigInt(sizeChunk))),
             b: [{addr: slots.data, size: sizeChunk, attr: 1}]});
         check(reply.transport === 0 && reply.result === 0,
-            "code read /" + name + " @" + at + ": transport " +
+              "code read /" + name + " @" + at + ": transport " +
             hex(reply.transport) + " result " + hex(reply.result) +
             " [" + reply.words.map(w => hex(w)).join(" ") + "]");
         parts.push(readNative(slots.data, sizeChunk));
     }
     let all = [];
-    for (const part of parts) all = all.concat(part);
+    for (const part of parts) {
+        all = all.concat(part);
+    }
     return {name, bytes: all, size: Number(size), captured: length};
 }
 
@@ -197,7 +199,7 @@ export async function codeDomain(context, codeHandle, addedObject) {
     // inspection domain (the code-open reply added it), so no
     // ConvertToDomain is needed: the entry follows from the table layout.
     check(addedObject > 0 && addedObject <= 0x4000,
-        "CodeFS object id out of range: " + hex(addedObject));
+          "CodeFS object id out of range: " + hex(addedObject));
     const root = addedObject;
     const entry = context.layout.table + (root - 1) * 0x30;
     const entryBytes = await readFs(context, entry, 0x30);
@@ -209,7 +211,7 @@ export async function codeDomain(context, codeHandle, addedObject) {
         vptr: Number(readU64LE(header, 0))};
     check(row.domain >= 0x100000000 && row.object >= 0x100000000 &&
         row.object < 0x8000000000,
-        "CodeFS domain entry has no live owner or object");
+          "CodeFS domain entry has no live owner or object");
     context.codeRow = row;
     return row;
 }
@@ -231,7 +233,7 @@ export async function donorDomainRow(context) {
         entryTail: entryBytes.slice(0x18)};
     check(row.domain >= 0x100000000 && row.object >= 0x100000000 &&
         row.object < 0x8000000000,
-        "donor domain entry has no live owner or object");
+          "donor domain entry has no live owner or object");
     context.donorRow = row;
     return row;
 }
@@ -241,7 +243,7 @@ export function verifyAdapterTypes(context) {
     const donor = context.donorRow, code = context.codeRow;
     check(donor && code, "adapter types need donor and code rows");
     check(donor.metadata === code.metadata && donor.vptr === code.vptr,
-        "filesystem adapter types differ (donor vptr=" + hex(donor.vptr) +
+          "filesystem adapter types differ (donor vptr=" + hex(donor.vptr) +
         " code vptr=" + hex(code.vptr) + ")");
     return true;
 }
@@ -257,8 +259,15 @@ export async function bindSessions(context) {
     const rows = [];
     for (let i = 0; i + 0x88 <= bytes.length; i += 0x88) {
         const domain = readU64LE(bytes, i + 0x70);
-        if (readU64LE(bytes, i) !== BigInt(layout.holderVptr)) continue;
-        if (!checkDomains.includes(Number(domain))) continue;
+
+        if (readU64LE(bytes, i) !== BigInt(layout.holderVptr)) {
+            continue;
+        }
+
+        if (!checkDomains.includes(Number(domain))) {
+            continue;
+        }
+
         const row = {address: layout.slots + i, domain: Number(domain),
             parent: Number(readU64LE(bytes, i + 0x28)),
             wait: readU32LE(bytes, i + 0x30),
@@ -272,14 +281,12 @@ export async function bindSessions(context) {
         check(row.wait === row.receive && row.capacity === 0x100n &&
             row.tag === 1n && row.state === 1 &&
             layout.waiters.includes(row.parent),
-            "server-session shape differs at " + hex(row.address));
+              "server-session shape differs at " + hex(row.address));
         rows.push(row);
     }
     check(rows.length === 2 && new Set(rows.map(r => r.domain)).size === 2,
-        "server bindings are not unique: " + rows.length + " rows for domains " +
+          "server bindings are not unique: " + rows.length + " rows for domains " +
         checkDomains.map(hex).join(","));
     context.bound = {rows, waiters: layout.waiters};
-    await khLog("bound sessions: " + rows.map(r =>
-        hex(r.address) + "/dom=" + hex(r.domain)).join(" "));
     return context.bound;
 }

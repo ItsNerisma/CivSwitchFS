@@ -31,6 +31,28 @@ export function formatHeapCounter(counter) {
 }
 
 /**
+ * Coarse bucket of the counter-3 level: the 2026-12 corpus tracked sweep fertility against
+ * `before-alias`, with the region at or above 0x1c0000 mostly fertile (32/36 FOUND), the
+ * 0x80000..0x1c0000 middle split (5/10) and the low region mostly fertile too (59/82).
+ * Observation only: no decision reads it.
+ */
+export function formatCounter3Band(counter) {
+    if (counter === null || counter === undefined) {
+        return "unavailable";
+    }
+
+    if (counter >= 0x1c0000) {
+        return "high";
+    }
+
+    if (counter >= 0x80000) {
+        return "mid";
+    }
+
+    return "low";
+}
+
+/**
  * `state=0x…` for a copy line: the content-cache buffer manager counter after the wave.
  * A missing snapshot adds nothing.
  */
@@ -68,6 +90,71 @@ function counterDelta(before, after, index) {
 
 function signedHex(value) {
     return value < 0 ? "-0x" + (-value).toString(16) : "+0x" + value.toString(16);
+}
+
+/**
+ * The non-zero slots of one snapshot as `c0=0x… c3=0x…`, in index order. The counter lines
+ * used to print only c3/c5/c7/c9; the full vector is what could tell an anchor slab carved
+ * from the front apart from one served out of an existing bin-3 block.
+ */
+export function formatCounterVector(counters) {
+    if (!Array.isArray(counters)) {
+        return "unavailable";
+    }
+
+    const tokens = [];
+
+    for (let index = 0; index < counters.length; index++) {
+        const value = heapCounterAt(counters, index);
+
+        if (value === null) {
+            return "unavailable";
+        }
+
+        if (value !== 0) {
+            tokens.push("c" + index + "=0x" + value.toString(16));
+        }
+    }
+
+    return tokens.length ? tokens.join(" ") : "zero";
+}
+
+/**
+ * Every slot that moved between two snapshots as `cN=+0x…`, in index order, or `none`. The
+ * per-open footprint prints c3 and c5 alone; this delta is the full sixteen-slot answer.
+ */
+export function formatCounterDeltaVector(before, after) {
+    if (!Array.isArray(before) || !Array.isArray(after)) {
+        return "unavailable";
+    }
+
+    const tokens = [];
+    const count = Math.max(before.length, after.length);
+
+    for (let index = 0; index < count; index++) {
+        const delta = counterDelta(before, after, index);
+
+        if (delta === null || delta === 0) {
+            continue;
+        }
+
+        tokens.push("c" + index + "=" + signedHex(delta));
+    }
+
+    return tokens.length ? tokens.join(" ") : "none";
+}
+
+/**
+ * One absolute counter snapshot for the post-copy trace: c3/c5/c7/c9 name the buffer manager,
+ * the expHeap and the bufferPool at a stage boundary. The caller reads the vector once; this
+ * formatter stays pure and prints `unavailable` for a failed read.
+ */
+export function formatHeapTraceLine(label, counters) {
+    return "HEAP TRACE: " + String(label || "unknown") +
+        " · c3=" + formatHeapCounter(heapCounterAt(counters, 3)) +
+        " · c5=" + formatHeapCounter(heapCounterAt(counters, 5)) +
+        " · c7=" + formatHeapCounter(heapCounterAt(counters, 6)) +
+        " · c9=" + formatHeapCounter(heapCounterAt(counters, 9));
 }
 
 /**
@@ -110,21 +197,9 @@ export function formatOpenFootprint(before, after) {
         line += " · state=" + formatHeapCounter(stateBefore) + "→" + formatHeapCounter(stateAfter);
     }
 
-    return line;
-}
+    line += " · delta=" + formatCounterDeltaVector(before, after);
 
-/**
- * The warm-up span in absolute counters, plus the pages it moved. The absolute values say
- * which state the copy phase inherits; the page step says whether the warm-up carved a
- * fresh slab, which is the heap shaping the offset calibration depends on.
- */
-export function formatWarmupLine(waves, before, after) {
-    return "WARMUP: waves=" + waves +
-        " · c3 " + formatHeapCounter(heapCounterAt(before, 3)) +
-        "→" + formatHeapCounter(heapCounterAt(after, 3)) +
-        " · c5 " + formatHeapCounter(heapCounterAt(before, 5)) +
-        "→" + formatHeapCounter(heapCounterAt(after, 5)) +
-        " · pages=" + slabStep(before, after);
+    return line;
 }
 
 /**
@@ -221,7 +296,7 @@ function formatPinWaveWitness(result) {
     /*
      * The pin's own round trip is the figure to compare across consoles: the wave offsets are
      * identical everywhere, so a port whose pin does not fit inside the canary span differs
-     * here, not in the schedule.
+     * here, not in the wave layout.
      */
     text += " · w9=" + durations.join("/") + "µs";
 
@@ -267,24 +342,17 @@ export function formatWaveStateLine(stepLabel, waveIndex, accepted, rejections, 
     const extra = outcome ? " " + outcome : "";
 
     /*
-     * Counters 3, 4 and 9 all report the buffer manager, the heap that holds the 0x301 path
-     * buffers and therefore the 0x330 slabs. The four snapshots are already captured, so the
-     * extra fields cost no IPC and no heap, only bytes.
+     * Counters 3 and 9 report the buffer manager, 4 the manager peak, 5 the expHeap and 6 the
+     * bufferPool. The four snapshots are already captured, so the extra fields cost no IPC and
+     * no heap, only bytes. Counter 6 makes a pool drop visible at the wave itself instead of
+     * only at the next attempt's baseline (the 0x5afa10 -> 0x5af810 family).
      */
     return "WAVE STATE: step=" + stepLabel + " wave=" + waveIndex + " gate=" + gate + extra +
         " c3=" + formatWaveCounters(counterVector, 3) +
         " c4=" + formatWaveCounters(counterVector, 4) +
         " c5=" + formatWaveCounters(counterVector, 5) +
+        " c7=" + formatWaveCounters(counterVector, 6) +
         " c9=" + formatWaveCounters(counterVector, 9);
-}
-
-/**
- * Progress marker inside one wave. A hang leaves the log at the last marker written, so
- * the four phases separate a block before any worker exists (dirty write, the 59
- * reservations) from one with eleven threads in flight, which is the dangerous case.
- */
-export function formatWavePhaseLine(stepLabel, waveIndex, phase) {
-    return "WAVE PHASE: step=" + stepLabel + " wave=" + waveIndex + " phase=" + phase;
 }
 
 /**
@@ -332,64 +400,26 @@ export function formatAttemptStateLine(attemptState, attemptNumber) {
         ? attemptState.triggerDelayUs + "µs" : "-") +
         " start=" + formatHeapCounter(heapCounterAt(attemptState.baselineVector, 3)) +
         " before-alias=" + formatHeapCounter(heapCounterAt(attemptState.aliasEntryState, 3)) +
+        " c3band=" + formatCounter3Band(heapCounterAt(attemptState.aliasEntryState, 3)) +
         " end=" + formatHeapCounter(heapCounterAt(attemptState.copyEndState, 3)) +
         " alias=" + aliasState +
+        (attemptState.aliasSwapTarget ? " swap=" + attemptState.aliasSwapTarget : "") +
         " miss=" + (attemptState.aliasReadbackMiss || "-") +
         " canary=" + formatCanaryFlipWaves(attemptState) +
         " pinCost=" + pinCost +
         " group=" + groupDelta +
         " steps=" + (attemptState.aliasStepsCompleted || 0) +
         " waves=" + (attemptState.attemptWaves || 0) +
-        formatShotRungSuffix(attemptState.shotRung) +
-        formatBurstSuffix(attemptState.burstPages) +
-        formatReplaySuffix(attemptState.replayIndex, attemptState.replayTotal);
+        formatBurstSuffix(attemptState.burstPages);
 }
 
-/**
- * The class-2 pages this attempt held, when the burst arm is on.
- *
- * It goes next to the rung because it is the other half of the same question: the rung names the
- * aim and the burst names the run size that aim was tried on. A campaign reads the pair off the
- * line that read `alias=aliased` and gets the boot's own run size without any extra instrument.
- *
- * Omitted when the field is missing, which is every run with the arm disarmed, so the line of a
- * production attempt keeps its shape.
- */
+/** The class-2 pages this attempt held: the burst names the run size the aim was tried on. */
 function formatBurstSuffix(burstPages) {
     if (!Number.isSafeInteger(burstPages) || burstPages < 0) {
         return "";
     }
 
     return " burst=" + burstPages;
-}
-
-/**
- * Which replay this attempt is, when the loop repeated a configuration whose shot aliased.
- *
- * The token is the only proof in the log that two attempts shared one configuration on purpose:
- * the rung and the burst alone read the same on a replay and on a sweep entry that happens to
- * land on the same values. Omitted on every normal attempt, so production lines keep their shape.
- */
-function formatReplaySuffix(replayIndex, replayTotal) {
-    if (!Number.isSafeInteger(replayIndex) || replayIndex <= 0 ||
-        !Number.isSafeInteger(replayTotal) || replayTotal <= 0) {
-        return "";
-    }
-
-    return " replay=" + replayIndex + "/" + replayTotal;
-}
-
-/**
- * The safe shot rung this attempt fired, when the plan is armed. One token so a whole
- * campaign's aims stay greppable next to the verdict they produced.
- */
-function formatShotRungSuffix(shotRung) {
-    if (!shotRung || !Number.isSafeInteger(shotRung.aim)) {
-        return "";
-    }
-
-    return " shot=run" + shotRung.runPages + "/" + shotRung.guardCount + "g/0x" +
-        shotRung.aim.toString(16);
 }
 
 /**
@@ -464,6 +494,7 @@ export function formatRegimeLine(attemptState) {
         " · pages: candidate=" + candidatePages + " slots=" + slotsPages +
         " · carve=" + formatCarveShape(candidatePages, slotsPages) +
         " · alias=" + (state.aliasReadbackState || "none") +
+        (state.aliasSwapTarget ? " swap=" + state.aliasSwapTarget : "") +
         " miss=" + (state.aliasReadbackMiss || "-");
 }
 
@@ -621,7 +652,7 @@ export function formatAddressResults(address, elapsedMs) {
             " · alias=" + aliasStatus + " · bucket period=" + periodStatus + " · " + seconds(addressReads + period) +
             failureInfo,
 
-        "Metadata: anchors=" + address.metadataAnchorChecks + " · pages=" + address.metadataPageChecks +
+        "Metadata: checks=" + address.metadataAnchorChecks + " · pages=" + address.metadataPageChecks +
             " · probes=" + address.metadataPageProbes + " · " + seconds(metadata + pages),
 
         "FSP root: " + rootStatus + " · candidates=" + address.rootCandidateScans +
@@ -810,9 +841,15 @@ export function formatAliasResult(alias) {
         .map(([reason, count]) => reason.replace(/-/g, " ") + " " + count)
         .join(", ") || "none";
 
-    const failedSteps = (alias.copyStepFailures || []).map(step =>
-        step.step + " (" + step.reason.replace(/-/g, " ") + ", " + step.attempts + " tries)")
-        .join(",") || "none";
+    const failedSteps = (alias.copyStepFailures || []).map(step => {
+        const groupAttempts = Number(step.groupAttempts) || 0;
+        const waveAttempts = Number(step.attempts) || 0;
+        const groupSuffix = groupAttempts > waveAttempts
+            ? ", " + groupAttempts + " group tries" : "";
+
+        return step.step + " (" + step.reason.replace(/-/g, " ") + ", " + step.attempts +
+            " tries" + groupSuffix + ")";
+    }).join(",") || "none";
 
     return "Cache copy plan rejected · " + alias.copyStepsCompleted + "/" + stepsExpected +
         " steps · " + alias.copyWavesTotal + " total copy waves · workers=" +
@@ -1046,16 +1083,28 @@ export function formatCleanupResult(cleanup, workerStateSafe) {
             ((cleanup.errors || []).join(",") || "none") + ").";
 }
 
+/** A swapped storage is already named `storage`; the other labels need the noun suffix. */
+function formatRetirementStorageTail(handleLabel) {
+    if (handleLabel === "storage") {
+        return "storage";
+    }
+
+    return handleLabel + " storage";
+}
+
 /** One retirement verdict line: cache state, endpoint state and the handle left open. */
-export function formatRetirementResult(retired) {
+export function formatRetirementResult(retired, handleLabel = "candidate") {
+    const label = capitalizeLabel(handleLabel);
+    const storageTail = formatRetirementStorageTail(handleLabel);
+
     if (retired?.failureReason ===
         "candidate-cache-invalidation-unconfirmed") {
-        return "Candidate cache invalidation was not confirmed; candidate storage remains open.";
+        return label + " cache invalidation was not confirmed; " + storageTail + " remains open.";
     }
 
     if (retired?.failureReason ===
         "candidate-cache-verification-unconfirmed") {
-        return "Candidate cache readback was not confirmed; cache state remains unconfirmed.";
+        return label + " cache readback was not confirmed; cache state remains unconfirmed.";
     }
 
     if (!retired?.ok || retired?.failureReason) {
@@ -1065,16 +1114,44 @@ export function formatRetirementResult(retired) {
 
     if (retired.addressCopy?.candidateCacheVerification ===
         "fresh-readback-original") {
-        return "Candidate cache readback passed on a fresh storage; candidate storage closed.";
+        return label + " cache readback passed on a fresh storage; " + storageTail + " closed.";
     }
 
     if (retired.candidateCacheRetired) {
-        return "Candidate cache retired and candidate storage closed.";
+        return label + " cache retired and " + storageTail + " closed.";
     }
 
     if (!retired.candidateHandle) {
-        return "Endpoint retirement was not needed; candidate storage closed.";
+        return "Endpoint retirement was not needed; " + storageTail + " closed.";
     }
 
-    return "Endpoint retirement is incomplete; candidate storage remains open.";
+    return "Endpoint retirement is incomplete; " + storageTail + " remains open.";
+}
+
+/**
+ * Name the storage that carries the alias. Without a swap it is the candidate; after a swap the
+ * header lives on the pin, an absorber or the primary storage, and the retirement and status
+ * lines say so instead of naming the handle the swap already closed.
+ */
+export function aliasStorageLabel(attemptState) {
+    if (attemptState?.aliasSwapTarget === "pin") {
+        return "pin";
+    }
+
+    if (attemptState?.aliasSwapTarget === "absorber") {
+        return "absorber";
+    }
+
+    if (attemptState?.aliasSwapTarget === "storage") {
+        return "storage";
+    }
+
+    return "candidate";
+}
+
+/** Capitalize a handle label for the start of a log sentence. */
+export function capitalizeLabel(label) {
+    const text = String(label || "candidate");
+
+    return text.charAt(0).toUpperCase() + text.slice(1);
 }

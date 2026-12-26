@@ -3,8 +3,8 @@
 // and the small syscall stubs (thread id, wait, cancel, event signal/clear).
 
 import runtime from "../core/runtime.mjs";
-import {check, khLog, hex, u64Bytes, readU64LE, readU32LE, readNative,
-    bytesToHex, track, verifySdkCode} from "./state.mjs";
+import {check, hex, u64Bytes, readU64LE, readU32LE, readNative,
+    track, verifySdkCode} from "./state.mjs";
 import {readFs, fsPointer} from "./endpoint.mjs";
 import {cmifSend, tipcGetService, requireOk} from "./wire.mjs";
 import {exportHandle} from "./objects.mjs";
@@ -51,20 +51,22 @@ export function verifyNativeStubs(context) {
     // cancelSynchronization: bare svc #0x19; ret (reference worker-control
     // cancelCode fallback bytes).
     verifySdkCode(NATIVE.cancelSynchronization, CANCEL_BYTES,
-        "cancelSynchronization stub");
+                  "cancelSynchronization stub");
     // Signal/clear candidates in the scan region; identity is proven by the
     // prepareGateEvent qualification, which also swaps them if needed.
     const range = readNative(sdk_base + BigInt(NATIVE.eventSyscallScan), 0x120);
     let hexString = "";
-    for (const byte of range) hexString += (byte < 16 ? "0" : "") + byte.toString(16);
+    for (const byte of range) {
+        hexString += (byte < 16 ? "0" : "") + byte.toString(16);
+    }
     const signalAt = hexString.indexOf(EVENT_SIGNAL_BYTES);
     const clearAt = hexString.indexOf(EVENT_CLEAR_BYTES);
     check(signalAt >= 0 && signalAt % 8 === 0 &&
         signalAt === hexString.lastIndexOf(EVENT_SIGNAL_BYTES),
-        "native event signal wrapper is not unique");
+          "native event signal wrapper is not unique");
     check(clearAt >= 0 && clearAt % 8 === 0 &&
         clearAt === hexString.lastIndexOf(EVENT_CLEAR_BYTES),
-        "native event clear wrapper is not unique");
+          "native event clear wrapper is not unique");
     context.eventStub = {
         signal: NATIVE.eventSyscallScan + signalAt / 2,
         clear: NATIVE.eventSyscallScan + clearAt / 2
@@ -84,7 +86,11 @@ export function qualifyEventStubs(context, event) {
             eventClear(context, event.read) === 0 &&
             waitZero(event.read) === 0xea01;
     }
-    if (qualifies()) return context.eventStub;
+
+    if (qualifies()) {
+        return context.eventStub;
+    }
+
     const stub = context.eventStub;
     context.eventStub = {signal: stub.clear, clear: stub.signal};
     check(qualifies(), "neither event stub assignment qualifies as signal/clear");
@@ -100,16 +106,16 @@ export async function openPmSessions(context, roTitle) {
         (before[12] | before[13] << 8) === 0x101 &&
         await fsPointer(context, address - 8) === address;
     check(initialized && handle >= 0x8000 && handle < 0x2000000,
-        "FS sm: session candidate is not initialized (handle=" + hex(handle) + ")");
+          "FS sm: session candidate is not initialized (handle=" + hex(handle) + ")");
     const exported = await exportHandle(context, handle, "FS sm session");
 
     const slots = arenaSlots(context);
     const shellLookup = tipcGetService(exported.handle, "pm:shell", slots.pkt);
     check(shellLookup.result === 0 && shellLookup.handle,
-        "pm:shell lookup failed: " + hex(shellLookup.result));
+          "pm:shell lookup failed: " + hex(shellLookup.result));
     const monitorLookup = tipcGetService(exported.handle, "pm:dmnt", slots.pkt);
     check(monitorLookup.result === 0 && monitorLookup.handle,
-        "pm:dmnt lookup failed: " + hex(monitorLookup.result));
+          "pm:dmnt lookup failed: " + hex(monitorLookup.result));
 
     // pm:shell command 12: the process id currently registered for the title.
     const query = cmifSend(shellLookup.handle, {
@@ -118,7 +124,7 @@ export async function openPmSessions(context, roTitle) {
     requireOk(query, "pm identity query");
     const originalPid = readU64LE(readNative(slots.pkt2 + BigInt(query.dataAt), 8), 0);
     check(originalPid > 1n && originalPid < 0x1000000n,
-        "implausible original RO pid " + originalPid);
+          "implausible original RO pid " + originalPid);
 
     context.pm = {
         sm: exported.handle, shell: shellLookup.handle,
@@ -126,9 +132,6 @@ export async function openPmSessions(context, roTitle) {
     };
     track(context, shellLookup.handle, "pm:shell");
     track(context, monitorLookup.handle, "pm:dmnt");
-    await khLog("pm ready shell=" + hex(shellLookup.handle) +
-        " dmnt=" + hex(monitorLookup.handle) +
-        " original RO pid=" + originalPid.toString());
     return context.pm;
 }
 
@@ -136,7 +139,7 @@ export async function openPmSessions(context, roTitle) {
 export function pmIpcU64(context, sessionHandle, cmd, value, label) {
     const slots = arenaSlots(context);
     const reply = cmifSend(sessionHandle,
-        {pkt: slots.pkt, cmd, input: u64Bytes(BigInt(value)), rawWords: 10});
+                           {pkt: slots.pkt, cmd, input: u64Bytes(BigInt(value)), rawWords: 10});
     check(reply.transport === 0, label + ": transport " + hex(reply.transport));
     return {result: reply.result,
         data: readNative(slots.pkt + BigInt(reply.dataAt), 16), reply};
@@ -151,19 +154,19 @@ export function stubCallU64(offset, out, ...args) {
 // svcCancelSynchronization on a thread handle.
 export function cancelThread(handle) {
     const rc = call_rop(sdk_base + BigInt(NATIVE.cancelSynchronization),
-        BigInt(handle), 0n, 0n);
+                        BigInt(handle), 0n, 0n);
     return Number(rc) >>> 0;
 }
 
 // Signal / clear an event by its FS-process handle through the game stubs.
 export function eventSignal(context, handle) {
     return Number(call_rop(sdk_base + BigInt(context.eventStub.signal),
-        BigInt(handle), 0n, 0n)) >>> 0;
+                           BigInt(handle), 0n, 0n)) >>> 0;
 }
 
 export function eventClear(context, handle) {
     return Number(call_rop(sdk_base + BigInt(context.eventStub.clear),
-        BigInt(handle), 0n, 0n)) >>> 0;
+                           BigInt(handle), 0n, 0n)) >>> 0;
 }
 
 // waitZero: poll one handle through the wait stub (0 = signaled, 0xea01 =
@@ -174,6 +177,6 @@ export function waitZero(handle) {
     runtime.write64(out + 8n, 0n);
     runtime.write32(out + 8n, BigInt(Number(handle) >>> 0));
     const rc = call_rop(sdk_base + BigInt(NATIVE.waitZero), out, out + 8n,
-        1n, 0n);
+                        1n, 0n);
     return Number(rc) >>> 0;
 }

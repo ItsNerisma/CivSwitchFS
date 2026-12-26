@@ -34,8 +34,16 @@ function getMountHandle(name) {
 // — keep it for the chain build.
 function openMount(name) {
     const mount = getMountHandle(name);
-    if (!mount) return null;
+
+    if (!mount) {
+        return null;
+    }
+
     const handle = cloneObject(mount.handle, mount.objId);
-    if (!handle) return null;
+
+    if (!handle) {
+        return null;
+    }
+
     return { handle, objId: mount.objId, borrowed: mount.handle };
 }

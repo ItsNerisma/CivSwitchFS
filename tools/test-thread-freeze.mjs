@@ -7,7 +7,8 @@
  * The exclusion of the calling thread is the kernel's job (ResultBusy), not ours, so there is no
  * self-id decision left to test. What the test pins instead is that the freeze does not depend on
  * svcGetThreadId: that wrapper could not be located on the tested build, and a freeze that waits
- * for it skips in silence.
+ * for it skips in silence. It also pins that a handle known to answer ResultBusy is skipped
+ * instead of being asked again on a later freeze.
  */
 
 import assert from "node:assert/strict";
@@ -60,5 +61,56 @@ assert.doesNotMatch(source, /call_rop\(getThreadId/u);
 /* A walk that finds nothing must not pause every handle in sight: the bound stays. */
 assert.match(source, /handle > 0 && handle < 0xFFFF8000/u);
 assert.match(source, /const THREAD_WALK_LIMIT = 64;/u);
+
+/*
+ * freezeGameThreads over a stubbed walk: one busy handle, one paused, one other refusal. The
+ * second call passes the busy handle back and must not ask the kernel about it again.
+ */
+const freezeSource = source.match(/function freezeGameThreads[\s\S]*?\n}/)[0];
+const freezeCalls = [];
+const freezeContext = vm.createContext({
+    svcSetThreadActivityAddress: () => 0x1234n,
+    walkGameThreads: () => ({
+        threads: [
+            {handle: 0x2a81b6, priority: 59, core: 5, mask: 1n},
+            {handle: 0x100, priority: 10, core: 0, mask: 1n},
+            {handle: 0x101, priority: 10, core: 0, mask: 1n}
+        ],
+        nodes: 4
+    }),
+    call_rop: function(activity, handle) {
+        freezeCalls.push(Number(handle));
+
+        if (Number(handle) === 0x2a81b6) {
+            return 0xfa01n;
+        }
+
+        if (Number(handle) === 0x101) {
+            return 0xfa02n;
+        }
+
+        return 0n;
+    }
+});
+
+vm.runInContext(constants + "\n" + freezeSource + "\nthis.freezeGameThreads = freezeGameThreads;", freezeContext);
+
+const first = freezeContext.freezeGameThreads(undefined);
+
+assert.deepEqual(Array.from(first.paused, thread => thread.handle), [0x100]);
+assert.deepEqual(Array.from(first.refused, entry => [entry.handle, entry.priority, entry.rc]),
+                 [[0x2a81b6, 59, 0xfa01], [0x101, 10, 0xfa02]]);
+assert.equal(first.skipped.length, 0);
+assert.equal(first.nodes, 4);
+assert.deepEqual(freezeCalls, [0x2a81b6, 0x100, 0x101]);
+
+freezeCalls.length = 0;
+
+const second = freezeContext.freezeGameThreads(new Set([0x2a81b6]));
+
+assert.deepEqual(Array.from(second.paused, thread => thread.handle), [0x100]);
+assert.deepEqual(Array.from(second.refused, entry => entry.handle), [0x101]);
+assert.deepEqual(Array.from(second.skipped, thread => thread.handle), [0x2a81b6]);
+assert.deepEqual(freezeCalls, [0x100, 0x101]);
 
 console.log("Thread freeze tests passed.");

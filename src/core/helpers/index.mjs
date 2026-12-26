@@ -12,9 +12,8 @@ import {
 } from "./util.mjs";
 
 import {
-    inspectFspIdentityTargetsReadOnly as _inspectFspIdentityTargetsReadOnly,
+    inspectFspIdentityTargetsReadOnly,
     scanNativeLinkBuffer,
-    scanRootDomainChunk,
     scanRootDomainChunkPrefiltered,
     captureDomainTail,
     recordRootDomainCandidate,
@@ -37,6 +36,8 @@ import {
     inspectCandidateCacheAlias,
     inspectStorageAliasCrossRead,
     installAddressHeader,
+    pickAliasSwapTarget,
+    primeStorageOffsetZero,
     qualifyCacheBucketPeriod
 } from "./cache.mjs";
 
@@ -52,26 +53,17 @@ import {
 } from "./wave.mjs";
 
 /**
- * Build the helper surface the pipeline steps receive. The two options decide how
- * much the root identity scan measures; everything else is a plain re-export, so a
- * step never has to import a helper module directly.
+ * Build the helper surface the pipeline steps receive: a plain re-export, so a step
+ * never has to import a helper module directly.
  */
-export function createFspIdentityHelpers(options = {}) {
-    const optimizeRootCandidateScan =
-        options.optimizeRootCandidateScan === true;
-    const collectRootScanTiming = options.collectRootScanTiming === true;
-
+export function createFspIdentityHelpers() {
     return {
-        inspectFspIdentityTargetsReadOnly: (input) =>
-            _inspectFspIdentityTargetsReadOnly({
-                ...input, optimizeRootCandidateScan, collectRootScanTiming
-            }),
+        inspectFspIdentityTargetsReadOnly,
         scanNativeLinkBuffer,
         resolvePoolCandidates,
         discoverMetadataAnchors,
         qualifyMetadataPage,
         verifyAddressCandidate,
-        scanRootDomainChunk,
         scanRootDomainChunkPrefiltered,
         captureDomainTail,
         recordRootDomainCandidate,
@@ -89,6 +81,8 @@ export function createFspIdentityHelpers(options = {}) {
         captureReadbackBaselines,
         inspectCandidateCacheAlias,
         inspectStorageAliasCrossRead,
+        pickAliasSwapTarget,
+        primeStorageOffsetZero,
         findCacheAliasPrefix,
         installAddressHeader,
         qualifyCacheBucketPeriod,

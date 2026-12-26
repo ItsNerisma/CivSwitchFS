@@ -25,5 +25,5 @@ if (result.identifiersMinified) {
 }
 
 if (result.minified) {
-    console.log("note: ESM syntax minified further to fit the 500 KB loader limit");
+    console.log("note: ESM syntax minified further to fit the 1000 KB loader limit");
 }

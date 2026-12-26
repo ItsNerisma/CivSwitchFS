@@ -2,16 +2,26 @@
 
 import {deflateRawSync, inflateRawSync} from "node:zlib";
 import {mkdir, readFile, writeFile} from "node:fs/promises";
+import {createContext, runInContext} from "node:vm";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
 import esbuild from "esbuild";
 import {buildPayload, normalizeRelayHost, normalizeRelayPort, ROOT} from "./bundle.mjs";
 
 const PROFILE = "civ7-sdk-19f22ec5";
-const MAX_LOADER_BYTES = 500_000;
-const MAX_STAGE_BYTES = 200_000;
+const MAX_LOADER_BYTES = 1_000_000;
+// The combined chain compresses to roughly 200 KB of stage; keep headroom for
+// the next core port instead of fitting the ceiling to one build.
+const MAX_STAGE_BYTES = 500_000;
 const BOOTSTRAP_ANCHOR = "            let setupFails = 0;";
 const PERSIST_DIR = path.join(ROOT, "persist");
+// The save trigger embeds the stage as HTML-escaped text, not hex. Keep the
+// Z85 alphabet free of '<' and '&' so the encoded blob needs no escaping at all.
+const Z85_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?_,>()[]{}@%$#";
+const Z85_DECODER = "function Z85(s){var A=" + JSON.stringify(Z85_ALPHABET) +
+    ",m={},i,o=[],v;for(i=0;i<85;i++)m[A[i]]=i;" +
+    "for(i=0;i<s.length;i+=5){v=(((m[s[i]]*85+m[s[i+1]])*85+m[s[i+2]])*85+m[s[i+3]])*85+m[s[i+4]];" +
+    "o.push(v>>>24&255,v>>>16&255,v>>>8&255,v&255)}return o}";
 
 export async function buildPersistentImage(options = {}) {
     const debugPayload = options.debugPayload === true;
@@ -48,17 +58,32 @@ export async function buildPersistentImage(options = {}) {
         throw new Error("Stage decoder not found");
     }
 
-    const payload = await buildPayload({
+    const built = await buildPayload({
         entry: options.chain ? path.join(ROOT, "src/chain.mjs")
             : options.split ? path.join(ROOT, "src/chain-sd.mjs")
-            : undefined,
+                : undefined,
         debug: debugPayload,
         minifyIdentifiers: minifyPayload,
         relayHost: relayHost,
         relayPort: relayPort,
         forceVerbose: relayHost !== ""
     });
-    const assembled = injectPayload(core, payload.payload);
+    let payload = built.payload;
+
+    if (minifyPayload) {
+        const minified = await esbuild.transform(payload, {
+            loader: "js",
+            target: "es2020",
+            minifyWhitespace: true,
+            minifyIdentifiers: true,
+            minifySyntax: true,
+            charset: "ascii",
+            legalComments: "none"
+        });
+        payload = minified.code;
+    }
+
+    const assembled = injectPayload(core, payload);
 
     /*
      * Keep every outer lexical name visible to the direct eval inside the payload.
@@ -81,9 +106,23 @@ export async function buildPersistentImage(options = {}) {
         throw new Error("Stage compression round-trip failed");
     }
 
-    const decoder = decoderMatch[1];
-    const encoded = compressed.toString("base64");
-    const decodeExpression = "str(inflate(B64(" + JSON.stringify(encoded) + ")))";
+    let decoder = withZ85Decoder(decoderMatch[1]);
+
+    if (minifyPayload) {
+        const minified = await esbuild.transform(decoder, {
+            loader: "js",
+            target: "es2020",
+            minifyWhitespace: true,
+            minifyIdentifiers: true,
+            minifySyntax: true,
+            charset: "ascii",
+            legalComments: "none"
+        });
+        decoder = minified.code;
+    }
+
+    const encoded = encodeZ85(compressed);
+    const decodeExpression = "str(inflate(Z85(" + JSON.stringify(encoded) + ")))";
     const stage =
         "/*civswitchfs profile=" + PROFILE + "*/\n" +
         licenseBlock("CivSwitchFS", localLicense) +
@@ -91,11 +130,18 @@ export async function buildPersistentImage(options = {}) {
         decoder + "\neval(" + decodeExpression + ");\n";
     const stageBytes = Buffer.from(stage, "ascii");
 
+    verifyStageDecode(stage, standalone);
+
     // The ASCII range check is the whole point here: the stage has to stay pure ASCII.
+    // A raw text node also preserves the stage only when it has no NUL or CR.
     // oxlint-disable-next-line no-control-regex
     if (!/^[\x00-\x7f]*$/.test(stage) || stageBytes.length > MAX_STAGE_BYTES) {
         throw new Error(
             "Persistent image too large or contains non-ASCII characters");
+    }
+
+    if (/[\0\r]/.test(stage)) {
+        throw new Error("Persistent image contains a control character");
     }
 
     const image = {
@@ -190,11 +236,54 @@ export async function buildPersistentImage(options = {}) {
     }
 
     console.log(`Persistent image: ${image.bytes} bytes; bootstrap: ` +
-        `${Buffer.byteLength(bootstrapText)} bytes; payload: ${payload.bytes}` +
+        `${Buffer.byteLength(bootstrapText)} bytes; payload: ${Buffer.byteLength(payload)}` +
         ` bytes (${payloadMode}).`
     );
     console.log("No installation was started.");
     return {image, standalone, bootstrap: bootstrapText, manifest};
+}
+
+function withZ85Decoder(decoder) {
+    const start = decoder.indexOf("function B64(s){");
+    const end = decoder.indexOf("return out;\n}", start);
+
+    if (start < 0 || end < 0) {
+        throw new Error("Stage B64 decoder not found");
+    }
+
+    return decoder.slice(0, start) + Z85_DECODER +
+        decoder.slice(end + "return out;\n}".length);
+}
+
+function encodeZ85(bytes) {
+    const padding = (4 - (bytes.length % 4)) % 4;
+    const padded = padding === 0 ? bytes : Buffer.concat([bytes, Buffer.alloc(padding)]);
+    let encoded = "";
+
+    for (let offset = 0; offset < padded.length; offset += 4) {
+        let value = padded.readUInt32BE(offset);
+        const chars = new Array(5);
+
+        for (let index = 4; index >= 0; index--) {
+            chars[index] = Z85_ALPHABET[value % 85];
+            value = Math.floor(value / 85);
+        }
+
+        encoded += chars.join("");
+    }
+
+    return encoded;
+}
+
+function verifyStageDecode(stage, standalone) {
+    const context = createContext({});
+
+    runInContext("var __decoded;eval=function(source){__decoded=source;};", context);
+    runInContext(stage, context, {timeout: 30000});
+
+    if (context.__decoded !== standalone) {
+        throw new Error("Stage decode round-trip failed");
+    }
 }
 
 function standaloneEntry(payload) {
@@ -232,8 +321,8 @@ function standaloneEntry(payload) {
 
 /*
  * The payload is spliced in by index. A string replacement would substitute the `$&`, `$'`,
- * `$$` and dollar-backtick patterns, and a minified payload carries them: the identifier `$`
- * ANDed without spaces prints as `$&0xffffffffn`.
+ * `$$` and dollar-backtick patterns in the replacement, and a minified payload can carry them:
+ * the identifier `$` ANDed without spaces prints as `$&0xffffffffn`.
  */
 export function injectPayload(core, payload) {
     const parts = core.split(BOOTSTRAP_ANCHOR);
@@ -256,6 +345,7 @@ function readOptions(args) {
         debugPayload: false,
         // Minified build is the default; --no-minify-payload keeps the ESM names.
         minifyPayload: true,
+        minifyPayloadSpecified: false,
         chain: false,
         split: false,
         relayHost: "",
@@ -263,14 +353,17 @@ function readOptions(args) {
     };
     for (let index = 0; index < args.length; index++) {
         const arg = args[index];
+
         if (arg === "--chain") {
             options.chain = true;
             continue;
         }
+
         if (arg === "--split") {
             options.split = true;
             continue;
         }
+
         if (arg === "--show-text") {
             options.showText = true;
             continue;
@@ -278,14 +371,15 @@ function readOptions(args) {
 
         if (arg === "--debug-payload") {
             options.debugPayload = true;
-            options.minifyPayload = false;
             continue;
         }
 
         if (arg === "--minify-payload") {
             options.minifyPayload = true;
+            options.minifyPayloadSpecified = true;
             continue;
         }
+
         if (arg === "--no-minify-payload") {
             options.minifyPayload = false;
             continue;
@@ -327,8 +421,12 @@ function readOptions(args) {
         throw new Error(`Unknown option: ${arg}`);
     }
 
-    if (options.debugPayload && options.minifyPayload) {
-        throw new Error("Choose either --debug-payload or --minify-payload");
+    if (options.debugPayload) {
+        if (options.minifyPayloadSpecified) {
+            throw new Error("Choose either --debug-payload or --minify-payload");
+        }
+
+        options.minifyPayload = false;
     }
 
     return options;
@@ -337,8 +435,11 @@ function readOptions(args) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
     try {
         const options = readOptions(process.argv.slice(2));
-        if (options.chain && options.split)
+
+        if (options.chain && options.split) {
             throw new Error("Choose either --chain (embedded) or --split (SD-loaded)");
+        }
+
         await buildPersistentImage(options);
     } catch (error) {
         console.error("Persistence build failed: " + error.message);

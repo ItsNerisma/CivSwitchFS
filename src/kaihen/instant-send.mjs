@@ -10,20 +10,17 @@
 //   transport 0xF601 -> the session is closed at creation after all
 
 import runtime from "../core/runtime.mjs";
-import {check, khLog, hex, arenaSlots, arenaAlloc, track, u64Bytes}
+import {check, arenaSlots, arenaAlloc, track}
     from "./state.mjs";
 import {readFs, writeFs} from "./endpoint.mjs";
-import {cmifSend, bareSendTransport, buildCmif, oneMovedHandle}
-    from "./wire.mjs";
-
-const {cmifReply, sendIPC} = runtime;
+import {bareSendTransport} from "./wire.mjs";
 
 export async function instantSendProbe(context, title) {
     const owned = context.inspectionDomain;
     const target = context.loaderRoot;
     const ep = context.ep;
     check(owned && target && context.loaderCopy && ep && ep.armed,
-        "instant-send requires the loader-copy state");
+          "instant-send requires the loader-copy state");
 
     const slots = arenaSlots(context);
     const info = arenaAlloc(context, 0x2000, "is-info");
@@ -43,14 +40,15 @@ export async function instantSendProbe(context, title) {
     try {
         await writeFs(context, entry20, borrowPair);   // route our entry at the loader root
         const pkt = slots.pkt;
-        for (let i = 0n; i < 0x100n; i += 8n)
+        for (let i = 0n; i < 0x100n; i += 8n) {
             runtime.write64(pkt + i, 0n);
+        }
         runtime.write32(pkt, BigInt((0x6 | (1 << 24)) >>> 0));   // type 6, 1 B
         runtime.write32(pkt + 4n, 0x10n);                          // 16 words
         const infoAddr = BigInt(info);
         runtime.write32(pkt + 8n, 0x1a4n);                         // B size
         runtime.write32(pkt + 12n,
-            BigInt(Number(infoAddr & 0xffffffffn)));
+                        BigInt(Number(infoAddr & 0xffffffffn)));
         const bflags = (((infoAddr >> 32n) & 0xfn) << 28n) |
             (((infoAddr >> 36n) & 7n) << 2n);                      // mode 0
         runtime.write32(pkt + 16n, BigInt(Number(bflags)));
@@ -66,11 +64,7 @@ export async function instantSendProbe(context, title) {
         runtime.write32(pkt + 0x44n, 0n);
         runtime.write64(pkt + 0x48n, BigInt(title));
         const t = bareSendTransport(owned.handle, pkt);
-        const words = [];
-        for (let i = 0n; i < 16n; i++)
-            words.push(hex(Number(runtime.read32(pkt + i * 4n))));
-        await khLog("IS1 domain code-open(t6) rc=" + hex(t) +
-            " reply=[" + words.join(" ") + "]");
+
         if (t === 0) {
             // Type-6 reply: SFCO (0x4F434653 LE), result, payload {..,
             // handle, added-object-id, ..}.
@@ -79,19 +73,25 @@ export async function instantSendProbe(context, title) {
                 if (Number(runtime.read32(pkt + i * 4n)) === 0x4F434653) {
                     result = Number(runtime.read32(pkt + (i + 1n) * 4n)) >>> 0;
                     const h = Number(runtime.read32(pkt + (i + 3n) * 4n)) >>> 0;
-                    if (h > 0x10000000 && h < 0xffff8000) handle = h;
+
+                    if (h > 0x10000000 && h < 0xffff8000) {
+                        handle = h;
+                    }
+
                     const a = Number(runtime.read32(pkt + (i + 4n) * 4n)) >>> 0;
-                    if (a > 0 && a <= 0x4000) added = a;
+
+                    if (a > 0 && a <= 0x4000) {
+                        added = a;
+                    }
+
                     break;
                 }
             }
-            await khLog("IS2 result=" + hex(result) +
-                " handle=" + hex(handle) + " added-object=" + hex(added));
+
             if (result === 0 && handle) {
                 context.instantCodeFs = track(context, handle, "is-codefs");
                 context.instantCodeFsInfo = info;
                 context.instantCodeFsAdded = added;
-                await khLog("IS3 ***CODE FS OPEN*** handle=" + hex(handle));
             }
         }
     } finally {

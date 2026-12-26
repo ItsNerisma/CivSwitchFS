@@ -3,12 +3,11 @@
 // bootstrap NRO through it.
 
 import runtime from "../core/runtime.mjs";
-import {check, khLog, hex, readU64LE, readU32LE, arenaSlots, arenaAlloc,
-    readNative, writeNative, writeU64LE, u64Bytes, verifySdkCode} from "./state.mjs";
-import {cmifSend, buildCmif, requireOk} from "./wire.mjs";
-import {readFs} from "./endpoint.mjs";
+import {check, hex, readU64LE, arenaSlots, arenaAlloc,
+    readNative, writeNative, u64Bytes, verifySdkCode} from "./state.mjs";
+import {cmifSend, requireOk} from "./wire.mjs";
 
-const {allocPage, call_rop, closeHandle} = runtime;
+const {allocPage, call_rop} = runtime;
 
 // sdk-functions.json: nn::sm GetService wrapper (out, name, len).
 const SM_GET_SERVICE = 0x14cc90;
@@ -19,11 +18,11 @@ export function openService(name) {
     const out = allocPage(16);
     runtime.write64(out, 0n);
     const rc = call_rop(sdk_base + BigInt(SM_GET_SERVICE), out, nameBuf,
-        BigInt(name.length));
+                        BigInt(name.length));
     check(Number(rc) >>> 0 === 0, "GetService('" + name + "') failed: " + hex(rc));
     const handle = Number(runtime.read32(out)) >>> 0;
     check(handle > 0 && handle < 0xffff8000,
-        "'" + name + "' returned no handle");
+          "'" + name + "' returned no handle");
     return handle;
 }
 
@@ -51,8 +50,12 @@ const SVC_QUERY_MEMORY = 0x168b0c;
 function queryMemory(address) {
     const aux = allocPage(0x40);
     const rc = call_rop(sdk_base + BigInt(SVC_QUERY_MEMORY), aux,
-        aux + 0x40n, BigInt(address));
-    if (Number(rc) >>> 0 !== 0) return null;
+                        aux + 0x40n, BigInt(address));
+
+    if (Number(rc) >>> 0 !== 0) {
+        return null;
+    }
+
     return {
         base: runtime.read64(aux), size: runtime.read64(aux + 8n),
         type: Number(runtime.read32(aux + 0x10n)),
@@ -94,14 +97,18 @@ export function buildNroImage(text) {
     check(text.length <= 0xff80, "native bootstrap exceeds text segment");
     const image = new Array(0x12000).fill(0);
     const write = (offset, bytes) => {
-        for (let i = 0; i < bytes.length; i++) image[offset + i] = bytes[i];
+        for (let i = 0; i < bytes.length; i++) {
+            image[offset + i] = bytes[i];
+        }
     };
     const u32 = (offset, value) => {
         image[offset] = value & 0xff; image[offset + 1] = value >> 8 & 0xff;
         image[offset + 2] = value >> 16 & 0xff;
         image[offset + 3] = value >> 24 & 0xff;
     };
-    for (let i = 0; i < 4; i++) image[0x10 + i] = "NRO0".charCodeAt(i);
+    for (let i = 0; i < 4; i++) {
+        image[0x10 + i] = "NRO0".charCodeAt(i);
+    }
     u32(0x18, 0x12000);
     u32(0x24, 0x10000);
     u32(0x28, 0x10000);
@@ -119,7 +126,7 @@ export function tryWaitAdapterBytes(target) {
     const bytes = [];
     for (const word of words) {
         bytes.push(word & 0xff, word >> 8 & 0xff, word >> 16 & 0xff,
-            word >>> 24);
+                   word >>> 24);
     }
     return bytes.concat(u64Bytes(BigInt(target)));
 }
@@ -141,15 +148,16 @@ const PTHREAD_CODE = {
 };
 
 export function verifyPthreadCode() {
-    for (const [name, entry] of Object.entries(PTHREAD_CODE))
+    for (const [name, entry] of Object.entries(PTHREAD_CODE)) {
         verifySdkCode(entry.offset, entry.bytes, "pthread " + name);
+    }
     return PTHREAD_CODE;
 }
 
 // Map the image, run its entry on an SDK pthread with args at `argsAddress`,
 // join, unload. Returns {returned, destination}.
 export async function runNroOnRawThread(context, imageBytes, argsAddress,
-        argsBytes, options = {}) {
+                                        argsBytes, options = {}) {
     const ro = context.ro;
     check(ro && ro.initialized, "the RO frontend is not connected");
     verifyPthreadCode();
@@ -163,7 +171,7 @@ export async function runNroOnRawThread(context, imageBytes, argsAddress,
     // NRO destinations can land in the low 32-bit range on S2 (run107:
     // 0x818C000); the author's nro.cjs applies no range check.
     check(destination > 0 && destination < 0x800000000000,
-        "LoadNRO returned no destination: " + hex(destination));
+          "LoadNRO returned no destination: " + hex(destination));
     const base = BigInt(destination);
 
     // Verify segment mappings (RX/R/RW/RW at the four offsets).
@@ -172,7 +180,7 @@ export async function runNroOnRawThread(context, imageBytes, argsAddress,
     for (let i = 0; i < offsets.length; i++) {
         const region = queryMemory(base + BigInt(offsets[i]));
         check(region && region.permissions === expected[i],
-            "mapped segment permissions differ at +" +
+              "mapped segment permissions differ at +" +
             offsets[i].toString(16) + " (" +
             (region ? region.permissions : "none") + " != " + expected[i] + ")");
     }
@@ -180,7 +188,11 @@ export async function runNroOnRawThread(context, imageBytes, argsAddress,
     // Place the args and let the caller patch late fields (the second
     // parameter is the mapped NRO base, for entry-relative fixups).
     writeNative(argsAddress, argsBytes);
-    if (options.patchArgs) await options.patchArgs(argsAddress, destination);
+
+    if (options.patchArgs) {
+        await options.patchArgs(argsAddress, destination);
+    }
+
     const entry = base + 0x80n;
 
     // pthread_create(slots, NULL, entry, args) on the main thread.
@@ -189,29 +201,40 @@ export async function runNroOnRawThread(context, imageBytes, argsAddress,
     runtime.write64(slots + 8n, 0n);
     runtime.write64(slots + 16n, 0n);
     const createRc = call_rop(sdk_base + BigInt(PTHREAD_CODE.create.offset),
-        slots, 0n, entry, argsAddress);
+                              slots, 0n, entry, argsAddress);
     check(Number(createRc) >>> 0 === 0,
-        "pthread_create failed: " + hex(createRc));
+          "pthread_create failed: " + hex(createRc));
     const thread = Number(runtime.read64(slots));
     check(Number.isSafeInteger(thread) && thread > 0 && thread < 2 ** 39 &&
         (thread & 7) === 7,
-        "pthread_create returned an untagged thread: " + thread);
+          "pthread_create returned an untagged thread: " + thread);
     const waitable = thread - 7; // tryWait needs the untagged ThreadType*
 
     // Poll the untagged tryWait until the bootstrap thread exits.
     const deadline = Date.now() + (options.waitMs || 90000);
     for (;;) {
-        const state = Number(call_rop(
-            sdk_base + BigInt(PTHREAD_CODE.tryWait.offset),
-            BigInt(waitable), 0n, 0n)) >>> 0;
+        const state = Number(call_rop(sdk_base + BigInt(PTHREAD_CODE.tryWait.offset),
+                                      BigInt(waitable), 0n, 0n)) >>> 0;
         check(state === 0 || state === 1, "unexpected SDK thread state: " + state);
-        if (state === 1) break;
+
+        if (typeof options.onPoll === "function") {
+            const pending = options.onPoll();
+
+            if (pending && typeof pending.then === "function") {
+                await pending;
+            }
+        }
+
+        if (state === 1) {
+            break;
+        }
+
         check(Date.now() < deadline, "bootstrap thread did not exit in time");
-        runtime.waitMs(10);
+        await runtime.waitMs(10);
     }
     const returnSlot = slots + 8n;
     const joinRc = call_rop(sdk_base + BigInt(PTHREAD_CODE.join.offset),
-        BigInt(thread), returnSlot, 0n);
+                            BigInt(thread), returnSlot, 0n);
     check(Number(joinRc) >>> 0 === 0, "pthread_join failed: " + hex(joinRc));
     const returned = Number(runtime.read64(returnSlot));
 
@@ -220,7 +243,7 @@ export async function runNroOnRawThread(context, imageBytes, argsAddress,
     for (const offset of unloadOffsets) {
         const region = queryMemory(base + BigInt(offset));
         check(!region || region.permissions === 0,
-            "an NRO segment remains accessible after unload at +" +
+              "an NRO segment remains accessible after unload at +" +
             offset.toString(16));
     }
     return {returned, destination};

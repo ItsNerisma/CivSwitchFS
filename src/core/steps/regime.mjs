@@ -17,91 +17,122 @@
  * Each cycle rides its own session clone: a session's object table does not return moved slots
  * on close, so the cycles rotate clones. The gate opens and closes its own sessions, and when
  * the cap is exhausted without reaching the band the attempts still run.
+ *
+ * A fresh boot usually starts in the band and the gate then plays no phase. The attempt loop
+ * can replay the same pass between attempts (`runRetryDrain`) when an attempt readback did not
+ * confirm the alias: the cache parking is one-time per boot, the save battery stays bounded by
+ * its cap and the space guard, a retry pass names its files after its pass number so a create
+ * never lands on an existing file, and it never purges the files an earlier pass parked.
  */
 
 import {formatHeapCounter} from "../log-format.mjs";
 import {isVerboseLogging, log, verboseLog} from "../logger.mjs";
 
 const REGIME_DIR = "/NS2_REGIME";
+const CACHE_DRAIN_DIR = "/NS2_CACHE_DRAIN";
 
 /**
- * Sleep the gate's poll interval without blocking the game: the wait lever works because the
- * game keeps running and consuming, so the sleep must yield the JS thread. Returns null when
- * the runtime has no timer, and the caller treats that as a named stop.
- */
-function sleepMs(ms) {
-    if (typeof globalThis.setTimeout !== "function") {
-        return null;
-    }
-
-    return new Promise((resolve) => {
-        globalThis.setTimeout(resolve, ms);
-    });
-}
-
-/**
- * Run the regime gate: read the level, drain it into the band when it sits above, and name the
- * ending. A boot already in the band runs zero cycles.
+ * Run the regime gate: purge leftover drain files, read the level, drain it into the band
+ * when it sits above, and name the ending. A boot already in the band runs zero cycles and
+ * reports `played: false`, so the attempt loop knows the drain card is still unplayed.
  *
  * @param {object} input The gate's inputs.
  * @param {object} input.config Run configuration (REGIME_* knobs).
- * @returns {Promise<object>} `{ok, skipped?, level, cycles, drained, reachedBand, error?}`;
- *   `ok: false` only for setup failures the run should stop on, never for a level verdict.
+ * @returns {Promise<object>} `{ok, skipped?, level, cycles, cacheCycles, drained, reachedBand,
+ *   played, error?}`; `ok: false` only for setup failures the run should stop on, never for a
+ *   level verdict.
  */
 export async function runRegimeGate({config} = {}) {
-    if (config.REGIME_GATE_ENABLED !== true) {
-        return {ok: true, skipped: "off", level: null, cycles: 0, drained: 0, reachedBand: true};
-    }
+    return runDrainPass({config, retry: false});
+}
 
+/**
+ * Drain the heap window mid-run, before a retry whose attempt readback did not confirm the
+ * alias. Unlike the gate this pass never purges the drain files a previous pass parked on
+ * the save: their pages are what holds the level down. Each retry pass names its files after
+ * its pass number so a create never lands on an existing file.
+ *
+ * @param {object} input The pass's inputs.
+ * @param {object} input.config Run configuration (REGIME_* knobs).
+ * @param {number} input.pass The retry pass number (1-based).
+ * @returns {Promise<object>} Same shape as the gate's verdict; `played` tells whether a drain
+ *   phase actually ran.
+ */
+export async function runRetryDrain({config, pass} = {}) {
+    const passNumber = Number.isInteger(pass) && pass > 0 ? pass : 1;
+
+    return runDrainPass({config, retry: true, fileBase: "p" + passNumber + "-drain"});
+}
+
+/**
+ * Shared drain pass: the boot gate runs it once before the attempts, the attempt loop runs it
+ * again before a retry when the gate never played. The gate purges the leftover drain tree
+ * first; the retry pass leaves the parked files in place. On a boot already in the band the
+ * pass returns early with `played: false`.
+ *
+ * @param {object} input The pass's inputs.
+ * @param {object} input.config Run configuration (REGIME_* knobs).
+ * @param {boolean} input.retry True for the mid-run pass, false for the boot gate.
+ * @param {string} [input.fileBase] Prefix of the save drain file names.
+ * @returns {Promise<object>} `{ok, skipped?, level, cycles, cacheCycles, drained, reachedBand,
+ *   played, error?}`.
+ */
+async function runDrainPass({config, retry, fileBase = "drain"}) {
     const target = config.REGIME_TARGET_C3;
+    const prefix = retry ? "REGIME RETRY" : "REGIME GATE";
+    const stage = retry ? "the retry" : "the attempts";
 
     if (!Number.isInteger(target) || target < 0) {
-        return {ok: true, skipped: "bad-target", level: null, cycles: 0, drained: 0, reachedBand: true};
+        return {ok: true, skipped: "bad-target", level: null, cycles: 0, cacheCycles: 0, drained: 0,
+            reachedBand: true, played: false};
     }
 
     const rootSession = openFspSession();
 
     if (!rootSession) {
-        return {ok: false, error: "fsp-session-open-failed", level: null, cycles: 0, drained: 0,
-            reachedBand: false};
+        return {ok: false, error: "fsp-session-open-failed", level: null, cycles: 0, cacheCycles: 0,
+            drained: 0, reachedBand: false, played: false};
     }
 
     const pktBuf = allocPage(0x2000);
 
     if (!pktBuf) {
         closeHandle(rootSession);
-        return {ok: false, error: "gate-packet-buffer", level: null, cycles: 0, drained: 0,
-            reachedBand: false};
+        return {ok: false, error: "gate-packet-buffer", level: null, cycles: 0, cacheCycles: 0,
+            drained: 0, reachedBand: false, played: false};
     }
 
     const saveMount = getMountHandle("save");
 
     if (!saveMount) {
         closeHandle(rootSession);
-        return {ok: false, error: "save-mount-unavailable", level: null, cycles: 0, drained: 0,
-            reachedBand: false};
+        return {ok: false, error: "save-mount-unavailable", level: null, cycles: 0, cacheCycles: 0,
+            drained: 0, reachedBand: false, played: false};
     }
 
     /* A run that died before its teardown leaves its drain files parked on the save across the
      * reboot, so the gate returns them before any band verdict: a fresh post-crash boot reads an
      * in-band level while its battery is still eaten. The returned pages are not in the pool,
-     * and an absent directory answers the delete with a path error, the clean case. */
-    const purgeSession = cloneObject(saveMount.handle, saveMount.objId);
+     * and an absent directory answers the delete with a path error, the clean case. A retry
+     * pass never purges: the parked files still hold the pages it drained. */
+    if (!retry) {
+        const purgeSession = cloneObject(saveMount.handle, saveMount.objId);
 
-    if (purgeSession) {
-        const purge = ipcDeleteDirectoryRecursivelyChecked(purgeSession, REGIME_DIR);
+        if (purgeSession) {
+            const purge = ipcDeleteDirectoryRecursivelyChecked(purgeSession, REGIME_DIR);
 
-        if (purge.transport === 0 && purge.result === 0) {
-            const purgeCommit = ipcCommitChecked(purgeSession);
+            if (purge.transport === 0 && purge.result === 0) {
+                const purgeCommit = ipcCommitChecked(purgeSession);
 
-            if (isVerboseLogging()) {
-                await verboseLog("REGIME GATE: purge commit=" +
-                    (purgeCommit.transport === 0 && purgeCommit.result === 0 ? "0" :
-                        purgeCommit.transport + "/" + purgeCommit.result) + ".");
+                if (isVerboseLogging()) {
+                    await verboseLog("REGIME GATE: purge commit=" +
+                        (purgeCommit.transport === 0 && purgeCommit.result === 0 ? "0" :
+                            purgeCommit.transport + "/" + purgeCommit.result) + ".");
+                }
             }
-        }
 
-        closeHandle(purgeSession);
+            closeHandle(purgeSession);
+        }
     }
 
     const before = readAllocationCounters(rootSession, pktBuf);
@@ -109,148 +140,97 @@ export async function runRegimeGate({config} = {}) {
 
     if (!Number.isFinite(levelStart)) {
         closeHandle(rootSession);
-        return {ok: false, error: "counters-unavailable", level: null, cycles: 0, drained: 0,
-            reachedBand: false};
+        return {ok: false, error: "counters-unavailable", level: null, cycles: 0, cacheCycles: 0,
+            drained: 0, reachedBand: false, played: false};
     }
 
     if (levelStart <= target) {
-        await log("The heap window already sits in the shot band; the attempts run unaided.");
+        if (!retry) {
+            await log("The heap window already sits in the shot band; the attempts run unaided.");
+        }
 
         if (isVerboseLogging()) {
-            await verboseLog("REGIME GATE: level=" + formatHeapCounter(levelStart) + " target=" +
-                formatHeapCounter(target) + ", no phase to run.");
+            await verboseLog(prefix + ": level=" + formatHeapCounter(levelStart) + " target=" +
+                formatHeapCounter(target) + (retry ? ", already in band." : ", no phase to run."));
         }
 
         closeHandle(rootSession);
-        return {ok: true, level: levelStart, cycles: 0, drained: 0, reachedBand: true};
+        return {ok: true, level: levelStart, cycles: 0, cacheCycles: 0, drained: 0, reachedBand: true,
+            played: false};
     }
 
     await log("The heap window sits " + (levelStart - target) / 0x1000 +
-        " pages above the shot band; closing it before the attempts.");
+        " pages above the shot band; closing it before " + stage + ".");
 
     if (isVerboseLogging()) {
-        await verboseLog("REGIME GATE: level=" + formatHeapCounter(levelStart) + " target=" +
+        await verboseLog(prefix + ": level=" + formatHeapCounter(levelStart) + " target=" +
             formatHeapCounter(target) + ".");
     }
 
     /*
-     * The read-fill phase runs first: its budget is the game's 4.7-GiB content storage rather
-     * than the save's ~44 usable MiB, so a fat window's bulk belongs to the reads. The
-     * write-park battery and the wait stay behind it as the closers when the reads' decaying
-     * yield stalls short of the band.
+     * The cache-mount pass runs first: its first 1 MiB transaction parks ~56-60 pages in
+     * region A and the pages stay held after the tree is deleted, without touching the save.
+     * The save write-park battery stays behind as the closer for a larger window.
      */
-    let readFillBytes = 0;
+    let cacheCycles = 0;
+    let levelAfterCache = levelStart;
 
-    let readFillEnd = levelStart;
+    const cacheResult = await runCacheDrainPass({
+        rootSession, pktBuf, target, levelStart, config
+    });
 
-    if (config.REGIME_READFILL_ENABLED === true) {
-        const phaseResult = await runReadFillPhase({rootSession, pktBuf, target, levelStart, config});
-
-        readFillBytes = phaseResult.bytesRead;
-
-        if (Number.isFinite(phaseResult.level)) {
-            readFillEnd = phaseResult.level;
-        }
-
-        /*
-         * The read-fill's landing is soft: its cache is evictable, and the game's traffic pushes
-         * it back within seconds, so the gate polls the level until it stops moving (three
-         * consecutive still polls) before anything trusts the landing. The settle runs whenever
-         * the reads ran, band claimed or stalled: the two parkings live in the same cache arena,
-         * and the bounce has to land before the pin starts or the battery re-parks ground the
-         * reads already paid for. Every poll logs, so the stream never goes silent (PLAT-12).
-         */
-        if (readFillBytes > 0) {
-            await log("Letting the window settle before pinning it...");
-
-            let settleLevel = readFillEnd;
-            let stillPolls = 0;
-
-            for (let poll = 0; poll < 15; poll++) {
-                const tick = sleepMs(1000);
-
-                if (!tick) {
-                    break;
-                }
-
-                await tick;
-
-                const afterSettle = readAllocationCounters(rootSession, pktBuf);
-
-                if (!afterSettle || !Number.isFinite(Number(afterSettle[3]))) {
-                    break;
-                }
-
-                const nextSettle = Number(afterSettle[3]);
-                const moved = Math.abs(nextSettle - settleLevel);
-
-                settleLevel = nextSettle;
-
-                if (isVerboseLogging()) {
-                    await verboseLog("REGIME GATE: settle poll · level " +
-                        formatHeapCounter(settleLevel) + ".");
-                }
-
-                if (moved < 0x1000) {
-                    stillPolls++;
-
-                    if (stillPolls >= 3) {
-                        break;
-                    }
-                } else {
-                    stillPolls = 0;
-                }
-            }
-
-            readFillEnd = settleLevel;
-        }
+    if (Number.isFinite(cacheResult.level)) {
+        levelAfterCache = cacheResult.level;
     }
 
-    const writeBytes = Number.isInteger(config.REGIME_DRAIN_FILE_BYTES)
-        ? config.REGIME_DRAIN_FILE_BYTES : 0;
-    const writeBuf = writeBytes > 0 ? allocPage(writeBytes) : 0;
-    const writePkt = allocPage(0x2000);
-
-    if (!writeBuf || !writePkt) {
-        closeHandle(rootSession);
-        return {ok: false, error: "drain-buffers", level: levelStart, cycles: 0, drained: 0,
-            reachedBand: false};
-    }
+    cacheCycles = Number(cacheResult.cycles) || 0;
 
     const maxCycles = Number.isInteger(config.REGIME_DRAIN_MAX_CYCLES)
         ? config.REGIME_DRAIN_MAX_CYCLES : 0;
 
-    let level = readFillEnd;
+    let level = levelAfterCache;
     let cycles = 0;
     let error = null;
     let guardStop = false;
 
-    for (; cycles < maxCycles && level > target && !guardStop; cycles++) {
-        const session = cloneObject(saveMount.handle, saveMount.objId);
+    if (level > target) {
+        const writeBytes = Number.isInteger(config.REGIME_DRAIN_FILE_BYTES)
+            ? config.REGIME_DRAIN_FILE_BYTES : 0;
+        const writeBuf = writeBytes > 0 ? allocPage(writeBytes) : 0;
+        const writePkt = allocPage(0x2000);
 
-        if (!session) {
-            error = "cycle-clone-failed";
-            break;
+        if (!writeBuf || !writePkt) {
+            closeHandle(rootSession);
+            return {ok: false, error: "drain-buffers", level: levelStart, cycles: 0, cacheCycles,
+                drained: 0, reachedBand: false, played: true};
         }
 
-        const cycle = runDrainCycle({session, cycleIndex: cycles, writeBytes, writeBuf, writePkt});
+        for (; cycles < maxCycles && level > target && !guardStop; cycles++) {
+            const session = cloneObject(saveMount.handle, saveMount.objId);
 
-        if (!cycle.ok) {
-            closeHandle(session);
-            error = "cycle-" + String(cycle.error);
-            break;
-        }
+            if (!session) {
+                error = "cycle-clone-failed";
+                break;
+            }
 
-        const after = readAllocationCounters(rootSession, pktBuf);
-        const next = after ? Number(after[3]) : null;
+            const cycle = runDrainCycle({session, cycleIndex: cycles, fileBase, writeBytes, writeBuf, writePkt});
 
-        if (!Number.isFinite(next)) {
-            closeHandle(session);
-            error = "counters-unavailable";
-            break;
-        }
+            if (!cycle.ok) {
+                closeHandle(session);
+                error = "cycle-" + String(cycle.error);
+                break;
+            }
 
-        /*
+            const after = readAllocationCounters(rootSession, pktBuf);
+            const next = after ? Number(after[3]) : null;
+
+            if (!Number.isFinite(next)) {
+                closeHandle(session);
+                error = "counters-unavailable";
+                break;
+            }
+
+            /*
          * Every cycle keeps its file, yield or not. A zero-yield cycle on a post-teardown boot
          * is served by the buffer manager's evictable stock (the deleted drain tree's clean
          * cache), and keeping the file spends that stock until the creates force fresh pool pages
@@ -258,21 +238,22 @@ export async function runRegimeGate({config} = {}) {
          * cycles at 0x50000). The save-space guard bounds the spending on every cycle, so a floor
          * that never opens costs battery only, never the attempts' temp-save margin.
          */
-        const space = ipcFreeSpace(session, "/");
+            const space = ipcFreeSpace(session, "/");
 
-        if (space.error !== 0 || space.bytes < config.REGIME_DRAIN_SAVE_GUARD_BYTES) {
-            guardStop = true;
-        }
+            if (space.error !== 0 || space.bytes < config.REGIME_DRAIN_SAVE_GUARD_BYTES) {
+                guardStop = true;
+            }
 
-        closeHandle(session);
+            closeHandle(session);
 
-        if (isVerboseLogging()) {
-            await verboseLog("REGIME GATE: cycle " + (cycles + 1) + "/" + maxCycles + " level " +
+            if (isVerboseLogging()) {
+                await verboseLog(prefix + ": cycle " + (cycles + 1) + "/" + maxCycles + " level " +
                 formatHeapCounter(level) + " -> " + formatHeapCounter(next) +
                 (guardStop ? " parked, save-space guard" : " parked"));
-        }
+            }
 
-        level = next;
+            level = next;
+        }
     }
 
     const drained = levelStart - level;
@@ -282,144 +263,237 @@ export async function runRegimeGate({config} = {}) {
         await log("The heap window is closed; the shot runs in its calibrated state.");
 
         if (isVerboseLogging()) {
-            const readSuffix = readFillBytes > 0
-                ? Math.round(readFillBytes / 0x100000) + " MiB of reads" : "";
-            const middle = [readSuffix, String(cycles) + " cycle(s)"]
-                .filter(part => part !== "").join(" + ");
-
-            await verboseLog("REGIME GATE: reached the band at " + formatHeapCounter(level) +
-                " after " + middle + ", drained " + formatHeapCounter(drained) + ".");
+            const cacheSuffix = cacheCycles > 0 ? "cache " + cacheCycles + " cycle(s), " : "";
+            await verboseLog(prefix + ": reached the band at " + formatHeapCounter(level) +
+                " after " + cacheSuffix + cycles + " save cycle(s), drained " +
+                formatHeapCounter(drained) + ".");
         }
     } else {
         const stopName = guardStop ? "save-space guard" : "cap exhausted";
         const stopSuffix = (error ? ", stop=" + String(error) : "") +
-            (readFillBytes > 0 ? ", read-fill " + Math.round(readFillBytes / 0x100000) + " MiB" : "");
+            (cacheCycles > 0 ? ", cache " + cacheCycles + " cycle(s)" : "");
+        const runsSentence = retry ? "the retry runs anyway" : "the attempts run anyway";
 
         await log("The window did not fully close (" + (level - target) / 0x1000 +
-            " pages left); the attempts run anyway -- a miss is expected and harmless, and a reboot resets the state.");
+            " pages left); " + runsSentence + " -- a miss is expected and harmless, and a reboot resets the state.");
 
         if (isVerboseLogging()) {
-            await verboseLog("REGIME GATE: " + stopName + " at " + formatHeapCounter(level) + " after " +
-                cycles + " cycle(s), drained " + formatHeapCounter(drained) + stopSuffix +
+            await verboseLog(prefix + ": " + stopName + " at " + formatHeapCounter(level) + " after " +
+                cycles + " save cycle(s), drained " + formatHeapCounter(drained) + stopSuffix +
                 ". A grown pool can still hit (logs/20261213-120418).");
         }
     }
 
     closeHandle(rootSession);
-    return {ok: true, level, cycles, drained, reachedBand, error};
+    return {ok: true, level, cycles, cacheCycles, drained, reachedBand, error, played: true};
 }
 
 /**
- * The read-fill phase: park the game's own content in the buffer manager's cache by reading it,
- * the drain with no save budget and no evictable-stock opponent. The storage closes before the
- * phase returns, so nothing is held through a shot (PLACE-37).
+ * Park pages in region A through the game's writable cache mount. The first 1 MiB
+ * create+write+commit transaction carries the one-time parking; the files are deleted before
+ * the pass returns and the pages stay held. The pass stops on the first refusal: larger writes
+ * or commits can poison the cache mount until reboot.
  *
- * @param {object} input The phase's inputs.
+ * @param {object} input The pass's inputs.
  * @param {number} input.rootSession The gate's counter-reading session.
  * @param {number} input.pktBuf The counter packet buffer.
  * @param {number} input.target The band's level.
- * @param {number} input.levelStart The level the phase starts from.
- * @param {object} input.config Run configuration (REGIME_READFILL_* knobs).
- * @returns {Promise<object>} `{level, bytesRead, error}`: the level after the reads, the bytes
- *   read, and a named error when the storage or the reads failed to open at all.
+ * @param {number} input.levelStart The level the pass starts from.
+ * @param {object} input.config Run configuration (REGIME_CACHE_* knobs).
+ * @returns {Promise<object>} `{level, cycles, bytesWritten, error}`; a cache-mount failure is
+ *   logged and leaves the save cycles to close the window.
  */
-async function runReadFillPhase({rootSession, pktBuf, target, levelStart, config}) {
-    const opened = openContentStorageDiagnostic(rootSession);
+async function runCacheDrainPass({rootSession, pktBuf, target, levelStart, config}) {
+    const cacheMount = getMountHandle("cache");
 
-    if (!opened.handle) {
-        await log("The read pass is unavailable (no content storage); the parked cycles close the window instead.");
-        return {level: levelStart, bytesRead: 0, error: "open"};
-    }
-
-    const sized = ipcStorageGetSize(opened.handle);
-
-    if (sized.error !== 0 || !Number.isFinite(sized.size) || sized.size <= 0) {
-        closeHandle(opened.handle);
-        await log("REGIME GATE: read-fill skipped, GetSize " + sized.error + ".");
-        return {level: levelStart, bytesRead: 0, error: "size"};
-    }
-
-    const blockBytes = Number.isInteger(config.REGIME_READFILL_BLOCK_BYTES)
-        ? config.REGIME_READFILL_BLOCK_BYTES : 0;
-    const readBuf = blockBytes > 0 ? allocPage(blockBytes) : 0;
-
-    if (!readBuf) {
-        closeHandle(opened.handle);
-        await log("REGIME GATE: read-fill skipped, no read buffer.");
-        return {level: levelStart, bytesRead: 0, error: "buffer"};
-    }
-
-    const budget = Math.min(config.REGIME_READFILL_MAX_BYTES, sized.size);
-    let readBytes = 0;
-    let level = levelStart;
-    let failures = 0;
-
-    /* The marginal-yield guard: the reads' yield decays with the window. Four consecutive polls
-     * without a page of movement mean the reads are done and the closers behind earn their turn. */
-    let flatPolls = 0;
-
-    while (readBytes < budget && level > target) {
-        const block = Math.min(blockBytes, budget - readBytes);
-        const result = ipcStorageRead(opened.handle, readBytes, block, readBuf);
-
-        if (result.error !== 0) {
-            failures++;
-
-            if (failures >= 4) {
-                await log("The read pass stopped early (four failed reads); pinning what remains.");
-                break;
-            }
-        } else {
-            failures = 0;
+    if (!cacheMount) {
+        if (isVerboseLogging()) {
+            await verboseLog("REGIME CACHE: no cache mount; the save cycles close the window.");
         }
 
-        readBytes += block;
+        return {level: levelStart, cycles: 0, bytesWritten: 0, error: "no-mount"};
+    }
 
-        /* Near the band the poll tightens: at the fat window's edge a 4-MiB step overshot the
-         * target by 0x8000, so inside 0x10000 of it every MiB gets its own counter read. */
-        const nearBand = level - target < 0x10000;
-        const pollBytes = nearBand ? 0x100000 : config.REGIME_READFILL_POLL_BYTES;
+    const fileBytes = Number.isInteger(config.REGIME_CACHE_FILE_BYTES)
+        ? config.REGIME_CACHE_FILE_BYTES : 0;
 
-        if (readBytes % pollBytes < blockBytes) {
-            const after = readAllocationCounters(rootSession, pktBuf);
-            const next = after ? Number(after[3]) : null;
+    if (fileBytes <= 0 || fileBytes > 0x100000) {
+        await log("REGIME CACHE: refused file size " + fileBytes + "; the save cycles close the window.");
+        return {level: levelStart, cycles: 0, bytesWritten: 0, error: "bad-size"};
+    }
 
-            if (!Number.isFinite(next)) {
-                await log("REGIME GATE: read-fill stopped, counters unavailable.");
-                break;
-            }
+    const maxCycles = Number.isInteger(config.REGIME_CACHE_MAX_CYCLES)
+        ? config.REGIME_CACHE_MAX_CYCLES : 0;
+    const freeGuard = Number.isInteger(config.REGIME_CACHE_FREE_GUARD_BYTES)
+        ? config.REGIME_CACHE_FREE_GUARD_BYTES : 0x800000;
+    const writeBuf = allocPage(fileBytes);
+    const writePkt = allocPage(0x2000);
 
-            if (level - next < 0x1000) {
-                flatPolls++;
-            } else {
-                flatPolls = 0;
-            }
+    if (!writeBuf || !writePkt) {
+        if (isVerboseLogging()) {
+            await verboseLog("REGIME CACHE: buffers unavailable; the save cycles close the window.");
+        }
 
-            level = next;
+        return {level: levelStart, cycles: 0, bytesWritten: 0, error: "buffers"};
+    }
+
+    /* A crashed run can leave its cache tree in place; the pages stay held either way, so
+     * remove the leftover before creating our own files. */
+    const purgeSession = cloneObject(cacheMount.handle, cacheMount.objId);
+
+    if (purgeSession) {
+        const purge = ipcDeleteDirectoryRecursivelyChecked(purgeSession, CACHE_DRAIN_DIR);
+
+        if (purge.transport === 0 && purge.result === 0) {
+            const purgeCommit = ipcCommitChecked(purgeSession);
 
             if (isVerboseLogging()) {
-                await verboseLog("REGIME GATE: read-fill " + Math.floor(readBytes / 0x100000) +
-                    " MiB · level " + formatHeapCounter(level));
-            } else if (readBytes % 0x1000000 < config.REGIME_READFILL_POLL_BYTES) {
-                /* The heartbeat keeps the stream warm through minutes of reads (PLAT-12):
-                 * one functional line every 16 MiB in the normal mode. */
-                const pagesLeft = (level - target) / 0x1000;
-
-                if (pagesLeft > 0) {
-                    await log("Closing the heap window: " + pagesLeft + " pages left.");
-                }
+                await verboseLog("REGIME CACHE: purge commit=" +
+                    (purgeCommit.transport === 0 && purgeCommit.result === 0 ? "0" :
+                        purgeCommit.transport + "/" + purgeCommit.result) + ".");
             }
+        }
 
-            if (flatPolls >= 4) {
-                await log("The reads gave what they had; pinning what remains.");
-                break;
-            }
+        closeHandle(purgeSession);
+    }
+
+    const setupSession = cloneObject(cacheMount.handle, cacheMount.objId);
+
+    if (!setupSession) {
+        return {level: levelStart, cycles: 0, bytesWritten: 0, error: "clone-failed"};
+    }
+
+    const dirRc = ipcCreateDirectory(setupSession, CACHE_DRAIN_DIR);
+
+    closeHandle(setupSession);
+
+    if (dirRc !== 0 && (dirRc & 0x3FFFFF) !== 0x402) {
+        await log("REGIME CACHE: mkdir refused (0x" + (dirRc >>> 0).toString(16) +
+            "); the save cycles close the window.");
+        return {level: levelStart, cycles: 0, bytesWritten: 0, error: "mkdir"};
+    }
+
+    if (isVerboseLogging()) {
+        await verboseLog("REGIME CACHE: level=" + formatHeapCounter(levelStart) + " target=" +
+            formatHeapCounter(target) + " · file=" + Math.floor(fileBytes / 0x100000) +
+            " MiB · max=" + maxCycles + " cycle(s).");
+    }
+
+    let level = levelStart;
+    let cycles = 0;
+    let bytesWritten = 0;
+    let error = null;
+    let flatCycles = 0;
+
+    while (cycles < maxCycles && level > target) {
+        const session = cloneObject(cacheMount.handle, cacheMount.objId);
+
+        if (!session) {
+            error = "clone-failed";
+            break;
+        }
+
+        const space = ipcFreeSpace(session, "/");
+
+        if (space.error !== 0 || space.bytes < freeGuard) {
+            closeHandle(session);
+            error = "free-guard";
+            break;
+        }
+
+        const filePath = CACHE_DRAIN_DIR + "/park" + cycles;
+        const fileRc = ipcCreateFile(session, filePath, fileBytes);
+
+        if (fileRc !== 0) {
+            closeHandle(session);
+            error = "create=0x" + (fileRc >>> 0).toString(16);
+            break;
+        }
+
+        if (!writeDirtyData(session, filePath, fileBytes, writeBuf, writePkt)) {
+            closeHandle(session);
+            error = "write";
+            break;
+        }
+
+        const commit = ipcCommitChecked(session);
+
+        if (commit.transport !== 0 || commit.result !== 0) {
+            closeHandle(session);
+            error = "commit=" + commit.transport + "/" + commit.result;
+            break;
+        }
+
+        closeHandle(session);
+        cycles++;
+        bytesWritten += fileBytes;
+
+        const after = readAllocationCounters(rootSession, pktBuf);
+        const next = after ? Number(after[3]) : null;
+
+        if (!Number.isFinite(next)) {
+            error = "counters-unavailable";
+            break;
+        }
+
+        if (level - next < 0x1000) {
+            flatCycles++;
+        } else {
+            flatCycles = 0;
+        }
+
+        if (isVerboseLogging()) {
+            await verboseLog("REGIME CACHE: cycle " + cycles + "/" + maxCycles + " level " +
+                formatHeapCounter(level) + " -> " + formatHeapCounter(next));
+        }
+
+        level = next;
+
+        /* The first transaction carries the one-time parking; two flat cycles in a row mean
+         * more files would only spend the mount's free space. */
+        if (flatCycles >= 2) {
+            break;
         }
     }
 
-    closeHandle(opened.handle);
+    const teardown = cloneObject(cacheMount.handle, cacheMount.objId);
 
-    return {level, bytesRead: readBytes, error: null};
+    if (teardown) {
+        const deletion = ipcDeleteDirectoryRecursivelyChecked(teardown, CACHE_DRAIN_DIR);
+        let cleanupCommit = {transport: 0, result: 0};
+
+        if (deletion.transport === 0 && deletion.result === 0) {
+            cleanupCommit = ipcCommitChecked(teardown);
+        }
+
+        if (isVerboseLogging()) {
+            await verboseLog("REGIME CACHE: teardown delete=" + deletion.transport + "/" +
+                deletion.result + " commit=" + cleanupCommit.transport + "/" +
+                cleanupCommit.result + ".");
+        }
+
+        closeHandle(teardown);
+    } else if (error === null) {
+        error = "teardown-clone-failed";
+    }
+
+    /* The teardown commit parks a little more on a clean mount, so sample after it. */
+    const afterTeardown = readAllocationCounters(rootSession, pktBuf);
+    const finalLevel = afterTeardown ? Number(afterTeardown[3]) : null;
+
+    if (Number.isFinite(finalLevel)) {
+        level = finalLevel;
+    }
+
+    if (error !== null) {
+        await log("REGIME CACHE: stopped (" + error + ") at " + formatHeapCounter(level) + ".");
+    } else if (cycles > 0) {
+        await log("REGIME CACHE: " + cycles + " cycle(s), " + Math.floor(bytesWritten / 0x100000) +
+            " MiB parked on the cache mount, level " + formatHeapCounter(levelStart) + " -> " +
+            formatHeapCounter(level) + ".");
+    }
+
+    return {level, cycles, bytesWritten, error};
 }
 
 /**
@@ -430,13 +504,16 @@ async function runReadFillPhase({rootSession, pktBuf, target, levelStart, config
  *
  * @param {object} input The cycle's inputs.
  * @param {number} input.session Session handle for the cycle; closed by the caller.
+ * @param {number} input.cycleIndex Position of the cycle inside its pass.
+ * @param {string} [input.fileBase] Prefix of the cycle's file name; a retry pass names its
+ *   own files so a create never lands on a file a previous pass left parked.
  * @param {number} input.writeBytes Dirty file size in bytes.
  * @param {number} input.writeBuf Pre-filled buffer of at least `writeBytes` bytes.
  * @param {number} input.writePkt Packet buffer from `allocPage(0x2000)`.
  * @returns {object} `{ok: true}` or `{ok: false, error}`; the caller closes the clone whatever
  *   the ending.
  */
-function runDrainCycle({session, cycleIndex, writeBytes, writeBuf, writePkt}) {
+function runDrainCycle({session, cycleIndex, fileBase = "drain", writeBytes, writeBuf, writePkt}) {
     const dirRc = ipcCreateDirectory(session, REGIME_DIR);
 
     if (dirRc !== 0 && (dirRc & 0x3FFFFF) !== 0x402) {
@@ -445,7 +522,7 @@ function runDrainCycle({session, cycleIndex, writeBytes, writeBuf, writePkt}) {
 
     /* A distinct name per cycle: a create on an existing file answers nonzero, and the files
      * stay until the run's teardown returns them, so each cycle needs its own. */
-    const filePath = REGIME_DIR + "/drain" + cycleIndex;
+    const filePath = REGIME_DIR + "/" + fileBase + cycleIndex;
     const fileRc = ipcCreateFile(session, filePath, writeBytes);
 
     if (fileRc !== 0) {
@@ -477,11 +554,7 @@ function runDrainCycle({session, cycleIndex, writeBytes, writeBuf, writePkt}) {
  * @returns {Promise<void>} The verdict is logged, never thrown: a teardown failure leaves
  *   committed files on the save, which the next run's gate cleans by design.
  */
-export async function cleanupRegimeDrain({config} = {}) {
-    if (config.REGIME_GATE_ENABLED !== true) {
-        return;
-    }
-
+export async function cleanupRegimeDrain() {
     const rootSession = openFspSession();
 
     if (!rootSession) {

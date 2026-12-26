@@ -12,7 +12,7 @@
  * chunks somewhere, and the caller must know before it reads a miss as geometry.
  *
  * Purpose: a class-2 page held under the array leaves the two-page run the aim `0x670` needs
- * (llm/PISTE-AIM-SAFE-N2.md, PLACE-32).
+ * (PLACE-32).
  */
 
 /** Objects one class-2 slab holds, i.e. the count that charges exactly one page. */
@@ -197,215 +197,8 @@ export function openClassPageBurst({rootSession, pktBuf, label = "class-page",
     }
 
     return {ok: true, error: null, label: label, session: sessionHandle, rootObj: rootObj,
-        rootCopy: rootCopy, objects: objects, charged: charged, failures: failures};
-}
-
-/*
- * The saturation charger: the same class-2 object used as a conditioning lever instead of a
- * geometry arm.
- *
- * The single-page burst above takes the lowest page of the run below the descriptor array, one
- * page per attempt. The charger consumes every free page the heap still offers, so the run below
- * the array becomes the only free block the wave's carves can come from and the per-attempt burst
- * sweep no longer competes with one-page fragments elsewhere (llm/PLAN-SATURATION.md; the
- * measured failure it attacks is PLACE-34: on a loose heap, eight charged pages never reached
- * the run because fragments absorbed every one).
- *
- * The charge stops on observable conditions only, because no counter reads the buddy's bins: the
- * leave level reached, the page cap, a short batch, or a free level that rises instead of
- * falling (the pool grew to serve the request, ALLOC-05 — irreversible for the session, so the
- * charge stops there and keeps what it already holds). A batch served from free class-2 chunks
- * charges nothing and takes no page: that is the expected absorption phase, not a failure, and
- * the loop keeps going — draining those chunks is part of what lets the per-page arm's own
- * charge check pass afterwards.
- */
-
-/**
- * Charge held class-2 pages until the free level reaches a leave target.
- *
- * One session, one domain owner; 128 objects charge at most one page, so the charge runs in
- * 128-object batches with a counter read after each. The pages stay held for as long as the
- * caller keeps the returned burst, and one owner close returns them all at once.
- *
- * The session and owner packets mirror `openClassPageBurst` verbatim.
- *
- * @param {object} input Reading session for the counters, packet buffer, leave target and page cap.
- * @returns {object} `{ok, error, reason, pages, batches, objects, charges, zeroChargeBatches,
- *     chargedTotal, c3Start, c3End, sessions, label}` plus `session`, `rootObj` and `rootCopy`
- *     when a charge ran; the caller releases those with `releaseClassPageBurst`.
- */
-export function openClassPageSaturation({rootSession, pktBuf, targetLeaveC3, maxPages,
-    label = "saturation"}) {
-    const leave = Number.isSafeInteger(targetLeaveC3) && targetLeaveC3 > 0 ? targetLeaveC3 : 0;
-    const cap = Number.isSafeInteger(maxPages) && maxPages > 0 ? maxPages : 0;
-
-    if (leave <= 0 || cap <= 0) {
-        return {ok: false, error: "leave-or-cap-invalid", pages: 0, batches: 0};
-    }
-
-    const startCounters = readAllocationCounters(rootSession, pktBuf);
-
-    if (!Array.isArray(startCounters) || !Number.isFinite(Number(startCounters[3]))) {
-        return {ok: false, error: "counters-unavailable", pages: 0, batches: 0};
-    }
-
-    const c3Start = Number(startCounters[3]);
-    const pagesWanted = Math.min(cap, Math.floor((c3Start - leave) / 0x1000));
-
-    /*
-     * A heap already at the target needs no page: the arm logs a no-op and the attempt runs the
-     * plain sweep, which is the calibrated geometry of a fresh session. The c3 quantum is 0x4000,
-     * so the page count derived from it carries up to three pages of imprecision; the sweep
-     * absorbs that, and a miss it causes reads short, never crossed.
-     */
-    if (c3Start <= leave || pagesWanted <= 0) {
-        return {ok: true, error: null, reason: "already-at-target", pages: 0, batches: 0,
-            objects: 0, charges: [], zeroChargeBatches: 0, chargedTotal: 0,
-            c3Start: c3Start, c3End: c3Start, sessions: 0, label: label};
-    }
-
-    const sessionHandle = openFspSession();
-
-    if (!sessionHandle) {
-        return {ok: false, error: "open-fsp-srv", pages: 0, batches: 0, c3Start: c3Start};
-    }
-
-    prepPacket(pktBuf, 5, 8, [[16, 0x49434653], [24, 0], [32, 0]]);
-    sendIPC(sessionHandle, pktBuf);
-    const converted = cmifReply(pktBuf);
-    const rootObj = converted.result === 0
-        ? (Number(read32(pktBuf + BigInt(converted.data))) >>> 0) : 0;
-
-    if (!rootObj) {
-        closeHandle(sessionHandle);
-        return {ok: false, error: "convert-to-domain:" + hex32(converted.result), pages: 0,
-            batches: 0, c3Start: c3Start};
-    }
-
-    prepPacket(pktBuf, 5, 9, [[16, 0x49434653], [24, 1], [32, rootObj]]);
-    sendIPC(sessionHandle, pktBuf);
-    const copiedRoot = cmifReply(pktBuf);
-    const rootCopy = copiedRoot.result === 0 && copiedRoot.moves.length
-        ? copiedRoot.moves[0] : 0;
-
-    if (!rootCopy) {
-        closeHandle(sessionHandle);
-        return {ok: false, error: "copy-root:" + hex32(copiedRoot.result), pages: 0,
-            batches: 0, c3Start: c3Start};
-    }
-
-    const objects = [];
-    const charges = [];
-    const failures = [];
-    let previous = startCounters;
-    let chargedTotal = 0;
-    let carvedPages = 0;
-    let zeroChargeBatches = 0;
-    let c3Now = c3Start;
-    let stopReason = "pages-charged";
-
-    for (let batchIndex = 0; batchIndex < pagesWanted; batchIndex++) {
-        let opened = 0;
-
-        for (let index = 0; index < CLASS_PAGE_OBJECTS; index++) {
-            prepPacket(pktBuf, 4, 12, [
-                [16, 1], [18, 0x10], [20, rootObj],
-                [32, 0x49434653], [40, CLASS_PAGE_COMMAND]
-            ]);
-            write16(pktBuf + 0x12n, 16n);
-
-            const transport = Number(sendIPC(sessionHandle, pktBuf)) >>> 0;
-
-            if (transport !== 0) {
-                if (failures.length < 4) {
-                    failures.push("#" + (batchIndex + 1) + "." + index +
-                        ":transport=" + hex32(transport));
-                }
-
-                continue;
-            }
-
-            const result = Number(read32(pktBuf + 0x28n)) >>> 0;
-            const objectCount = Number(read32(pktBuf + 0x10n)) >>> 0;
-            const objectId = Number(read32(pktBuf + 0x30n)) >>> 0;
-
-            if (result !== 0 || objectCount < 1 || objectId === 0) {
-                if (failures.length < 4) {
-                    failures.push("#" + (batchIndex + 1) + "." + index + ":result=" +
-                        hex32(result) + " objects=" + objectCount + " id=" + hex32(objectId));
-                }
-
-                continue;
-            }
-
-            objects.push(objectId);
-            opened++;
-        }
-
-        /*
-         * A short batch leaves an unaccounted partial page on the owner, and the geometry the
-         * sweep aims at cannot absorb a charge it cannot name. Refuse the whole charge and let
-         * the caller skip the copy phase.
-         */
-        if (opened !== CLASS_PAGE_OBJECTS) {
-            releaseBurstObjects(sessionHandle, rootObj, rootCopy, pktBuf);
-
-            return {ok: false, error: "saturation-short-batch:" + opened + "/" +
-                CLASS_PAGE_OBJECTS + (failures.length ? " " + failures.join(",") : ""),
-            pages: 0, batches: batchIndex, c3Start: c3Start, c3End: c3Now};
-        }
-
-        const after = readAllocationCounters(rootSession, pktBuf);
-
-        if (!Array.isArray(after) || !Number.isFinite(Number(after[3]))) {
-            releaseBurstObjects(sessionHandle, rootObj, rootCopy, pktBuf);
-
-            return {ok: false, error: "counters-unavailable-mid-charge", pages: 0,
-                batches: batchIndex, c3Start: c3Start, c3End: c3Now};
-        }
-
-        const charge = Number(previous[5]) - Number(after[5]);
-        const level = Number(after[3]);
-
-        charges.push(charge);
-
-        if (charge > 0) {
-            chargedTotal += charge;
-        }
-
-        if (charge >= CLASS_PAGE_BYTES) {
-            carvedPages++;
-        } else {
-            zeroChargeBatches++;
-        }
-
-        previous = after;
-
-        /*
-         * A free level that jumps up between two batches is the pool growing to serve the
-         * request (ALLOC-05). Growth is irreversible for the session and the measured jumps are
-         * extents (PLACE-37 read +0x1c000 between attempts), so the bar sits far above any single
-         * deferred close landing mid-charge. The charge stops while the pages it holds are real.
-         */
-        if (level > c3Now + 0x8000) {
-            c3Now = level;
-            stopReason = "pool-growth-suspected";
-            break;
-        }
-
-        c3Now = level;
-
-        if (level <= leave) {
-            stopReason = "target-reached";
-            break;
-        }
-    }
-
-    return {ok: true, error: null, reason: stopReason, label: label, session: sessionHandle,
-        rootObj: rootObj, rootCopy: rootCopy, objects: objects, pages: carvedPages,
-        batches: charges.length, charges: charges, zeroChargeBatches: zeroChargeBatches,
-        chargedTotal: chargedTotal, c3Start: c3Start, c3End: c3Now, sessions: 1,
-        failures: failures};
+        rootCopy: rootCopy, objects: objects, charged: charged, failures: failures,
+        before: before, after: after};
 }
 
 /**
@@ -489,15 +282,7 @@ export function releaseClassPageBursts(bursts, pktBuf) {
 
         transports.push(released.transport);
 
-        /*
-         * A saturation entry carries the pages it charged; a single-page burst does not and
-         * stays worth one page.
-         */
-        if (Number.isSafeInteger(burst?.pages) && burst.pages > 0) {
-            releasedPages += burst.pages;
-        } else {
-            releasedPages++;
-        }
+        releasedPages++;
     }
 
     bursts.length = 0;

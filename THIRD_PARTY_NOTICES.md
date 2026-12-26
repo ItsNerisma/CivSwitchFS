@@ -43,6 +43,19 @@ shape checks documented by that port. The implementation in `src/core/` is an
 independent adaptation for this payload; no third-party source tree is
 vendored here.
 
+## CivSwitchNativeLoader
+
+- Project: CivSwitchNativeLoader (native-launch follow-up chain)
+- Author: ItsNerisma and contributors
+- License: GPL-2.0 for its `src/native-launch/` chain; the original parts of
+  that repository are MIT
+
+The kaiHEN chain's table-first Loader-root search and SDK heap bounds
+(`src/kaihen/layout.mjs`) and its clean application exit helper
+(`src/kaihen/applet.mjs`) are adapted from CivSwitchNativeLoader's
+`src/native-launch/` chain. The chain code in `src/kaihen/` is distributed
+under GPL-2.0, as stated in the repository license.
+
 ## ns2jb
 
 - Project: [ns2jb on GitLab](https://gitlab.com/kurumuz/ns2jb)

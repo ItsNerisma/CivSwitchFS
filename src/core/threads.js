@@ -151,7 +151,7 @@ function readThreadScheduling(handle, buf) {
         }
     }
 
-    return {priority, core};
+    return {priority, core, mask};
 }
 
 /*
@@ -195,7 +195,8 @@ function walkGameThreads() {
             const scheduling = readThreadScheduling(handle, buf);
 
             if (scheduling) {
-                threads.push({handle, priority: scheduling.priority, core: scheduling.core});
+                threads.push({handle, priority: scheduling.priority, core: scheduling.core,
+                    mask: scheduling.mask});
             }
         }
 
@@ -219,8 +220,11 @@ function borrowThreadScheduling() {
     }
 
     let best = null;
+    let unionMask = 0n;
 
     for (const thread of walk.threads) {
+        unionMask |= BigInt(thread.mask || 0n);
+
         if (!best || thread.priority < best.priority) {
             best = thread;
         }
@@ -230,7 +234,24 @@ function borrowThreadScheduling() {
         return null;
     }
 
-    return {priority: best.priority, core: best.core, handle: best.handle, nodes: walk.nodes};
+    const availableMask = unionMask > 0n ? unionMask : best.mask;
+
+    return {priority: best.priority, core: best.core, handle: best.handle,
+        nodes: walk.nodes, mask: best.mask, availableMask: availableMask,
+        cores: maskCoreList(availableMask)};
+}
+
+/* Enumerate the core ids present in a Horizon affinity mask. */
+function maskCoreList(mask) {
+    const cores = [];
+
+    for (let bit = 0; bit < 32; bit++) {
+        if (mask & (1n << BigInt(bit))) {
+            cores.push(bit);
+        }
+    }
+
+    return cores;
 }
 
 /*
@@ -246,19 +267,23 @@ function isUnpausableActivityResult(rc) {
 }
 
 /*
- * Pause every game thread.
+ * Pause every game thread, except the handles the caller already saw answer ResultBusy.
  *
  * The caller is left runnable by the kernel, which refuses to pause the thread that
  * asks with ResultBusy. That is the whole exclusion mechanism: no thread id is read,
  * so a build whose svcGetThreadId wrapper cannot be found still freezes correctly.
+ * The same busy answer marks the refractory background worker; a caller that passes
+ * the handles that refused in an earlier freeze of the run skips them instead of
+ * asking again, since they answer the same on every window measured so far.
  *
  * The freeze stops the game's own FS traffic, which is what moves the page heap while
  * the pin, the copy waves and the promotion run: measured on an idle menu, nineteen
  * counter reads over ten seconds stayed on the same value.
  *
- * @returns {object} Paused and refused threads, or why the freeze did not run.
+ * @param {Set<number>} [skipHandles] Handles known to refuse ResultBusy; not called again.
+ * @returns {object} Paused, refused and skipped threads, or why the freeze did not run.
  */
-function freezeGameThreads() {
+function freezeGameThreads(skipHandles) {
     const activity = svcSetThreadActivityAddress();
 
     if (activity === 0n) {
@@ -273,8 +298,14 @@ function freezeGameThreads() {
 
     const paused = [];
     const refused = [];
+    const skipped = [];
 
     for (const thread of walk.threads) {
+        if (skipHandles && skipHandles.has(thread.handle)) {
+            skipped.push(thread);
+            continue;
+        }
+
         const rc = Number(call_rop(activity, BigInt(thread.handle),
                                    BigInt(THREAD_ACTIVITY_PAUSED))) >>> 0;
 
@@ -285,7 +316,7 @@ function freezeGameThreads() {
         }
     }
 
-    return {ok: true, paused, refused, nodes: walk.nodes};
+    return {ok: true, paused, refused, skipped, nodes: walk.nodes};
 }
 
 /*
@@ -325,20 +356,26 @@ function resumeGameThreads(paused) {
 /*
  * Build a ROP frame a raw thread can run. The chain ends with SVC_ExitThread.
  *
- * `calls` is an array of { fn, args: [x0, x1, x2, x3] }, and the result is
- * { frame, size, count }.
+ * `calls` is an array of { fn, args: [x0, x1, x2, x3] } with literal arguments: the
+ * shipped workers pass plain constants, so the frame carries no load step. The result is
+ * { frame, size, count }, where count is the native step count that frameArgSlot() in
+ * orchestration.js indexes.
  */
 function buildRawFrame(calls) {
     var count = calls.length;
-    // Result slots occupy [FRAME_RESULT, FRAME_RESULT + count*8); the call
-    // tables must start past them — with count > 255 the old fixed 0x1000
-    // table base let result slots clobber table 0's next-pointer.
-    var tables = _frameAlignPage(FRAME_RESULT + count * 8);
+
+    if (count < 1 || FRAME_RESULT + count * 8 > 0x1000) {
+        throw new Error("worker frame has an unsupported step count: " + count);
+    }
+
+    var tables = 0x1000;
     var stack = _frameAlignPage(tables + count * 0x100) + 0x10000;
     var size = _frameAlignPage(stack + count * FRAME_STEP + 0x4000);
     var frame = allocPage(size);
-    if (!frame)
+
+    if (!frame) {
         throw new Error("buildRawFrame: allocPage(" + size + ") failed");
+    }
 
     call_rop(GADGET_MEMSET, frame, 0n, BigInt(size));
 
@@ -375,7 +412,11 @@ function buildRawFrame(calls) {
         }
     }
 
-    return { frame: frame, size: size, count: count };
+    return {
+        frame: frame,
+        size: size,
+        count: count
+    };
 }
 
 // ----- Thread lifecycle -----
@@ -445,11 +486,16 @@ function startRawWorker(worker) {
  */
 function launchRawWorker(frameAddr, scheduling, reusable) {
     var worker = createRawWorker(frameAddr, scheduling, reusable);
-    if (worker.rc !== 0) return worker;
+
+    if (worker.rc !== 0) {
+        return worker;
+    }
+
     if (startRawWorker(worker) !== 0) {
         call_rop(F_CloseHandle, BigInt(worker.handle));
         worker.handle = 0;
     }
+
     return worker;
 }
 
@@ -459,7 +505,7 @@ function launchRawWorker(frameAddr, scheduling, reusable) {
  * Returns true when the thread exited, false on timeout.
  */
 function waitRawThread(handle, timeoutNs, reusableWaitBuf) {
-    timeoutNs = timeoutNs || 5000000000n; // 5 seconds default
+    timeoutNs = timeoutNs || 1000000000n; // 1 second default
     var waitBuf = reusableWaitBuf ? BigInt(reusableWaitBuf) : allocPage(0x20);
     write64(waitBuf, 0n);           // out_index
     write32(waitBuf + 8n, BigInt(handle)); // handles array (1 handle)

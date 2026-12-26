@@ -16,7 +16,10 @@ export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "
 export const SRC_DIR = path.join(ROOT, "src");
 export const CORE_DIR = path.join(SRC_DIR, "core");
 export const DEFAULT_ENTRY = path.join(SRC_DIR, "core.js");
-export const MAX_PAYLOAD_BYTES = 500_000;
+// Raised from 500,000 for the combined CivSwitchFS + kaiHEN payload
+// (src/chain.mjs). The ceiling covers the loader send, not a console-side
+// buffer: the loader reads a script from the TCP stream.
+export const MAX_PAYLOAD_BYTES = 1_000_000;
 
 // Loader globals that are always available to an injected payload.
 export const CORE_GLOBALS = [
@@ -85,15 +88,14 @@ export async function buildPayload({
         logLevel: "silent"
     });
 
+    let result = await build(minify);
     const bindings = [...new Set([
-        ...coreBindingNames(),
+        ...coreApiNames(Object.keys(result.metafile.inputs)),
         ...CORE_GLOBALS
     ])];
     const apiEntries = bindings
         .map(name => `${JSON.stringify(name)}: ${name}`)
         .join(",\n");
-
-    let result = await build(minify);
     let payload = makePayload(result.outputFiles[0].text, apiEntries, forceVerbose, relay);
 
     if (!debug) {
@@ -114,8 +116,8 @@ export async function buildPayload({
 
     if (bytes > MAX_PAYLOAD_BYTES) {
         throw new Error(debug
-            ? "unminified debug payload exceeds the 500 KB loader limit"
-            : "bundled payload exceeds the 500 KB loader limit");
+            ? "unminified debug payload exceeds the 1000 KB loader limit"
+            : "bundled payload exceeds the 1000 KB loader limit");
     }
 
     const modules = Object.keys(result.metafile.inputs)
@@ -203,22 +205,61 @@ export function loadCore() {
         .join("\n\n");
 }
 
+/*
+ * Every top-level binding the classic core scripts declare. The loader exposes them all as
+ * bare globals, which is why the oxlint globals block lists them.
+ */
 export function coreBindingNames() {
-    const names = new Set();
+    const declared = new Set();
     for (const file of CORE_FILES) {
         const source = fs.readFileSync(path.join(CORE_DIR, file), "utf8");
-
-        /*
-         * Core files keep simple top-level declarations, so their bindings can be
-         * exposed to the ESM bundle without editing those legacy modules.
-         */
         const declaration =
             /^(?:async\s+)?function\s+([A-Za-z_$][\w$]*)|^(?:var|let|const)\s+([A-Za-z_$][\w$]*)/gm;
         for (const match of source.matchAll(declaration)) {
-            names.add(match[1] || match[2]);
+            declared.add(match[1] || match[2]);
         }
     }
-    return [...names];
+    return [...declared];
+}
+
+/*
+ * The core bindings the bundled ESM modules actually reference. Only these enter the injected
+ * `__CIVSWITCH_CORE_API__` object: the payload runs from GameFace where the core globals are
+ * not defined, and shipping unused entries costs bytes on every run.
+ *
+ * `moduleFiles` is the bundle's own module list, so an example entry gets the bindings it uses
+ * and the production entry gets only its own. Without it, every ESM module under src/ is
+ * scanned, which is what the source-level check wants.
+ */
+export function coreApiNames(moduleFiles = null) {
+    const declared = coreBindingNames();
+    const coreSet = new Set(CORE_FILES.map(file => path.join(CORE_DIR, file)));
+    const esmFiles = [];
+
+    if (moduleFiles) {
+        for (const file of moduleFiles) {
+            const full = path.resolve(file);
+
+            if (/\.(m?js)$/.test(full) && !coreSet.has(full)) {
+                esmFiles.push(full);
+            }
+        }
+    } else {
+        (function walk(d) {
+            for (const entry of fs.readdirSync(d, {withFileTypes: true})) {
+                const full = path.join(d, entry.name);
+
+                if (entry.isDirectory()) {
+                    walk(full);
+                } else if (/\.(m?js)$/.test(entry.name) && !coreSet.has(full)) {
+                    esmFiles.push(full);
+                }
+            }
+        })(SRC_DIR);
+    }
+
+    const esm = esmFiles.map(f => fs.readFileSync(f, "utf8")).join("\n");
+    return declared.filter(name => new RegExp("(?<![\\w$])" + name.replace(/\$/g, "\\$") + "(?![\\w$])").test(esm));
 }
 
 function wrapBundle(bundle, apiEntries) {

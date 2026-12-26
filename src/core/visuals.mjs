@@ -162,18 +162,6 @@ export function installLoaderLogPatch({overlay = true} = {}) {
     };
 
     patchedLog.clear = clearCurrentVisualLog;
-    /*
-     * A milestone needs one real frame, not the paced promise patchedLog returns: after a line
-     * written less than one pacing window ago, that promise is already resolved and the caller
-     * would continue without a repaint. Only the overlay can wait for a frame, so a run without
-     * it exposes no hook and logMilestone pays nothing.
-     */
-    patchedLog.requestFrame = overlay
-        ? function () {
-            lastFrameWaitAt = Date.now();
-            return waitForDisplayFrame(hostWindow);
-        }
-        : null;
     hostWindow.log = patchedLog;
     globalThis.log = patchedLog;
 

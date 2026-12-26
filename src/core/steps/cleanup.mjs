@@ -1,13 +1,18 @@
 import coreRuntime from "../runtime.mjs";
 import {isVerboseLogging, log, verboseLog} from "../logger.mjs";
 import {readEntryTypeChecked} from "../ipc/entry-type.mjs";
-import {formatCode} from "../log-format.mjs";
+import {aliasStorageLabel, capitalizeLabel, formatCode, formatHeapTraceLine} from "../log-format.mjs";
+
+// Older kaiHEN builds wrote their donor pair at the root of the game's save:
+// /main (the RO image) and /main.npdm (the captured policy). The donor now
+// lives on the SD card (see kaihen/donor.mjs), so wipe any save leftover from
+// an earlier build here; absent files are skipped silently.
+const DONOR_LEFTOVER_FILES = ["/main", "/main.npdm"];
 
 const {
     allocPage,
     call_rop,
     closeHandle,
-    closeReservationGroup,
     GADGET_MEMSET,
     hex32,
     ipcCommitChecked,
@@ -16,21 +21,22 @@ const {
     ipcStorageInvalidate,
     ipcStorageGetSize,
     ipcStorageRead,
-    openContentStorage
+    openContentStorage,
+    readAllocationCounters
 } = coreRuntime;
-
-// kaiHEN's donor pair sits at the root of the game's save: /main (the RO
-// image) and /main.npdm (the captured policy). It is deliberately KEPT —
-// the next kaiHEN run reuses it by hash instead of rewriting the save, so
-// this every-boot cleanup must not wipe it (see kaihen/donor.mjs). Only the
-// kaiHEN donor stage may remove the pair, and only when its content no
-// longer matches. Put the names back in this list to restore the wipe.
-const DONOR_LEFTOVER_FILES = [];
 
 // ----- Endpoint retirement and cleanup (S21 and S22) -----
 
 const FALLBACK_HOLE_PATH = "/hole";
 const ENTRY_NOT_FOUND = 0x202;
+
+function canTraceHeap(rootSession, pktBuf) {
+    return rootSession && pktBuf && typeof readAllocationCounters === "function";
+}
+
+function isRootCloseTraceTarget(target, rootSession, pktBuf) {
+    return target.label === "fsp-session" && canTraceHeap(rootSession, pktBuf);
+}
 
 /**
  * S21: retire the candidate cache entry and the retained endpoint, then close the
@@ -53,6 +59,7 @@ export async function retireCandidateCacheAndClose({
     addressCopy,
     candidateCacheNeedsRetirement,
     candidateHandle,
+    handleLabel = "candidate",
     rootSession,
     retireRetainedEndpoint,
     workerStateSafe,
@@ -122,7 +129,7 @@ export async function retireCandidateCacheAndClose({
      */
     if (candidateHandle && candidateCacheNeedsRetirement && candidateCloseSafe &&
         addressCopy?.addressHeaderDirty === true) {
-        await log(formatUnsafeState("Dirty address header left in the candidate cache"));
+        await log(formatUnsafeState("Dirty address header left in the " + handleLabel + " cache"));
         return failRetirement("dirty-address-header-without-endpoint");
     }
 
@@ -163,7 +170,7 @@ export async function retireCandidateCacheAndClose({
                         verification.freshAlias.readbackHex);
                 }
 
-                await log("Candidate cache readback passed on a fresh storage.");
+                await log(capitalizeLabel(handleLabel) + " cache readback passed on a fresh storage.");
             } else {
                 candidateCloseSafe = false;
                 retirementFailureReason =
@@ -175,7 +182,7 @@ export async function retireCandidateCacheAndClose({
                     await verboseLog(formatInvalidationReadbackStatus(verification));
                 }
 
-                await log("Candidate cache readback was not confirmed.");
+                await log(capitalizeLabel(handleLabel) + " cache readback was not confirmed.");
             }
         } else {
             candidateCloseSafe = false;
@@ -183,7 +190,7 @@ export async function retireCandidateCacheAndClose({
                 "candidate-cache-invalidation-unconfirmed";
             addressCopy = {...addressCopy, candidateCacheRetired: false,
                 candidateCacheVerification: "invalidation-unconfirmed"};
-            await log("Candidate cache invalidation was not confirmed.");
+            await log(capitalizeLabel(handleLabel) + " cache invalidation was not confirmed.");
         }
     }
 
@@ -224,7 +231,6 @@ export async function cleanupScratchAndHandles({
     domainSession,
     extentTriggerHandle,
     extraStorages,
-    prePinGroups = [],
     pinHandle,
     pktBuf,
     rootClones,
@@ -242,9 +248,9 @@ export async function cleanupScratchAndHandles({
     let cleanupRemoveResult = null;
     let cleanupCommitTransport = null;
     let cleanupCommitResult = null;
+    let cleanupDonorWiped = 0;
     let cleanupHandlesClosed = 0;
     let cleanupExpectedHandles = 0;
-    let cleanupDonorWiped = 0;
     const cleanupCloseFailures = [];
     const cleanupErrors = [];
     const cleanupAllowed = workerStateSafe && (retainedEndpointActive ||
@@ -280,9 +286,15 @@ export async function cleanupScratchAndHandles({
         addCloseTarget(savedHandle, "save-fs");
         addCloseTarget(temporaryHandle, "temporary-fs");
 
-        addCloseTarget(storageHandle, "storage");
-        addCloseTarget(auxiliaryStorageHandle, "aux-storage");
+        /*
+         * The pin closes before the two working storages. A copy header that landed in
+         * the pin's cache array makes the pin's close release short (0x4d0 expHeap and
+         * 0x200 pool on 2026-12-25); closing it first keeps the after-close traces able
+         * to tell a pin-local deficit from one that follows the last content-storage close.
+         */
         addCloseTarget(pinHandle, "pin");
+        addCloseTarget(auxiliaryStorageHandle, "aux-storage");
+        addCloseTarget(storageHandle, "storage");
 
         for (let storageIndex = 0; storageIndex < extraStorages.length; storageIndex++) {
             addCloseTarget(extraStorages[storageIndex], "extra-storage-" + storageIndex);
@@ -296,42 +308,75 @@ export async function cleanupScratchAndHandles({
         cleanupExpectedHandles = closeTargets.length;
         cleanupAttempted = true;
 
-        // Donor leftovers would ride the same commit: absent files are
-        // skipped silently, and a present file that fails to delete is a
-        // real cleanup failure. The list is empty by default because the
-        // donor pair is kept on purpose (DONOR_LEFTOVER_FILES above).
+        // Old donor leftovers ride the same commit: absent files are skipped
+        // silently, and a present file that fails to delete is a real cleanup
+        // failure. Current donor files live on the SD card (see donor.mjs).
         for (let donorIndex = 0; donorIndex < DONOR_LEFTOVER_FILES.length; donorIndex++) {
             const donorFile = DONOR_LEFTOVER_FILES[donorIndex];
+
             try {
                 const donorEntry = readEntryTypeChecked(savedHandle, donorFile);
-                if (donorEntry.transport !== 0 || donorEntry.result !== 0)
+
+                if (donorEntry.transport !== 0 || donorEntry.result !== 0) {
                     continue;
+                }
+
                 const donorDelete = ipcDeleteFileChecked(savedHandle, donorFile);
+
                 if (donorDelete.transport === 0 && donorDelete.result === 0) {
                     cleanupDonorWiped++;
                     continue;
                 }
+
                 cleanupErrors.push("donor-" + donorFile + "-delete=" +
-                    (donorDelete.transport !== 0
-                        ? hex32(donorDelete.transport) : hex32(donorDelete.result)));
+                    (donorDelete.transport !== 0 ? hex32(donorDelete.transport) : hex32(donorDelete.result)));
             } catch (donorError) {
                 cleanupErrors.push("donor-" + donorFile + "=" + String(donorError));
             }
         }
 
+        if (isVerboseLogging()) {
+            await verboseLog("CLEANUP: delete start path=" + SCRATCH_DIR +
+                " handle=" + hex32(savedHandle));
+        }
+
         try {
-            const deleteStatus = ipcDeleteDirectoryRecursivelyChecked(savedHandle, SCRATCH_DIR);
+            const markDelete = isVerboseLogging() ? message => {
+                verboseLog(message).catch(() => {});
+            } : null;
+            const deleteStatus = ipcDeleteDirectoryRecursivelyChecked(savedHandle, SCRATCH_DIR,
+                                                                      markDelete);
             cleanupDeleteTransport = deleteStatus.transport;
             cleanupRemoveResult = deleteStatus.result;
         } catch (error) {
             cleanupErrors.push("delete=" + String(error));
         }
+
+        if (isVerboseLogging()) {
+            await verboseLog("CLEANUP: delete done transport=" + formatCode(cleanupDeleteTransport) +
+                " result=" + formatCode(cleanupRemoveResult));
+        }
+
+        if (isVerboseLogging()) {
+            await verboseLog("CLEANUP: commit start handle=" + hex32(savedHandle));
+        }
+
         try {
             const commitStatus = ipcCommitChecked(savedHandle);
             cleanupCommitTransport = commitStatus.transport;
             cleanupCommitResult = commitStatus.result;
         } catch (error) {
             cleanupErrors.push("commit=" + String(error));
+        }
+
+        if (isVerboseLogging()) {
+            await verboseLog("CLEANUP: commit done transport=" + formatCode(cleanupCommitTransport) +
+                " result=" + formatCode(cleanupCommitResult));
+        }
+
+        if (isVerboseLogging() && canTraceHeap(rootSession, pktBuf)) {
+            await verboseLog(formatHeapTraceLine("after-delete-commit",
+                                                 readAllocationCounters(rootSession, pktBuf)));
         }
 
         const closeForCleanup = function(target) {
@@ -348,17 +393,36 @@ export async function cleanupScratchAndHandles({
             }
         };
 
+        if (isVerboseLogging()) {
+            await verboseLog("CLEANUP: close start count=" + closeTargets.length +
+                " · content-order=pin,aux-storage,storage");
+        }
+
         for (let targetIndex = 0; targetIndex < closeTargets.length; targetIndex++) {
-            closeForCleanup(closeTargets[targetIndex]);
+            const target = closeTargets[targetIndex];
+
+            if (isVerboseLogging() && isRootCloseTraceTarget(target, rootSession, pktBuf)) {
+                await verboseLog(formatHeapTraceLine("before-root-close",
+                                                     readAllocationCounters(rootSession, pktBuf)));
+            }
+
+            closeForCleanup(target);
+
+            if (target.label !== "fsp-session" &&
+                isVerboseLogging() && canTraceHeap(rootSession, pktBuf)) {
+                await verboseLog(formatHeapTraceLine("after-close:" + target.label,
+                                                     readAllocationCounters(rootSession, pktBuf)));
+            }
+        }
+
+        if (isVerboseLogging()) {
+            await verboseLog("CLEANUP: close done closed=" + cleanupHandlesClosed +
+                "/" + cleanupExpectedHandles + " failures=" + cleanupCloseFailures.length);
         }
 
         if (!keepDomainSessionOpen) {
             domainSession = null;
         }
-    }
-
-    for (const group of prePinGroups) {
-        closeReservationGroup(group, true, pktBuf);
     }
 
     const cleanupOk = cleanupAttempted && cleanupDeleteTransport === 0 &&
@@ -407,7 +471,8 @@ export async function runHoleCleanupHandler(attemptState) {
         attemptState.holeAbsentVerified = false;
         attemptState.holeCleanupVerified = false;
         attemptState.safeToRetry = false;
-        await log("Candidate cache retirement is unverified. Skipped /hole cleanup; hard reboot required.");
+        await log(capitalizeLabel(aliasStorageLabel(attemptState)) +
+            " cache retirement is unverified. Skipped /hole cleanup; hard reboot required.");
 
         if (isVerboseLogging()) {
             await verboseLog("HOLE FALLBACK: skipped before filesystem IPC; the fallback save handle is left untouched until reboot.");

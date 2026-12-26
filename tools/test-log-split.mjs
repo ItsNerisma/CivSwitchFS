@@ -156,6 +156,29 @@ assert.match(verboseAlias, /most frequent rejection=window not qualified/);
 assert.match(verboseAlias, /frequent failures=window not qualified 6/);
 assert.match(verboseAlias, /failed steps=4 \(window not qualified, 5 tries\)/);
 
+assert.match(formatAliasResult({
+    aliasInstalled: false,
+    copyStepsCompleted: 4,
+    copyStepsExpected: 7,
+    copyWavesTotal: 4,
+    workerStateSafe: true,
+    copyFailureCounts: {"reservation-failed": 1},
+    copyFailureReason: "reservation-failed",
+    copyStepFailures: [{step: 5, reason: "reservation-failed", attempts: 1, groupAttempts: 3}]
+}), /failed steps=5 \(reservation failed, 1 tries, 3 group tries\)/);
+
+/* One group per wave is not a group retry: the suffix only appears on extra group tries. */
+assert.match(formatAliasResult({
+    aliasInstalled: false,
+    copyStepsCompleted: 2,
+    copyStepsExpected: 7,
+    copyWavesTotal: 4,
+    workerStateSafe: true,
+    copyFailureCounts: {"window-not-qualified": 1},
+    copyFailureReason: "window-not-qualified",
+    copyStepFailures: [{step: 3, reason: "window-not-qualified", attempts: 2, groupAttempts: 2}]
+}), /failed steps=3 \(window not qualified, 2 tries\)/);
+
 assert.match(formatAliasPrefixProbe({
     found: true, block: 3, scanned: 4, blocks: 10, offset: 0x2410,
     delta: 0xd0, descriptors: 1, bytes: "000040010000000041414141414141410100"
@@ -199,52 +222,88 @@ const promotionDetail = formatPromotionResult({
 assert.match(promotionDetail, /PID fields verified/);
 assert.match(promotionDetail, /root listing read\(4 entries\)/);
 
-// ----- logMilestone: a real frame, not the paced promise -----
+// ----- logMilestone: paced like any other line, never a frame of its own -----
 
 const originalLog = globalThis.log;
 const originalVerbose = isVerboseLogging();
 
 try {
-    let frameCalls = 0;
-    let releaseFrame;
-    const frame = new Promise(resolve => {
-        releaseFrame = resolve;
-    });
     const lines = [];
+    let releaseWrite = null;
+    let pendingWrite = Promise.resolve();
+    let requestFrameCalls = 0;
 
     globalThis.log = message => {
         lines.push(message);
-        return Promise.resolve();
+        return pendingWrite;
     };
     globalThis.log.requestFrame = () => {
-        frameCalls++;
-        return frame;
+        requestFrameCalls++;
+        return new Promise(() => {});
     };
 
+    const settleMicrotasks = () => new Promise(resolve => setTimeout(resolve, 0));
+
+    // The first awaited line consumes the yield window and awaits its write promise.
+    await logMilestone("milestone");
+    assert.equal(lines[0], "milestone");
+    assert.equal(requestFrameCalls, 0, "a milestone never asks for a frame hook");
+
+    // Inside the yield window, a milestone with a pending write resolves without waiting.
+    pendingWrite = new Promise(resolve => {
+        releaseWrite = resolve;
+    });
+
     let settled = false;
-    const milestone = logMilestone("milestone").then(() => {
+    const insideWindow = logMilestone("inside").then(() => {
         settled = true;
     });
 
-    await Promise.resolve();
+    await settleMicrotasks();
+    assert.equal(lines[1], "inside");
+    assert.equal(settled, true, "a milestone inside the yield window does not wait");
+    releaseWrite();
+    await insideWindow;
 
-    assert.equal(lines[0], "milestone");
-    assert.equal(frameCalls, 1, "a milestone asks for a frame even when the write resolved");
-    assert.equal(settled, false, "the milestone waits for that frame");
+    // After the yield window, a milestone awaits the write promise like an ordinary line.
+    await new Promise(resolve => setTimeout(resolve, 260));
+    pendingWrite = new Promise(resolve => {
+        releaseWrite = resolve;
+    });
+    settled = false;
+    const afterWindow = logMilestone("after").then(() => {
+        settled = true;
+    });
 
-    releaseFrame();
-    await milestone;
+    await settleMicrotasks();
+    assert.equal(lines[lines.length - 1], "after");
+    assert.equal(settled, false, "a milestone after the yield window waits for the write");
+    releaseWrite();
+    await afterWindow;
     assert.equal(settled, true);
 
-    // An ordinary line never asks for a frame of its own.
-    frameCalls = 0;
-    await log("ordinary");
-    assert.equal(frameCalls, 0);
+    // That wait consumed the window: the next milestone resolves at once, like a log line.
+    pendingWrite = new Promise(resolve => {
+        releaseWrite = resolve;
+    });
+    settled = false;
+    const nextLine = logMilestone("next").then(() => {
+        settled = true;
+    });
 
-    // Overlay off, or a dead frame loop, exposes no hook: the milestone pays no frame.
-    globalThis.log.requestFrame = null;
-    await logMilestone("no overlay");
-    assert.equal(lines[lines.length - 1], "no overlay");
+    await settleMicrotasks();
+    assert.equal(settled, true, "a milestone consumes the same yield window as a log line");
+    releaseWrite();
+    await nextLine;
+
+    // An ordinary line shares that same window.
+    pendingWrite = new Promise(resolve => {
+        releaseWrite = resolve;
+    });
+    await log("ordinary");
+    assert.equal(lines[lines.length - 1], "ordinary");
+    releaseWrite();
+    assert.equal(requestFrameCalls, 0, "no line ever asks for a frame hook");
 } finally {
     globalThis.log = originalLog;
     setVerboseLogging(originalVerbose);

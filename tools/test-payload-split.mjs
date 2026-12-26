@@ -1,91 +1,53 @@
 /*
  * Host-side test for the copy-payload split. The console is the only place the path is
- * normalised, so this test checks what the payload builder decides: how many fragments carry
- * real bytes, and what the unused ones send so they cannot append stale data to the path.
+ * normalised, so this test checks what the payload builder emits: the trigger carries the
+ * first 0x800 piece, role 2's fragment carries the second, whatever the tail length.
  */
 
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import vm from "node:vm";
-import {ROOT} from "./bundle.mjs";
+import {MARKER_OFFSET, createFspIdentityConfig} from "../src/core/config.mjs";
 
 const SLOT = 0x800;
-const HDR = [0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
 
-const descriptors = [];
-const memory = new Map();
+/* The builders tested here call no core binding. */
+globalThis.__CIVSWITCH_CORE_API__ = {};
 
-const context = vm.createContext({
-    write8: (address, value) => memory.set(Number(address), Number(value)),
-    /* The mock keeps a byte map, so a 64-bit write lands exactly like its eight single bytes. */
-    write64: (address, value) => {
-        const base = Number(address);
-        const word = BigInt(value);
+const {buildCopyPayloadPieces} = await import("../src/core/helpers/wave.mjs");
+const config = createFspIdentityConfig();
 
-        for (let i = 0; i < 8; i++) {
-            memory.set(base + i, Number((word >> BigInt(i * 8)) & 0xFFn));
-        }
-    },
-    writeXDesc: (packet, offset, buffer, length) => descriptors.push({packet, offset, buffer, length}),
-    BigInt,
-    Number,
-    Math,
-    Array
-});
+assert.equal(config.SLOT_SIZE, SLOT, "one slot is 0x800 bytes");
+assert.equal(config.PAYLOAD_BYTES, SLOT * 2, "the payload is two slots");
+assert.equal(config.FRAGMENT_ROLES.length, 1, "one fragment role carries the second piece");
 
-const waveSource = fs.readFileSync(`${ROOT}/src/core/helpers/wave.mjs`, "utf8");
-const payloadFunctions = [
-    "isValidMarkerRange",
-    "buildCopyPayloadPieces",
-    "payloadWordAt",
-    "writePieceToBuffer",
-    "configurePayload"
-].map(name => waveSource.match(new RegExp("function " + name + "[\\s\\S]*?\\n}"))[0]);
+/* ----- Every tail yields two full slots ----- */
 
-vm.runInThisContext(fs.readFileSync(`${ROOT}/src/core/analysis/bytes.js`, "utf8"));
-context.AnalysisBytes = globalThis.AnalysisBytes;
-vm.runInContext(payloadFunctions.join("\n") +
-                "\nthis.configurePayload = configurePayload;",
-                context
-);
+for (const tail of [[], [0x50, 0, 0, 0], new Array(0x100).fill(0x33)]) {
+    const built = buildCopyPayloadPieces(tail, config);
 
-function makeInput({payloadBytes, markerOffset}) {
-    descriptors.length = 0;
-
-    return {
-        config: {SLOT_SIZE: SLOT, PAYLOAD_BYTES: payloadBytes},
-        REQ: Array.from({length: 13}, (_, index) => 0x1000 * (index + 1)),
-        fragmentBufs: [0x2000n, 0x3000n, 0x4000n, 0x5000n],
-        triggerBuf: 0x1000n,
-        markerOffset
-    };
+    assert.equal(built.configured, true, "a short tail builds");
+    assert.equal(built.pieces.length, 2, "the trigger and role 2 carry one piece each");
+    assert.deepEqual(built.pieces.map(piece => piece.length), [SLOT, SLOT],
+                     "both pieces are full slots whatever the tail length");
+    assert.deepEqual(built.pieces[0].slice(MARKER_OFFSET, MARKER_OFFSET + tail.length), tail,
+                     "the tail starts at the fixed aim");
 }
 
-/* A full payload: every fragment carries a real 0x800 piece. */
-const full = context.configurePayload(HDR, makeInput({payloadBytes: 0x2800, markerOffset: 0x2340}));
-assert.equal(full.configured, true);
-assert.deepEqual(descriptors.map(entry => entry.length), [0x800, 0x800, 0x800, 0x800]);
+/* ----- A tail crossing the 0x800 boundary continues in the fragment piece ----- */
 
-/* Two pieces: the first fragment carries the rest, the other three send one filler byte. */
-const two = context.configurePayload(HDR, makeInput({payloadBytes: 0x1000, markerOffset: 0x340}));
-assert.equal(two.configured, true);
-assert.deepEqual(descriptors.map(entry => entry.length), [0x800, 1, 1, 1]);
-/* Unused fragments point at their own buffer, never at the live piece. */
-assert.deepEqual(descriptors.slice(1).map(entry => entry.buffer), [0x3000n, 0x4000n, 0x5000n]);
+{
+    const wire = Array.from({length: 0x200}, (unused, index) => (index + 1) & 0xFF);
+    const built = buildCopyPayloadPieces(wire, config);
+    const headBytes = SLOT - MARKER_OFFSET;
 
-/* Three pieces: two real and two filler. */
-const three = context.configurePayload(HDR, makeInput({payloadBytes: 0x1800, markerOffset: 0x340}));
-assert.equal(three.configured, true);
-assert.deepEqual(descriptors.map(entry => entry.length), [0x800, 0x800, 1, 1]);
-
-/* Without a fixed length the payload ends at the terminator, so the last piece is partial. */
-const natural = context.configurePayload(HDR, makeInput({payloadBytes: 0, markerOffset: 0x2340}));
-assert.equal(natural.configured, true);
-assert.deepEqual(descriptors.map(entry => entry.length), [0x800, 0x800, 0x800, 0x349]);
-
-/* An unaligned fixed length is refused rather than rounded. */
-const unaligned = context.configurePayload(HDR, makeInput({payloadBytes: 0x900, markerOffset: 0x340}));
-assert.equal(unaligned.configured, false);
-assert.equal(unaligned.error, "payload-bytes-not-aligned");
+    assert.equal(built.configured, true);
+    assert.deepEqual(built.pieces[0].slice(0, 4),
+                     [0x2F, 0x2E, 0x2E, 0x5C], "the marker head stays at byte 0");
+    assert.deepEqual(built.pieces[0].slice(MARKER_OFFSET), wire.slice(0, headBytes),
+                     "the first piece ends inside the tail");
+    assert.deepEqual(built.pieces[1].slice(0, wire.length - headBytes), wire.slice(headBytes),
+                     "the fragment piece starts exactly at the boundary");
+    assert.equal(built.pieces[1][wire.length - headBytes], 0, "the terminator follows the tail");
+    assert.equal(built.pieces[1][wire.length - headBytes + 1], 0x42, "filler follows the terminator");
+}
 
 console.log("copy payload split tests passed");

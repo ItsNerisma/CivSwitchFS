@@ -14,12 +14,16 @@ import path from "node:path";
 import {StringDecoder} from "node:string_decoder";
 import {buildPayload, DEFAULT_ENTRY, normalizeRelayHost, normalizeRelayPort, ROOT} from "./bundle.mjs";
 
-// Whole-payload receive timeout. A full acquisition→promotion run can take
-// several minutes after the canary flips; raise via env for full-chain runs.
 const TIMEOUT_MS = Number(process.env.CIVSWITCHFS_SEND_TIMEOUT_MS) || 240_000;
-/* --wait-ready polls the loader's port; a console mid-reboot takes under a minute. */
-const WAIT_READY_POLL_MS = 300;
-const WAIT_READY_PROBE_TIMEOUT_MS = 2000;
+/*
+ * --wait-ready polls the loader's port; a console mid-reboot takes under a minute. A refused
+ * connect returns in under a millisecond, so a short interval costs nothing and lets the payload
+ * leave the moment the loader listens. The probe timeout stays short for the same reason: a probe
+ * sent while the console is still off the network must not delay the next one by seconds once it
+ * comes back.
+ */
+const WAIT_READY_POLL_MS = 25;
+const WAIT_READY_PROBE_TIMEOUT_MS = 300;
 const WAIT_READY_DEADLINE_MS = 900_000;
 
 function formatLogTimestamp(date = new Date()) {
@@ -126,12 +130,12 @@ async function waitForLoader(host, port, logFileDescriptor) {
         (WAIT_READY_DEADLINE_MS / 1000) + " s) --");
 
     while (Date.now() < deadline) {
-        await sleep(WAIT_READY_POLL_MS);
-
         if (await loaderAccepts(host, port)) {
             say("-- the loader answers, sending --");
             return true;
         }
+
+        await sleep(WAIT_READY_POLL_MS);
     }
 
     say("-- deadline reached with no loader, nothing was sent --");

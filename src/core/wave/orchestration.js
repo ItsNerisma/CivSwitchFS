@@ -59,26 +59,34 @@ function createGateBlock() {
         spacingDecision:       block + 0xA00n,
         roleDoneFlags:         block + 0xB00n,
         /*
-         * Copy-send gates: one 32-bit word per copy index, at `copyGateA + 4 * k` and
-         * `copyGateB + 4 * k`. K is capped at seven, so seven words fit the 0x100-byte slot of
-         * each bank. Fragment 1 raises A, fragment 2 raises B, and the trigger waits on the last
-         * fragment's bank.
-         *
-         * `copyGateC` carries the step boundary: the trigger raises word k once its copy has
-         * answered, and the first fragment of copy k + 1 waits on it, so a later copy whose pieces
-         * land before the previous command has read the file cannot rewrite 0x42 over an
-         * installed zero.
-         */
-        copyGateA:             block + 0xC00n,
-        copyGateB:             block + 0xD00n,
-        copyGateC:             block + 0xF00n,
-        /*
          * One word per held role (canary plus the dose slots), at `heldReadyGate + 4 * i`.
          * A held role raises its word immediately before its send; the trigger waits for all
          * of them and then sleeps 100 us, so every held span starts before the first copy and
          * is still in flight when it leaves. The block is memset by the wave reset.
          */
-        heldReadyGate:         block + 0xE00n
+        heldReadyGate:         block + 0xE00n,
+        /*
+         * Persistent field-copy pool: two alternating start gates so a stale
+         * completion cannot release the next wave, one completion word per worker
+         * role, the stop flag the worker checks after every wake, and the flag
+         * that turns the trigger's compound extra sends on.
+         */
+        alternateMasterGate:       block + 0x1500n,
+        poolCompletionGates: [block + 0x1600n, block + 0x1700n, block + 0x1800n,
+            block + 0x1900n, block + 0x1A00n],
+        poolStopFlag:              block + 0x1B00n,
+        compoundRunFlag:           block + 0x1C00n,
+        /*
+         * The main copy wave runs the active roles on the VM pool, so it needs one
+         * completion gate per worker. These live above the pool slots and are cleared
+         * by the same gate-block memset as every other wave gate.
+         */
+        vmPoolCompletionGates: [block + 0x3000n, block + 0x3100n, block + 0x3200n,
+            block + 0x3300n, block + 0x3400n, block + 0x3500n, block + 0x3600n,
+            block + 0x3700n, block + 0x3800n, block + 0x3900n, block + 0x3A00n,
+            block + 0x3B00n, block + 0x3C00n],
+        vmPoolStopFlag:            block + 0x3D00n,
+        compoundFlag:              block + 0x2080n
     };
 }
 
@@ -86,8 +94,23 @@ function createGateBlock() {
  * ----- Worker step helpers -----
  * Each helper returns a call descriptor for buildRawFrame.
  */
-function WAIT(addr)       {
-    return { fn: F_WaitForAddress,  args: [addr, 0n, 1n, 5000000000n] };
+
+/*
+ * Worker deadlines, shared by both executors.
+ *
+ * Healthy waves finish in tens of milliseconds, and the W9 probes measured up to ~18 ms on
+ * the loaded heap, so the release and bottleneck gates keep a 100 ms budget. Guard readiness
+ * gates come after that release: a guard only sleeps <=250 us before its tick and ready word,
+ * so 20 ms bounds a missing guard without slowing the wave. The gate wait stays shorter than
+ * the host deadline so a VM worker can take its timeout branch before the host gives up.
+ */
+var WORKER_WAIT_TIMEOUT_NS = 100000000n;   // 100 ms default gate wait
+var WAVE_POLL_TIMEOUT_US = 1200000;        // 1.2 s host poll for all worker sends
+var WAVE_JOIN_TIMEOUT_MS = 400;            // 400 ms shared by every worker join
+
+function WAIT(addr, timeoutNs) {
+    var timeout = timeoutNs === undefined ? WORKER_WAIT_TIMEOUT_NS : timeoutNs;
+    return { fn: F_WaitForAddress,  args: [addr, 0n, 1n, timeout] };
 }
 function SIGNAL(addr)     {
     return { fn: F_SignalToAddress,  args: [addr, 1n, 0n, 0x7FFFFFFFn] };
@@ -154,9 +177,13 @@ function frameArgSlot(frameAddr, count, stepIndex, argIndex) {
  * @returns {{frames: object[], backups: bigint[], pktBackups: bigint[]}}
  */
 function buildWaveFrames(plans, packets, triggerBuf, sendIndices, sharedPktBackups) {
-    var frames = plans.map(function(p) {
-        return buildRawFrame(p);
-    });
+    var frames = new Array(13);
+
+    for (var role = 0; role < 13; role++) {
+        if (plans[role]) {
+            frames[role] = buildRawFrame(plans[role]);
+        }
+    }
 
     // Trigger frame (role 12): wire abort-guard copy-to-length patches.
     /* Every abort guard is a pair: MCPY(0n, flag, 4) then
@@ -177,18 +204,25 @@ function buildWaveFrames(plans, packets, triggerBuf, sendIndices, sharedPktBacku
 
     var frameBackups = [];
     for (var i = 0; i < 13; i++) {
+        if (!frames[i]) {
+            continue;
+        }
+
         var bk = allocPage(frames[i].size);
         call_rop(GADGET_MEMCPY, bk, frames[i].frame, BigInt(frames[i].size));
-        frameBackups.push(bk);
+        frameBackups[i] = bk;
     }
 
     var pktBackups = sharedPktBackups || [];
 
     if (!sharedPktBackups) {
         for (var i = 0; i < 13; i++) {
-            var bk = allocPage(0x2000);
-            call_rop(GADGET_MEMCPY, bk, packets[i], 0x1000n);
-            pktBackups.push(bk);
+            if (!packets[i]) {
+                continue;
+            }
+
+            pktBackups[i] = allocPage(0x2000);
+            call_rop(GADGET_MEMCPY, pktBackups[i], packets[i], 0x1000n);
         }
     }
 
@@ -196,15 +230,18 @@ function buildWaveFrames(plans, packets, triggerBuf, sendIndices, sharedPktBacku
 }
 
 // Allocate the per-worker buffers that get reused: stack, handleBuf, waitBuf.
-function allocWorkerResources(count) {
+function allocWorkerResources(roles) {
     var resources = [];
-    for (var i = 0; i < (count || 13); i++) {
-        resources.push({
+
+    for (var index = 0; index < roles.length; index++) {
+        var role = roles[index];
+        resources[role] = {
             stack: allocPage(RAW_THREAD_STACK_SIZE),
             handleBuf: allocPage(0x10),
             waitBuf: allocPage(0x20)
-        });
+        };
     }
+
     return resources;
 }
 
@@ -217,7 +254,11 @@ function allocWorkerResources(count) {
 function resetWaveState(frames, backups, packets, pktBackups, gates, extra) {
     call_rop(GADGET_MEMSET, gates.block, 0n, BigInt(0x10000));
 
-    for (var k = 0; k < 13; k++) {
+    for (var k = 0; k < frames.length; k++) {
+        if (!frames[k]) {
+            continue;
+        }
+
         call_rop(GADGET_MEMCPY, packets[k], pktBackups[k], 0x1000n);
     }
 
@@ -231,7 +272,11 @@ function resetWaveState(frames, backups, packets, pktBackups, gates, extra) {
         write8(extra.triggerBuf, BigInt(extra.triggerFirstByte || 0x2F));
     }
 
-    for (var k = 0; k < 13; k++) {
+    for (var k = 0; k < frames.length; k++) {
+        if (!frames[k]) {
+            continue;
+        }
+
         call_rop(GADGET_MEMCPY, frames[k].frame, backups[k], BigInt(frames[k].size));
     }
 }
@@ -292,7 +337,8 @@ function executeWave(frames, scheduling, resources, gates, sendIndices,
     // Set a single-core affinity mask before any worker can run.
     var pinned = 0;
     for (var wi = 0; wi < workerCount; wi++) {
-        var pinRc = pinWorkerToCore(workers[workerRoles[wi]].handle, pinCore);
+        var roleForPin = workerRoles[wi];
+        var pinRc = pinWorkerToCore(workers[roleForPin].handle, pinCore);
 
         if (pinRc === 0) {
             pinned++;
@@ -322,6 +368,7 @@ function executeWave(frames, scheduling, resources, gates, sendIndices,
         write8(gates.block, 0n);
         call_rop(F_SignalToAddress, gates.masterGate, 1n, 0n, 0x7FFFFFFFn);
         var safe = true;
+        var startJoinDeadline = Date.now() + WAVE_JOIN_TIMEOUT_MS;
         for (var wi = 0; wi < workerCount; wi++) {
             var role = workerRoles[wi];
 
@@ -334,7 +381,15 @@ function executeWave(frames, scheduling, resources, gates, sendIndices,
                 continue;
             }
 
-            var rc = waitRawThread(workers[role].handle, 5000000000n,
+            var remainingMs = startJoinDeadline - Date.now();
+
+            if (remainingMs <= 0) {
+                safe = false;
+                continue;
+            }
+
+            var rc = waitRawThread(workers[role].handle,
+                                   BigInt(Math.ceil(remainingMs)) * 1000000n,
                                    resources[role].waitBuf);
 
             if (rc === 0) {
@@ -355,14 +410,15 @@ function executeWave(frames, scheduling, resources, gates, sendIndices,
      * plenty.
      */
     call_rop(F_Sleep, 2000000n);
+
     var signalResult = call_rop(F_SignalToAddress,
                                 gates.masterGate, 1n, 0n, 0x7FFFFFFFn);
     var waveT0 = call_rop(F_Tick);
 
     /*
-     * Poll until every active worker has finished its last SEND, giving up after 15.36 s of
-     * wall time. The bound is expressed in microseconds, not in raw ticks: 480000000 ticks was
-     * that duration at 31.25 MHz and a different one wherever the counter runs at another rate.
+     * Poll until every active worker has finished its last SEND, giving up after the shared
+     * 1.2 s budget. The bound is expressed in microseconds, not in raw ticks, so a different
+     * counter rate cannot stretch it.
      */
     var done = 0;
     for (var iter = 0; iter < 30000; iter++) {
@@ -381,7 +437,7 @@ function executeWave(frames, scheduling, resources, gates, sendIndices,
             break;
         }
 
-        if (ticksToUs(call_rop(F_Tick) - waveT0) > 15360000) {
+        if (ticksToUs(call_rop(F_Tick) - waveT0) > WAVE_POLL_TIMEOUT_US) {
             break;
         }
 
@@ -390,9 +446,18 @@ function executeWave(frames, scheduling, resources, gates, sendIndices,
 
     var joined = 0;
     var safe = true;
+    var joinDeadline = Date.now() + WAVE_JOIN_TIMEOUT_MS;
     for (var wi = 0; wi < workerCount; wi++) {
         var role = workerRoles[wi];
-        var rc = waitRawThread(workers[role].handle, 5000000000n,
+        var remainingMs = joinDeadline - Date.now();
+
+        if (remainingMs <= 0) {
+            safe = false;
+            continue;
+        }
+
+        var rc = waitRawThread(workers[role].handle,
+                               BigInt(Math.ceil(remainingMs)) * 1000000n,
                                resources[role].waitBuf);
 
         if (rc === 0) {
@@ -420,7 +485,9 @@ function executeWave(frames, scheduling, resources, gates, sendIndices,
 function collectSpans(frames, sendIndices, roleLabels, firstSendIndices) {
     var spans = [];
     for (var i = 0; i < sendIndices.length; i++) {
-        if (sendIndices[i] < 0) {
+        /* An empty role slot carries no send index: reject -1 and the undefined hole a
+         * sparse index list can leave. */
+        if (!(sendIndices[i] >= 0)) {
             continue;
         }
 
@@ -529,17 +596,6 @@ function qualifyOverlap(spans, trigSpan, overlapRoles, throughRoles, heldRoles) 
     };
 }
 
-// Index of the first SEND step in a plan.
-function findFirstSendIndex(plan) {
-    for (var k = 0; k < plan.length; k++) {
-        if (plan[k].fn === IPC_SEND_DISPATCHER) {
-            return k;
-        }
-    }
-
-    return -1;
-}
-
 // Index of the last SEND step in a plan.
 function findLastSendIndex(plan) {
     var last = -1;
@@ -563,7 +619,7 @@ function findSendForPacket(plan, packet) {
 
 // Read a role's send transport code: 0 means success, anything else is the error.
 function roleSendCode(frames, role, sendIndex) {
-    if (sendIndex < 0) {
+    if (!(sendIndex >= 0)) {
         return null;
     }
 

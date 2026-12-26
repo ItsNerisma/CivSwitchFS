@@ -61,7 +61,7 @@ export async function spinReadProbe(context, title) {
     const target = context.loaderRoot;
     const ep = context.ep;
     check(owned && target && context.loaderCopy && ep && ep.armed,
-        "spin-read requires the loader-copy state and an armed endpoint");
+          "spin-read requires the loader-copy state and an armed endpoint");
 
     const refField = target.object + 0x38;
     const entry20 = context.loaderCopy.ownEntry + 0x20;
@@ -128,7 +128,7 @@ export async function spinReadProbe(context, title) {
     ep.pointer = null;   // the spinner now owns the data pointer
     const worker = runtime.launchRawWorker(BigInt(frame.frame), scheduling);
     check(worker.rc === 0 && worker.handle,
-        "spin worker create failed: " + hex(worker.rc));
+          "spin worker create failed: " + hex(worker.rc));
     track(context, worker.handle, "sr-worker");
 
     let copyHandle = 0;
@@ -139,11 +139,15 @@ export async function spinReadProbe(context, title) {
             input: [owned.root & 0xff, owned.root >> 8 & 0xff,
                 owned.root >> 16 & 0xff, owned.root >> 24 & 0xff],
             rawWords: 9});
-        if (reply.transport === 0 && reply.moves && reply.moves.length)
+
+        if (reply.transport === 0 && reply.moves && reply.moves.length) {
             copyHandle = track(context, reply.moves[0], "sr-copy");
+        }
+
         await khLog("SR1 copy transport=" + hex(reply.transport) +
             " moves=" + (reply.moves ? reply.moves.length : 0) +
             " handle=" + hex(copyHandle));
+
         // First send on the fresh copy, INSIDE the spin window: if the
         // object ref drops at this moment rather than before it, the close
         // is triggered by the first dispatch, not at session creation.
@@ -174,6 +178,7 @@ export async function spinReadProbe(context, title) {
     for (let i = 1; i <= 40; i++) {
         await runtime.waitMs(8);
         const v = await readFs(context, refField, 8).then(b => readU32LE(b, 0));
+
         if (v !== refNow) {
             refTrail.push("+" + i + ":" + hex(refNow) + ">" + hex(v));
             refNow = v;
@@ -186,17 +191,19 @@ export async function spinReadProbe(context, title) {
     const names = {ref: "ref(entry+0x38)", entry20: "entry20(+0x20)"};
     const last = {};
     const transitions = {ref: [], entry20: []};
-    const failed = {ref: 0, entry20: 0};
     for (let s = 0; s < bufs.length; s++) {
         const {field, buf} = bufs[s];
         // The read's reply is not parsed here; the B-buffer holds the sample
         // only if the send transported 0 — indicated by the packet reply
         // result word (SFCO at +0x18 of the reply in the packet buffer).
         const value = readU64LE(readNative(buf, 8), 0);
+
         if (!(last[field] === undefined)) {
-            if (value !== last[field])
+            if (value !== last[field]) {
                 transitions[field].push({s, from: last[field], to: value});
+            }
         }
+
         last[field] = value;
     }
     for (const field of ["ref", "entry20"]) {
@@ -208,8 +215,15 @@ export async function spinReadProbe(context, title) {
             " transitions=" + transitions[field].length +
             (compact ? " " + compact : ""));
     }
-    try { runtime.closeHandle(worker.handle); } catch (error) { /* exited */ }
-    if (copyHandle) try { runtime.closeHandle(copyHandle); }
-    catch (error) { /* dead */ }
+    try {
+        runtime.closeHandle(worker.handle);
+    } catch { /* exited */ }
+
+    if (copyHandle) {
+        try {
+            runtime.closeHandle(copyHandle);
+        } catch { /* dead */ }
+    }
+
     return {ok: true};
 }

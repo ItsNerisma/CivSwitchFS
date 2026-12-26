@@ -1,8 +1,9 @@
 /*
  * Host-side test for the payload splice in the persistent stage. `injectPayload` used to go
  * through `String.prototype.replace`, which substitutes `$&`, `$'`, dollar-backtick and `$$` in
- * the replacement: a minified chain carries `$&0xffffffffn`, so the installed stage eval'd a
- * payload with the loader anchor spliced into an expression (SyntaxError on the console).
+ * the replacement: a minified payload carries `$&0xffffffffn` (the identifier `$` ANDed without
+ * spaces), so the installed stage eval'd a payload with the loader anchor spliced into an
+ * expression (SyntaxError on the console).
  */
 
 import assert from "node:assert/strict";

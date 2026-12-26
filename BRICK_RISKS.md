@@ -46,6 +46,18 @@ After discovery, the exploit installs a retained endpoint: cache descriptors tha
 
 Those writes go through the normal write path, so the cache manager marks the entry dirty. **From here on, invalidation is off-limits.** It could trigger a flush of corrupted data to NAND.
 
+The kaiHEN chain works under the same rule. Its donor files (`/main` and
+`/main.npdm`) live on the SD card, but the donor stage still sends one bare
+save commit (no file writes) to flush pending write-through cache entries.
+The retained endpoint is then handed to HEN (candidate storage handle plus
+pointer/data offsets) and stays active for HEN's lifetime: HEN uses that
+channel for layeredfs and game arming, so the chain does not retire it after
+bootstrap. The automatic clean game exit is gated only on the verified HEN
+startup record. If a stage fails before HEN starts, the failure cleanup still
+attempts the conditional retire (park pointer, prove drop, neutralising write,
+save commit) and logs `STATE IS UNSAFE` when it cannot prove it, leaving the
+game running.
+
 ---
 
 ### What the production setup adds
@@ -54,7 +66,7 @@ Four choices in this repository narrow the risks above. None of them removes the
 
 - **The guard dose.** The dose is eight `0x330` chunks. On a one-page run, that dose lands the copy buffer past the array, where the readback sees the damage. A six-chunk dose would land it inside the descriptors and damage them while the readback reports a clean miss. Eight is fixed on purpose.
 - **The burst rule.** A page is charged only after a full short proves the run is bigger than the entry assumed, never after a hit. The entry just past a hit would write above the array, where neither the readback nor the canary can see it. The attempt loop refuses to fire it.
-- **The regime gate.** Each drain cycle writes 7 MiB of dirty data and commits before the next cycle starts: the save's ~8 MiB outstanding-dirty cap is never exceeded. A 16 MiB free-space guard keeps the attempts' 12 MiB temporary-save need intact. The parked files live under `/NS2_REGIME` on the save. The teardown returns them; a crashed run leaves them, and the next gate deletes them and commits before it reads the level. The read-fill arm only reads.
+- **The regime gate.** Each drain cycle writes 7 MiB of dirty data and commits before the next cycle starts: the save's ~8 MiB outstanding-dirty cap is never exceeded. A 16 MiB free-space guard keeps the attempts' 12 MiB temporary-save need intact. The parked files live under `/NS2_REGIME` on the save. The teardown returns them; a crashed run leaves them, and the next gate deletes them and commits before it reads the level.
 - **The freeze.** The game's threads are suspended from arrival to the end of the copy waves. That silences the game's own traffic during the race, not the rest of the console: `fsp-srv` keeps serving every other client. A payload that dies inside the frozen window leaves the threads suspended, and the game will not respond. One boot hung when the freeze landed during a post-drain allocation storm: a send waited on a lock held by a paused thread. The freeze now lands only at attempt start, never inside a drain.
 
 ---
@@ -65,6 +77,7 @@ Four choices in this repository narrow the risks above. None of them removes the
 - Never reboot or close the game while the exploit is running.
 - A crash between a `FREEZE:` line and the matching `THAW:` line leaves the game's threads suspended: the game will not respond. Close it from the HOME menu, or hard reboot if the console itself does not answer.
 - Any log line starting with **`STATE IS UNSAFE`** means: do not close the game or reboot normally. Hard reboot now, hold the power button for 15 seconds.
+- In the persisted kaiHEN chain, a successful run closes Civilization VII cleanly by itself once the verified HEN startup record is in place; the retained endpoint stays live as HEN's memory channel. If a run fails and the log says `STATE IS UNSAFE` or `clean exit skipped`, do not close the game normally: hard reboot as instructed.
 - **`STATE IS SAFE TO POWER OFF`** means no dirty retained cache endpoint remains. Hard power-off (hold Power for 15 seconds) before the next run.
 - `You just Civ Sevened your machine, congrats` means it worked. The write endpoint stays active on purpose, for follow-up payloads. `/hole` is gone and the temporary handles are closed.
 - `STATE IS UNKNOWN`, a crash, or anything else: assume the worst and hard reboot.

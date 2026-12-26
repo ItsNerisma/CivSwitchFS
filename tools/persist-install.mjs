@@ -16,7 +16,7 @@ const TEMPLATE = path.join(ROOT, "dist/persist/save-template.bin");
 const TEMPLATE_SHA256 =
     "32fa8a0d6dd0a480d8e541e63ea44c4619bc6f7be4282cfc3cb6a4f6d305dfae";
 const CHUNK_BYTES = 400_000;
-const MAX_LOADER_BYTES = 500_000;
+const MAX_LOADER_BYTES = 1_000_000;
 
 function sha256(bytes) {
     return createHash("sha256").update(bytes).digest("hex");
@@ -30,8 +30,11 @@ function sendAndWait(host, port, code, timeoutMs = 60_000) {
     } else {
         payload = Buffer.from(code, "ascii");
     }
-    if (!payload.length || payload.length >= MAX_LOADER_BYTES)
-        return Promise.reject(new Error("Payload empty or over 500,000 bytes"));
+
+    if (!payload.length || payload.length >= MAX_LOADER_BYTES) {
+        return Promise.reject(new Error("Payload empty or over 1,000,000 bytes"));
+    }
+
     return new Promise((resolve, reject) => {
         const chunks = [];
         let settled = false;
@@ -113,10 +116,13 @@ async function install(host, port, bootstrapPath, templatePath) {
     ]);
 
     if (!bootstrap.length || bootstrap.length >= MAX_LOADER_BYTES ||
-        bootstrap.some(byte => byte > 0x7f))
+        bootstrap.some(byte => byte > 0x7f)) {
         throw new Error("Bootstrap invalide; relancez npm run persist:build");
-    if (sha256(template) !== TEMPLATE_SHA256)
+    }
+
+    if (sha256(template) !== TEMPLATE_SHA256) {
         throw new Error("Empreinte du template Civ VII invalide");
+    }
 
     const base64 = template.toString("base64");
     const token = randomUUID().replaceAll("-", "");
@@ -149,12 +155,10 @@ async function install(host, port, bootstrapPath, templatePath) {
     }
 
     const installed = "Installed. Restart the game, then open Load Game menu.";
-    const finalOutput = await runPayload(
-        host,
-        port,
-        "await window.__cfsPersistInstaller.installFromTemplate();" +
-            "await log(" + JSON.stringify(installed) + ");",
-        true
+    const finalOutput = await runPayload(host,
+                                         port,
+                                         "await window.__cfsPersistInstaller.installFromTemplate();" + "await log(" + JSON.stringify(installed) + ");",
+                                         true
     );
 
     if (!finalOutput.split(/\r?\n/).includes(installed)) {
@@ -201,21 +205,25 @@ function parseArgs(args) {
             options.payloadModeSpecified = true;
             continue;
         }
+
         if (arg === "--no-minify-payload") {
             options.minifyPayload = false;
             options.payloadModeSpecified = true;
             continue;
         }
+
         if (arg === "--chain") {
             options.chain = true;
             continue;
         }
+
         if (arg === "--split") {
             // Split chain: the save carries only the promotion; the
             // kaiHEN bundle loads from /kaihen/payload.js on SD.
             options.split = true;
             continue;
         }
+
         if (arg === "--yes" || arg === "-y") {
             options.assumedYes = true;
             continue;
@@ -267,25 +275,37 @@ function parseArgs(args) {
             "[--minify-payload|--no-minify-payload] [--relay <pc-ip>] [--relay-port <port>] " +
             "[--bootstrap path] [--template path] [--yes]");
     }
-    if (options.chain && options.split)
+
+    if (options.chain && options.split) {
         throw new Error("Choose either --chain (embedded) or --split (SD-loaded)");
-    if (!Number.isInteger(options.port) || options.port < 1 || options.port > 65535)
+    }
+
+    if (!Number.isInteger(options.port) || options.port < 1 || options.port > 65535) {
         throw new Error("Port invalide");
-    if (options.debugPayload && options.minifyPayload)
+    }
+
+    if (options.debugPayload && options.minifyPayload) {
         throw new Error("Choose either --debug-payload or --minify-payload");
-    if (options.payloadModeSpecified && !options.rebuild)
+    }
+
+    if (options.payloadModeSpecified && !options.rebuild) {
         throw new Error("Payload mode requires a rebuild; remove --no-build");
+    }
+
     // The relay address is baked into the image. With --no-build the flag
     // would be accepted and silently ignored, installing an image that logs
     // nowhere.
-    if (options.relaySpecified && !options.rebuild)
+    if (options.relaySpecified && !options.rebuild) {
         throw new Error("Relay options require a rebuild; remove --no-build");
+    }
+
     return {host: positional[0], ...options};
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
     try {
         const options = parseArgs(process.argv.slice(2));
+
         if (!(await confirmBrickRisk(options.assumedYes, "persist install"))) {
             process.exitCode = 1;
         } else {
@@ -311,6 +331,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
                     relayPort: options.relayPort
                 });
             }
+
             await install(options.host, options.port, options.bootstrap, options.template);
         }
     } catch (error) {

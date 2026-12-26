@@ -7,7 +7,7 @@
 
 import assert from "node:assert/strict";
 
-const calls = {counters: 0, groups: 0};
+const calls = {counters: 0, groups: 0, sessions: 0};
 const lines = [];
 
 globalThis.log = async message => {
@@ -20,13 +20,18 @@ globalThis.__CIVSWITCH_CORE_API__ = {
         calls.groups++;
         return {ok: true, count, rootSession};
     },
+    openReservationSession: (_rootSession, _pktBuf) => {
+        calls.sessions++;
+        return {ok: true, session: 0x100, root: 0x20, rootCopy: 0x30, outer: 0};
+    },
     readAllocationCounters: () => {
         calls.counters++;
         return null;
     }
 };
 
-const {openReservationGroupCycle} = await import("../src/core/helpers/group-trace.mjs");
+const {openReservationGroupCycle, openReservationSessionCycle} =
+    await import("../src/core/helpers/group-trace.mjs");
 
 const group = openReservationGroupCycle({
     label: "pin-group-cycle", pktBuf: null, rootSession: 7
@@ -48,5 +53,11 @@ const smallGroup = openReservationGroupCycle({
 assert.equal(smallGroup.count, 4);
 assert.equal(calls.groups, 2);
 assert.equal(calls.counters, 0);
+
+const session = openReservationSessionCycle({pktBuf: null, rootSession: 7});
+
+assert.equal(session.ok, true);
+assert.equal(session.session, 0x100);
+assert.equal(calls.sessions, 1);
 
 console.log("Group cycle wrapper tests passed.");

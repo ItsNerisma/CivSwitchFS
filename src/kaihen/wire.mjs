@@ -3,10 +3,10 @@
 // domain routing, TIPC).
 
 import runtime from "../core/runtime.mjs";
-import {check, khLog, hex, readNative, writeNative, track, bytesToHex}
+import {check, khLog, hex, readNative, writeNative, bytesToHex}
     from "./state.mjs";
 
-const {sendIPC, cmifReply, closeHandle, call_rop} = runtime;
+const {sendIPC, cmifReply, call_rop} = runtime;
 // Build one CMIF request into `pkt` (a native page) without sending it.
 // See cmifSend for the options.
 export function buildCmif(pkt, options) {
@@ -15,7 +15,9 @@ export function buildCmif(pkt, options) {
     const copies = options.copies || [];
     const special = options.pid || copies.length > 0;
 
-    for (let i = 0n; i < 0x200n; i += 8n) runtime.write64(pkt + i, 0n);
+    for (let i = 0n; i < 0x200n; i += 8n) {
+        runtime.write64(pkt + i, 0n);
+    }
 
     const w0 = (options.control ? 5 : 4) |
         (xList.length << 16) | (aList.length << 20) | (bList.length << 24);
@@ -26,16 +28,22 @@ export function buildCmif(pkt, options) {
     runtime.write32(pkt + 4n, BigInt(w1 >>> 0));
 
     let at = 8;
+
     if (special) {
         runtime.write32(pkt + BigInt(at),
-            BigInt(((options.pid ? 1 : 0) | (copies.length << 1)) >>> 0));
+                        BigInt(((options.pid ? 1 : 0) | (copies.length << 1)) >>> 0));
         at += 4;
-        if (options.pid) at += 8;
+
+        if (options.pid) {
+            at += 8;
+        }
+
         for (const copy of copies) {
             runtime.write32(pkt + BigInt(at), BigInt(copy >>> 0));
             at += 4;
         }
     }
+
     for (const descriptor of xList) {
         const address = BigInt(descriptor.addr);
         const word0 = ((Number(descriptor.size) << 16) |
@@ -44,7 +52,7 @@ export function buildCmif(pkt, options) {
             (descriptor.index || 0)) >>> 0;
         runtime.write32(pkt + BigInt(at), BigInt(word0));
         runtime.write32(pkt + BigInt(at + 4),
-            BigInt(Number(address & 0xffffffffn)));
+                        BigInt(Number(address & 0xffffffffn)));
         at += 8;
     }
     for (const descriptor of [...aList, ...bList]) {
@@ -52,7 +60,7 @@ export function buildCmif(pkt, options) {
         const size = BigInt(descriptor.size);
         runtime.write32(pkt + BigInt(at), BigInt(Number(size & 0xffffffffn)));
         runtime.write32(pkt + BigInt(at + 4),
-            BigInt(Number(address & 0xffffffffn)));
+                        BigInt(Number(address & 0xffffffffn)));
         // Attribute parity with the author's recorded engine (files.cjs):
         // BOTH send and receive data buffers carry mode 1 (NonSecureIpc) —
         // their donor writes (send, line 177) and reads (receive, lines
@@ -76,11 +84,17 @@ export function buildCmif(pkt, options) {
         runtime.write32(pkt + BigInt(at + 4), BigInt(options.domain >>> 0));
         at += 16;
     }
+
     runtime.write32(pkt + BigInt(at), 0x49434653n);           // SFCI
     runtime.write32(pkt + BigInt(at + 8), BigInt(options.cmd));
     const dataAt = at + 16;
-    if (options.inputAt) options.inputAt(pkt + BigInt(dataAt));
-    else if (input.length) writeNative(pkt + BigInt(dataAt), input);
+
+    if (options.inputAt) {
+        options.inputAt(pkt + BigInt(dataAt));
+    } else if (input.length) {
+        writeNative(pkt + BigInt(dataAt), input);
+    }
+
     return dataAt;
 }
 
@@ -97,7 +111,7 @@ const BARE_SEND_BYTES = "410400d4c0035fd6";
 export function bareSendTransport(handle, pkt) {
     const bytes = readNative(sdk_base + BigInt(BARE_SEND_OFFSET), 8);
     check(bytesToHex(bytes) === BARE_SEND_BYTES,
-        "bare svc send wrapper differs at sdk+" +
+          "bare svc send wrapper differs at sdk+" +
             BARE_SEND_OFFSET.toString(16) + ": " + bytesToHex(bytes));
     // S2 svc #0x22 (SendSyncRequestWithUserBuffer) argument order is
     // (buffer, size, handle) — verified live on the console (probe-swapped:
@@ -105,7 +119,7 @@ export function bareSendTransport(handle, pkt) {
     // and it is how the reference calls it (session.cjs call('send', base,
     // 4096, handle) -> svc #0x22; ret at sdk+0x168C54).
     return Number(call_rop(sdk_base + BigInt(BARE_SEND_OFFSET),
-        pkt, 0x1000n, BigInt(handle))) >>> 0;
+                           pkt, 0x1000n, BigInt(handle))) >>> 0;
 }
 
 // Build and send one CMIF request. Returns the parsed reply.
@@ -113,20 +127,27 @@ export function cmifSend(handle, options) {
     const pkt = options.pkt;
     buildCmif(pkt, options);
     let transport = Number(sendIPC(handle, pkt)) >>> 0;
+
     if (transport !== 0) {
         const dispatcherCode = transport;
         transport = bareSendTransport(handle, pkt);
         khLog("transport fallback handle=" + hex(handle) +
             " dispatcher=" + hex(dispatcherCode) + " bare=" + hex(transport));
     }
+
     const reply = {transport, buf: pkt};
-    if (transport !== 0) return reply;
+
+    if (transport !== 0) {
+        return reply;
+    }
+
     const parsed = cmifReply(pkt);
     reply.result = parsed.result;
     reply.copies = parsed.copies;
     reply.moves = parsed.moves;
     reply.dataAt = parsed.data;
     reply.at = parsed.at;
+
     if (options.domain !== undefined) {
         // Domain reply: object count at the aligned payload start, SFCO
         // result at +24, data at +32, and the new object ids AFTER the
@@ -137,6 +158,7 @@ export function cmifSend(handle, options) {
         reply.result = Number(runtime.read32(pkt + BigInt(domainAt + 24))) >>> 0;
         reply.dataAt = domainAt + 32;
     }
+
     return reply;
 }
 
@@ -145,8 +167,9 @@ export function cmifSend(handle, options) {
 export function readDomainObjects(buf, objCount, dataSize) {
     const ids = [];
     const off = Number(buf) + 0x30 + (dataSize || 0);
-    for (let i = 0; i < objCount && i < 8; i++)
+    for (let i = 0; i < objCount && i < 8; i++) {
         ids.push(runtime.read32(BigInt(off + i * 4)) >>> 0);
+    }
     return ids;
 }
 
@@ -164,7 +187,7 @@ export function canonical(result) {
 export function oneMovedHandle(reply, label) {
     requireOk(reply, label);
     check(reply.moves.length === 1 && reply.copies.length === 0,
-        label + ": expected exactly one moved handle (moves=" +
+          label + ": expected exactly one moved handle (moves=" +
         reply.moves.length + " copies=" + reply.copies.length + ")");
     return reply.moves[0];
 }
@@ -173,11 +196,14 @@ export function oneMovedHandle(reply, label) {
 // Request: {u32 type=0x11, u32 token=2, name bytes at +8}.
 // Reply: {u32 0x11, u32 0x80000001, u32 0x20, u32 handle@12, u32 status@16}.
 export function tipcGetService(handle, name, pkt) {
-    for (let i = 0n; i < 0x80n; i += 8n) runtime.write64(pkt + i, 0n);
+    for (let i = 0n; i < 0x80n; i += 8n) {
+        runtime.write64(pkt + i, 0n);
+    }
     runtime.write32(pkt, 0x11n);
     runtime.write32(pkt + 4n, 2n);
-    for (let i = 0; i < name.length; i++)
+    for (let i = 0; i < name.length; i++) {
         runtime.write8(pkt + BigInt(8 + i), BigInt(name.charCodeAt(i)));
+    }
     const transport = Number(sendIPC(handle, pkt)) >>> 0;
     check(transport === 0, "TIPC sm: '" + name + "' transport " + hex(transport));
     const raw = readNative(pkt, 20);
@@ -185,12 +211,16 @@ export function tipcGetService(handle, name, pkt) {
         (raw[offset] | raw[offset + 1] << 8 | raw[offset + 2] << 16 |
             raw[offset + 3] << 24) >>> 0;
     check(word(0) === 0x11 && word(4) === 0x80000001 && word(8) === 0x20,
-        "unexpected TIPC sm reply for '" + name + "': " +
+          "unexpected TIPC sm reply for '" + name + "': " +
         [word(0), word(4), word(8)].map(hex).join(","));
     const status = word(16);
     const service = word(12);
-    if (status !== 0) return {result: status, handle: 0};
+
+    if (status !== 0) {
+        return {result: status, handle: 0};
+    }
+
     check(service > 0 && service < 0xffff8000,
-        "TIPC sm: '" + name + "' returned no session handle");
+          "TIPC sm: '" + name + "' returned no session handle");
     return {result: 0, handle: service};
 }

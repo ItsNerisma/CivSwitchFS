@@ -33,6 +33,24 @@ export function isVerboseLogging() {
  * @returns {Promise<void>} Resolves at once, or with the frame once the pacing allows one.
  */
 export function log(message) {
+    return writeLogLine(message);
+}
+
+/**
+ * Write a phase boundary line through the same paced path as any other line.
+ *
+ * A milestone used to await a display frame of its own, which forced one frame at every phase
+ * boundary on top of the paced yields. The line still lands in the log and the DOM in order;
+ * only the yield is bounded, at most once per `LOG_FRAME_YIELD_MS`, like every other line.
+ *
+ * @param {string} message Line to write.
+ * @returns {Promise<void>} Resolves at once, or with the frame once the pacing allows one.
+ */
+export async function logMilestone(message) {
+    await writeLogLine(message);
+}
+
+function writeLogLine(message) {
     const pending = globalThis.log(message);
 
     if (!pending || typeof pending.then !== "function") {
@@ -51,43 +69,6 @@ export function log(message) {
 
     lastLogYieldAt = now;
     return Promise.resolve(pending).catch(() => {});
-}
-
-/**
- * Write a line that must be on screen before the next phase starts.
- *
- * A milestone always yields one frame and resets the pacing clock. Use it for the steps a run
- * crosses once: attempt header, pin and candidate readiness, the alias verdict, the stopping
- * reason, the safety status. Repeated lines stay on the paced path.
- *
- * The overlay exposes `log.requestFrame`, which waits one real frame bounded by the frame-loop
- * probe; a run without the overlay has no hook and pays no frame at all.
- */
-export async function logMilestone(message) {
-    const pending = globalThis.log(message);
-
-    lastLogYieldAt = Date.now();
-
-    /* The frame below may replace the write promise, so its rejection is swallowed here too. */
-    if (pending && typeof pending.catch === "function") {
-        pending.catch(() => {});
-    }
-
-    let frameRequest = null;
-
-    try {
-        if (typeof globalThis.log?.requestFrame === "function") {
-            frameRequest = globalThis.log.requestFrame();
-        }
-    } catch {}
-
-    const wait = frameRequest || pending;
-
-    if (!wait || typeof wait.then !== "function") {
-        return;
-    }
-
-    await Promise.resolve(wait).catch(() => {});
 }
 
 export async function verboseLog(message) {

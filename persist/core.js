@@ -113,37 +113,35 @@
                 if (oldestLine.parentNode === output)
                     output.removeChild(oldestLine);
             }
-            output.scrollTop = output.scrollHeight;
+            // A write, not a read: scrollHeight forces a layout of every appended row.
+            output.scrollTop = 1e7;
         }
 
         function waitForDisplayFrame() {
             return new Promise(resolve => requestAnimationFrame(resolve));
         }
 
-        // Keep Gezine's promise ordering so awaited logs include earlier paints.
-        var tail = Promise.resolve();
-
+        /*
+         * Same contract as the send loader's log: the line is in the DOM now and the promise
+         * waits one display frame. Chaining one frame per line on a shared tail made the promise
+         * of the Nth line settle N frames later, so a paced await paid the whole queue (~9 s
+         * after the FS-GEO burst, persist run of 2026-12-26).
+         */
         function clearLog() {
-            tail = tail.then(function() {
-                lines.length = 0;
-                output.textContent = '';
-                output.scrollTop = 0;
-                return waitForDisplayFrame();
-            });
-            return tail;
+            lines.length = 0;
+            output.textContent = '';
+            output.scrollTop = 0;
+            return waitForDisplayFrame();
         }
 
         window.log = function log(msg) {
-            tail = tail.then(function() {
-                var timestamp = formatTimestamp(new Date());
-                var messageLines = String(msg).replace(/\r\n?/g, '\n')
-                    .split('\n');
-                messageLines.forEach(function(line) {
-                    appendLine(line, timestamp);
-                });
-                return waitForDisplayFrame();
+            var timestamp = formatTimestamp(new Date());
+            var messageLines = String(msg).replace(/\r\n?/g, '\n')
+                .split('\n');
+            messageLines.forEach(function(line) {
+                appendLine(line, timestamp);
             });
-            return tail;
+            return waitForDisplayFrame();
         };
 
         window.log.clear = clearLog;

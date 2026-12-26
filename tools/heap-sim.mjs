@@ -12,9 +12,8 @@
  * only the state a wave can observe through its effects (page runs, slab occupancy,
  * chunk order). Every policy below cites the function it copies.
  *
- * The arithmetic that turns a wave into a marker offset is not duplicated here: it lives
- * in `predictMarkerOffset` in `src/core/config.mjs`, so the tests compare the geometry
- * this model produces against the formula the payload would ship.
+ * The arithmetic that turns a wave into a marker offset is not duplicated here: the tests
+ * compare the geometry this model produces against the fixed aim in `src/core/config.mjs`.
  *
  * Size classes come from the module's tables: stride at flat 0x269ad6 (u16, 4-byte
  * stride), pages per slab at flat 0x269ad4, and the size map at flat 0x269a14 (one

@@ -6,17 +6,17 @@
  * are checked:
  *
  *   - the size-class tables, so a wrong stride fails here instead of on hardware;
- *   - the calibrated distances 0x2340 and 0x1340, produced by the model rather than
- *     assumed, so the model keeps explaining the measurements;
- *   - the dose rule, which is the new wave structure: how many class-42 chunks held
- *     before the trigger move the buffer by whole pages.
+ *   - the production distance 0x670, produced by the model rather than assumed, so the
+ *     model keeps explaining the shipped aim;
+ *   - the dose rule: how many class-42 chunks held before the trigger move the buffer
+ *     by whole pages and chunks.
  *
  * A failing assertion here means the report's arithmetic no longer matches the code it
  * was derived from.
  */
 
 import assert from "node:assert/strict";
-import {predictMarkerOffset} from "../src/core/config.mjs";
+import {createFspIdentityConfig} from "../src/core/config.mjs";
 import {
     allocateChunk,
     allocatePages,
@@ -43,6 +43,18 @@ const REGION_BASE = 0x10000000;
 function freshHeap() {
     const pageHeap = createPageHeap({base: REGION_BASE, pages: REGION_PAGES});
     return {pageHeap: pageHeap, classHeap: createClassHeap(pageHeap)};
+}
+
+const COPY_CHUNK_BYTES = SIZE_CLASSES[42].stride;
+const CHUNKS_PER_SLAB = 5;
+
+/* Closed form of the trigger's distance below the array, from the slabs the dose carves. */
+function predictDistance({runPages, guardChunks, arrayChunk = 0}) {
+    const pages = Math.floor(guardChunks / CHUNKS_PER_SLAB);
+    const chunks = guardChunks % CHUNKS_PER_SLAB;
+
+    return (runPages - pages) * PAGE_BYTES - chunks * COPY_CHUNK_BYTES +
+        arrayChunk * SIZE_CLASSES[51].stride;
 }
 
 /** Numbers stated in the report; they come from flat 0x269ad4, 0x269ad6 and 0x269a14. */
@@ -110,7 +122,7 @@ assert.equal(classOfSize(0xc00), 0, "0xc00 must not take a slab class");
                  "a large request comes from the lowest big block");
 }
 
-/* ----- Calibrated geometry: 0x2340 with two guards ----- */
+/* ----- The production geometry: 0x670 with four guards on a two-page run ----- */
 
 /*
  * Build the state the algebra describes: the target array opens a fresh 0x600 slab,
@@ -149,51 +161,51 @@ function calibratedStateOn(pageHeap, classHeap, {runPages = 3} = {}) {
 }
 
 {
-    const state = calibratedState();
-    const held = holdGuard(state.classHeap).concat(holdGuard(state.classHeap));
+    const state = calibratedState({runPages: 2});
+    const held = holdGuard(state.classHeap).concat(holdGuard(state.classHeap))
+        .concat(holdGuard(state.classHeap)).concat(holdGuard(state.classHeap));
     const buffer = triggerBuffer(state.classHeap);
     const distance = state.array.address - buffer.address;
 
-    assert.equal(distance, 0x2340, "two guards put the buffer 0x2340 below the array");
-    assert.equal(predictMarkerOffset({runPages: 3, guardChunks: 4}), 0x2340,
+    assert.equal(distance, 0x670, "four guards put the buffer 0x670 below the array");
+    assert.equal(predictDistance({runPages: 2, guardChunks: 8}), 0x670,
                  "the closed form matches the replay");
-    assert.equal(buffer.index, 4, "the trigger takes the last chunk of the slab");
+    assert.equal(buffer.index, 3, "the trigger takes the fourth chunk of the second slab");
 
     releaseHeld(state.classHeap, held);
     releaseHeld(state.classHeap, [buffer]);
 
     assert.equal(slabsOf(state.classHeap, BUFFER_CLASS).length, 0,
-                 "the emptied slab returns its page");
+                 "the emptied slabs return their pages");
 }
 
 /*
- * The two measured distances alone prove the array sat at chunk 0: with the buffer on
- * chunk 4 of a one-page slab, d = N*0x1000 + k*0x600 - 0xCC0 has exactly one solution
- * for k in 0..7 and N in 1..8, and it is k = 0.
+ * The measured distance alone proves the array sat at chunk 0: with the trigger on chunk 3
+ * of the second class-42 slab, d = N*0x1000 + k*0x600 - 0x1990 has exactly one solution for
+ * k in 0..7 and N in 1..8, and it is N = 2, k = 0.
  */
-for (const measured of [0x2340, 0x1340]) {
+{
     const solutions = [];
 
     for (let arrayChunk = 0; arrayChunk < 8; arrayChunk++) {
         for (let runPages = 1; runPages <= 8; runPages++) {
             const distance = runPages * PAGE_BYTES + arrayChunk * SIZE_CLASSES[51].stride -
-                4 * SIZE_CLASSES[42].stride;
+                PAGE_BYTES - 3 * SIZE_CLASSES[42].stride;
 
-            if (distance === measured) {
+            if (distance === 0x670) {
                 solutions.push({arrayChunk: arrayChunk, runPages: runPages});
             }
         }
     }
 
-    assert.deepEqual(solutions, [{arrayChunk: 0, runPages: measured === 0x2340 ? 3 : 2}],
-                     "the measured distance has one solution at chunk 0: " +
-                     measured.toString(16));
+    assert.deepEqual(solutions, [{arrayChunk: 0, runPages: 2}],
+                     "the measured distance has one solution at chunk 0");
 }
 
-/* ----- The 0x1340 excursion: another slab takes one page of the run ----- */
+/* ----- A run one page longer moves the same dose one page up ----- */
 
 {
-    const state = calibratedState();
+    const state = calibratedState({runPages: 3});
     const stray = allocatePages(state.pageHeap, 1);
     const runBase = state.array.slab.base - 3 * PAGE_BYTES;
 
@@ -202,12 +214,16 @@ for (const measured of [0x2340, 0x1340]) {
 
     holdGuard(state.classHeap);
     holdGuard(state.classHeap);
+    holdGuard(state.classHeap);
+    holdGuard(state.classHeap);
 
     const buffer = triggerBuffer(state.classHeap);
     const distance = state.array.address - buffer.address;
 
-    assert.equal(distance, 0x1340, "one page less in the run is one page less in the aim");
-    assert.equal(predictMarkerOffset({runPages: 2, guardChunks: 4}), 0x1340,
+    assert.equal(distance, 0x670, "the production dose on the two-page run lands at 0x670");
+    assert.equal(predictDistance({runPages: 3, guardChunks: 8}), 0x1670,
+                 "one page more in the run is one page more in the distance");
+    assert.equal(predictDistance({runPages: 2, guardChunks: 8}), 0x670,
                  "the closed form follows the run");
 }
 
@@ -215,7 +231,7 @@ for (const measured of [0x2340, 0x1340]) {
 
 for (const runPages of [1, 2, 3, 4, 5, 6]) {
     for (const guardCount of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
-        const predicted = predictMarkerOffset({runPages: runPages, guardChunks: guardCount * 2});
+        const predicted = predictDistance({runPages: runPages, guardChunks: guardCount * 2});
 
         if (predicted <= 0) {
             continue;
@@ -239,14 +255,16 @@ for (const runPages of [1, 2, 3, 4, 5, 6]) {
 for (const base of [0x10000000, 0x2a800000, 0x7fff0000]) {
     const pageHeap = createPageHeap({base: base, pages: REGION_PAGES});
     const classHeap = createClassHeap(pageHeap);
-    const scenario = calibratedStateOn(pageHeap, classHeap);
+    const scenario = calibratedStateOn(pageHeap, classHeap, {runPages: 2});
 
+    holdGuard(classHeap);
+    holdGuard(classHeap);
     holdGuard(classHeap);
     holdGuard(classHeap);
 
     const buffer = triggerBuffer(classHeap);
 
-    assert.equal(scenario.array.address - buffer.address, 0x2340,
+    assert.equal(scenario.array.address - buffer.address, 0x670,
                  "the distance does not depend on the region base " + base.toString(16));
 }
 
@@ -286,47 +304,24 @@ for (const base of [0x10000000, 0x2a800000, 0x7fff0000]) {
 
     assert.equal(buffer.slab.base, elsewhere.base,
                  "the allocator prefers the one-page run, not the two-page one below the array");
-    assert.notEqual(array.address - buffer.address, 0x1340,
+    assert.notEqual(array.address - buffer.address, predictDistance({runPages: 2, guardChunks: 4}),
                     "the distance then no longer follows the run below the array");
 }
 
-/* ----- The candidate list the payload would ship ----- */
+/* ----- The shipped shot ships one aim only ----- */
 
-/*
- * The payload cannot see the run length, so it ships a list of (guards, aim) pairs and
- * tries them in order. Each pair must hit exactly one run length, and no pair may claim
- * a run it cannot reach: a false hit would put the header inside the array, which is the
- * one miss the design has to avoid.
- */
-const CANDIDATES = [
-    {guardCount: 7, aim: 0x340},
-    {guardCount: 4, aim: 0x670},
-    {guardCount: 9, aim: 0x670},
-    {guardCount: 2, aim: 0x340},
-    {guardCount: 12, aim: 0x340},
-    {guardCount: 14, aim: 0x670}
-];
+{
+    const config = createFspIdentityConfig();
 
-for (const runPages of [1, 2, 3, 4, 5, 6]) {
-    const hits = CANDIDATES.filter(candidate =>
-        predictMarkerOffset({runPages: runPages, guardChunks: candidate.guardCount * 2}) === candidate.aim);
-
-    assert.equal(hits.length, 1, "run " + runPages + " has exactly one candidate");
+    assert.deepEqual(config.GUARD_ROLES, [7, 8, 10, 11], "four rename slots hold the dose");
+    assert.deepEqual(config.FRAGMENT_ROLES, [2], "one path slot carries the second piece");
+    assert.equal(config.CLASS_PAGE_BURST_PAGES, 1, "one class-2 page held per attempt");
+    assert.equal(config.ALIAS_READBACK_SLOTS, 2, "two primed readback slots");
+    assert.equal(predictDistance({runPages: 2, guardChunks: config.GUARD_ROLES.length * 2}),
+                 config.MARKER_OFFSET, "the shipped aim is the dose's own distance");
+    assert.equal(predictDistance({runPages: 3, guardChunks: config.GUARD_ROLES.length * 2}),
+                 0x1670, "and a longer run is a short miss, not a crossing");
 }
-
-/* The calibrated run 3 is the first candidate, so the most likely boot pays one rung. */
-assert.equal(predictMarkerOffset({runPages: 3, guardChunks: CANDIDATES[0].guardCount * 2}),
-             CANDIDATES[0].aim, "the first candidate targets the calibrated run");
-
-/* Every candidate stays inside the short-shot budget. */
-for (const candidate of CANDIDATES) {
-    assert.ok(candidate.aim + 18 <= 0x682, "candidate " + candidate.guardCount +
-        " writes at most 0x682 bytes");
-}
-
-/* The production fallback stays last and keeps today's behaviour. */
-assert.equal(predictMarkerOffset({runPages: 3, guardChunks: 4}), 0x2340,
-             "the two-guard production rung is the fallback");
 
 /* ----- Write extent: what a wave touches, hit or miss ----- */
 
@@ -338,10 +333,8 @@ function freePageTotal(heap) {
     return freeRuns(heap).reduce((total, run) => total + run.pages, 0);
 }
 
-assert.equal(writeExtent(0x2340), 0x2352, "the production aim writes 0x2352 bytes");
-assert.equal(writeExtent(0x340), 0x352, "the short aim writes 0x352 bytes");
-assert.ok(writeExtent(0x340) * 10 < writeExtent(0x2340),
-          "the short aim writes less than a tenth of the production aim");
+assert.equal(writeExtent(0x670), 0x682, "the production aim writes 0x682 bytes");
+assert.ok(writeExtent(0x670) < PAGE_BYTES, "and stays inside one page of the two-page run");
 
 /* ----- Slab mechanics: cursor order, move-to-front, page lifetime ----- */
 

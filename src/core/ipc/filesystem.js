@@ -300,7 +300,7 @@ function ipcDeleteFileChecked(handle, path) {
 }
 
 // DeleteDirectoryRecursively (cmd 4).
-function ipcDeleteDirectoryRecursivelyChecked(handle, path) {
+function ipcDeleteDirectoryRecursivelyChecked(handle, path, mark) {
     var pathBuf = allocPage(0x1000);
     var pkt = allocPage(0x2000);
     writeStr(pathBuf, path);
@@ -308,13 +308,32 @@ function ipcDeleteDirectoryRecursivelyChecked(handle, path) {
     writeXDesc(pkt, 8, pathBuf, path.length + 1);
     write32(pkt + 0x10n, 0x49434653n);
     write32(pkt + 0x18n, 4n);
+
+    if (typeof mark === "function") {
+        mark("CLEANUP: delete send start handle=" + hex32(handle) + " path=" + path);
+    }
+
     var transport = Number(sendIPC(handle, pkt)) >>> 0;
+
+    if (typeof mark === "function") {
+        mark("CLEANUP: delete send done transport=" + hex32(transport));
+    }
 
     if (transport !== 0) {
         return {transport: transport, result: null};
     }
 
-    return {transport: transport, result: cmifReply(pkt).result};
+    if (typeof mark === "function") {
+        mark("CLEANUP: delete reply start");
+    }
+
+    var result = cmifReply(pkt).result;
+
+    if (typeof mark === "function") {
+        mark("CLEANUP: delete reply done result=" + hex32(result));
+    }
+
+    return {transport: transport, result: result};
 }
 
 function ipcDeleteDirectoryRecursively(handle, path) {

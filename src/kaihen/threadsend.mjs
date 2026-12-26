@@ -41,7 +41,7 @@ export async function threadSendProbe(context, title) {
     }]);
     const worker = runtime.launchRawWorker(BigInt(frame.frame), scheduling);
     check(worker.rc === 0 && worker.handle,
-        "raw worker create failed: " + hex(worker.rc));
+          "raw worker create failed: " + hex(worker.rc));
     track(context, worker.handle, "ts-worker");
     const waitRc = runtime.waitRawThread(worker.handle, 5000000000n);
     const result = runtime.readFrameResult(frame.frame, 0);
@@ -52,14 +52,18 @@ export async function threadSendProbe(context, title) {
     if (BigInt(result) !== runtime.FRAME_SENTINEL) {
         const transport = Number(BigInt(result) & 0xffffffffn) >>> 0;
         await khLog("TS2 THREAD-SEND transport=" + hex(transport));
+
         if (transport === 0) {
             let dump = "";
-            for (let i = 0; i < 12; i++)
-                dump += (dump ? " " : "") + hex(Number(runtime.read32(
-                    slots.pkt + BigInt(i * 4))));
+            for (let i = 0; i < 12; i++) {
+                dump += (dump ? " " : "") + hex(Number(runtime.read32(slots.pkt + BigInt(i * 4))));
+            }
             await khLog("TS3 ***THREAD-SEND LIVED*** reply words: " + dump);
         }
     }
-    try { runtime.closeHandle(worker.handle); } catch (error) { /* exited */ }
+
+    try {
+        runtime.closeHandle(worker.handle);
+    } catch { /* exited */ }
     return {ok: true};
 }

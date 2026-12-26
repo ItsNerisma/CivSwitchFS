@@ -81,11 +81,18 @@ export async function dumpChainState(context) {
         for (let i = 0; i + 0x30 <= 0x4000; i += 0x30) {
             const owner = readU64LE(tableBytes, i + 0x18);
             const object = readU64LE(tableBytes, i + 0x20);
-            if (owner === 0n || object === 0n) continue;
+
+            if (owner === 0n || object === 0n) {
+                continue;
+            }
+
             live++;
             liveIds.push(i / 0x30 + 1);
+
             if (readU64LE(tableBytes, i + 0x28) ===
-                    BigInt(layout.rootVptr + 0x5880)) rootFamily++;
+                    BigInt(layout.rootVptr + 0x5880)) {
+                rootFamily++;
+            }
         }
         await khLog("SD4 table live=" + live + " rootFamily=" + rootFamily +
             " ids=" + liveIds.slice(0, 24).join(","));
@@ -106,7 +113,10 @@ export async function dumpChainState(context) {
         const states = {};
         const map = [];
         for (const node of nodes) {
-            if (node.aliased) aliased++;
+            if (node.aliased) {
+                aliased++;
+            }
+
             states[node.state] = (states[node.state] || 0) + 1;
             map.push((node.aliased ? "A" : "-") +
                 (node.state < 10 ? node.state : "x"));
@@ -114,15 +124,17 @@ export async function dumpChainState(context) {
         await khLog("SD6 ring nodes=" + nodes.length +
             " aliased=" + aliased +
             " states=" + Object.entries(states)
-                .map(([k, v]) => k + ":" + v).join(","));
-        for (let at = 0; at < map.length; at += 600)
+            .map(([k, v]) => k + ":" + v).join(","));
+        for (let at = 0; at < map.length; at += 600) {
             await khLog("SD6 map[" + at + "] " + map.slice(at, at + 600).join(""));
+        }
     });
 
     await section("handles", async () => {
         const census = {};
-        for (const item of context.handles || [])
+        for (const item of context.handles || []) {
             census[item.label] = (census[item.label] || 0) + 1;
+        }
         await khLog("SD7 handles " + Object.entries(census)
             .map(([k, v]) => k + ":" + v).join(","));
     });
@@ -133,7 +145,7 @@ export async function dumpChainState(context) {
         await khLog("SD8 pmKeys=" + Object.keys(pm).join("/") +
             " notifierObject=" + (notifier.object ? hex(notifier.object) : "-") +
             " eventHandle=" + (notifier.eventHandle ?
-                hex(notifier.eventHandle) : "-"));
+            hex(notifier.eventHandle) : "-"));
     });
 
     await khLog("SD done");
