@@ -300,6 +300,13 @@ function formatPinWaveWitness(result) {
      */
     text += " · w9=" + durations.join("/") + "µs";
 
+    /* The commit span is read from the W0 frame ticks already captured with the wave. */
+    const commitUs = result?.roleTimings?.commit?.durationUs;
+
+    if (Number.isFinite(commitUs)) {
+        text += " · w0=" + Math.round(commitUs) + "µs";
+    }
+
     /*
      * `shape` is a count of role spans, so its rejection names no culprit. The missing
      * roles do, and they are the difference between "the canary ran too fast" and "the

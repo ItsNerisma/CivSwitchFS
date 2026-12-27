@@ -290,14 +290,14 @@ export async function installAddressHeader(input) {
         }
 
         /*
-         * The copy path treats a non-zero Commit as fatal because the 7 MiB dirty write
+         * The copy path treats a non-zero Commit as fatal because the 3 MiB dirty write
          * stays outstanding. This path does not act on it yet, so name it when it happens:
          * one run says whether the guard is worth adding, and no silent non-zero is lost.
          */
         if (stepCommitUnconfirmed) {
             await log(stageName + " step " + (stepIdx + 1) + "/" + steps.length +
                 " saw a non-zero Commit result (" + stepCommits.map(hex32).join(",") +
-                "); the 7 MiB dirty write stays outstanding.");
+                "); the 3 MiB dirty write stays outstanding.");
         }
 
         if (!confirmed) {

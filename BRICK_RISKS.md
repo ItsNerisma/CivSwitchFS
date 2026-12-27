@@ -104,7 +104,7 @@ And the reboot itself damages nothing. Everything else in RAM is rebuildable mac
 
 ### What happens to `/hole` after a crash?
 
-A crash can skip the normal end-of-attempt cleanup and leave the saved `/hole` tree behind. Its `commit_data` file is 7 MiB; about 8 MiB is the save dirty-cache limit. A hard reboot clears the unsafe cache entry from RAM, but it does not remove saved files.
+A crash can skip the normal end-of-attempt cleanup and leave the saved `/hole` tree behind. Its `commit_data` file is 3 MiB; about 8 MiB is the save dirty-cache limit. A hard reboot clears the unsafe cache entry from RAM, but it does not remove saved files.
 
 After a crash or unknown state, hard-reboot before launching another attempt. If `/hole` remains, the first attempt finds it during setup and stops before running any waves. Its end-of-attempt cleanup deletes the tree through the reserved temporary save handle, commits the deletion, and verifies that `/hole` is gone. If cleanup and the other safety checks pass, the payload logs that it is safe to retry and starts the next attempt. Otherwise, it stops. A completed attempt with verified cleanup removes `/hole` itself; this path handles a crash that skipped cleanup.
 

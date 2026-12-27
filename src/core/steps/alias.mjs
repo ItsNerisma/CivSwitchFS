@@ -6,6 +6,7 @@ import {openReservationGroupCycle, openReservationSessionCycle} from "../helpers
 import {alignClassPageBursts, openClassPageBurst,
     releaseClassPageBurst, releaseClassPageBursts} from "../helpers/class-page.mjs";
 import {runVmCopyWave, stopVmCopyWaveExecutor} from "../helpers/wave-vm.mjs";
+import {PIN_W9_START_DELAY_NS, W9_START_DELAY_NS, setW9StartDelay} from "../helpers/wave.mjs";
 
 const {
     GADGET_MEMSET,
@@ -503,9 +504,17 @@ export async function installDirectPin({
         write32(pinPkt + 0x18n, 200n);
 
         const pinRoles = config.PIN_WORKER_ROLES;
-        const wave = executeWave(waveData.frames, rawScheduling,
-                                 workerResources, gates, sendIndices,
-                                 pinRoles);
+        setW9StartDelay(waveData, PIN_W9_START_DELAY_NS);
+
+        let wave;
+
+        try {
+            wave = executeWave(waveData.frames, rawScheduling,
+                               workerResources, gates, sendIndices,
+                               pinRoles);
+        } finally {
+            setW9StartDelay(waveData, W9_START_DELAY_NS);
+        }
 
         if (wave.started === pinRoles.length) {
             wavesStarted++;
@@ -1093,7 +1102,7 @@ export async function installCacheAlias({
                     trackRange(stepMarginRange, wResult.marginUsRaw);
 
                     /*
-                     * A Commit that did not return 0 leaves the 7 MiB dirty write
+                     * A Commit that did not return 0 leaves the 3 MiB dirty write
                      * outstanding. Rewriting the file for another attempt would push
                      * the save past its dirty cap and can poison the FS session until
                      * reboot, so this ends the whole alias instead of retrying.

@@ -175,7 +175,14 @@ export function createFspIdentityConfig() {
 
     var SLOT_SIZE = 0x800;
     var WAVE_READ_SIZE = 0x10000;    // 64 KiB IStorage::Read per wave
-    var DIRTY_FILE_SIZE = 0x300000;  // 3 MiB dirty write (measured: 6/6 hits; 1 MiB shrinks the pin window)
+    /*
+     * The 3 MiB dirty write keeps the W0 commit in flight while the canary's 0x5A0 path
+     * lookup brackets the pin open (measured: 6/6 hits; 1 MiB shrinks the pin window).
+     * A 4 or 7 MiB write did not remove the failures: how long the commit delays the canary
+     * depends on the save backend, and a fast boot still lets the canary reply before the
+     * pin ends. Larger writes only slow every wave, so the attempt keeps the 3 MiB baseline.
+     */
+    var DIRTY_FILE_SIZE = 0x300000;  // 3 MiB dirty write (1 MiB measured too small)
     /*
      * The regime gate (PLACE-47): read the buffer-manager level (counter 3) before the attempts;
      * above the target, bounded dirty-write cycles pull it into the band. The band is the
@@ -202,7 +209,7 @@ export function createFspIdentityConfig() {
     var REGIME_DRAIN_MAX_CYCLES = 8;
     /*
      * Dirty file size per cycle: the gate cycles were measured at the 7 MiB scale, so they keep
-     * it while the attempt's dirty write runs at 3 MiB, with 1 MiB of headroom under the BC save
+     * it while the attempt's dirty write runs at 3 MiB, with 5 MiB of headroom under the BC save
      * cap and a commit of its own before the next cycle.
      */
     var REGIME_DRAIN_FILE_BYTES = 0x700000;
@@ -275,7 +282,7 @@ export function createFspIdentityConfig() {
      * How many consecutive pin waves may leave the heap counters byte-identical before the pin
      * phase gives up. Two means three waves run: one that sets the reading plus two repeats.
      *
-     * A retry is not free: each pin wave writes 7 MiB to the BC save and puts eleven threads in
+     * A retry is not free: each pin wave writes 3 MiB to the BC save and puts eleven threads in
      * flight. One repeat stays allowed because the counters do not see the window, which is a
      * timing measurement, so an identical vector does not prove an identical outcome.
      */
@@ -352,7 +359,7 @@ export function createFspIdentityConfig() {
      */
     var EXPECTED_COPY_TRIGGER = 0x2eec02;
     /*
-     * Normal alias waves rewrite save:/hole/commit_data (7 MiB) and overlap Commit, which is
+     * Normal alias waves rewrite save:/hole/commit_data (3 MiB) and overlap Commit, which is
      * why the snapshot gets extra re-reads after the release.
      */
     var MONITORING_ROUNDS = 4;

@@ -52,13 +52,11 @@ const SDK_CORE_COUNT_MAX = 128;
 // the 8 MiB arena, then the 14 MiB arena. The live SDK page sits 0x9EE000 above
 // the pool base and 0x12000 below the 8 MiB base. The 8 MiB descriptor reads
 // zero in this process, so this geometry is derived from the verified page and
-// capture window, not read from a global.
+// capture window, not read from a global. Both offsets are relative to the
+// verified SDK page; the pool base is not guaranteed to be 2 MiB aligned, so
+// the capture window can start on any page phase.
 const SDK_HEAP_BELOW_SDK = 0x9EE000;
 const SDK_HEAP_ABOVE_SDK = 0x12000;
-const SDK_HEAP_ALIGNMENT = 0x200000;
-const CAPTURE_FLOOR_BELOW_START = 0xEE000;
-const POOL_BASE_BELOW_CAPTURE_FLOOR = 0x400000;
-const SDK_ABOVE_CAPTURE_FLOOR = 0x5EE000;
 
 // The rest of the map, all of it relative to anchors that were just checked.
 const HOLDER_FROM_ROOT_VPTR = 0x7d78;
@@ -150,28 +148,32 @@ export async function deriveLayout(context) {
     layout.sdkPageVerified = true;
 
     // The capture window and the SDK page both sit inside the 10 MiB SDK heap.
-    // Those two live regions are the evidence for the heap bounds; the 8 MiB
-    // descriptor is not usable here, so a mismatch in this arithmetic refuses
-    // before the ring walk rather than widening the read bound silently.
-    const captureFloor = layout.captureStart - CAPTURE_FLOOR_BELOW_START;
-    const poolBase = layout.sdk - SDK_HEAP_BELOW_SDK;
-    const sdkHeapEnd = layout.sdk + SDK_HEAP_ABOVE_SDK;
-    check(captureFloor % SDK_HEAP_ALIGNMENT === 0 &&
-        poolBase % SDK_HEAP_ALIGNMENT === 0 &&
-        captureFloor - poolBase === POOL_BASE_BELOW_CAPTURE_FLOOR &&
-        layout.sdk - captureFloor === SDK_ABOVE_CAPTURE_FLOOR &&
-        sdkHeapEnd - layout.sdk === SDK_HEAP_ABOVE_SDK &&
-        poolBase >= WINDOW_START && sdkHeapEnd <= WINDOW_END &&
-        layout.sdkPageStart >= poolBase && layout.sdkPageEnd <= sdkHeapEnd &&
-        layout.captureStart >= poolBase && layout.captureEnd <= sdkHeapEnd,
-          "the FS SDK heap geometry does not contain the verified SDK page and capture window");
-    layout.sdkHeapStart = poolBase;
-    layout.sdkHeapEnd = sdkHeapEnd;
+    // Its bounds are relative to the verified SDK page; the pool base is not
+    // guaranteed to be 2 MiB aligned, so do not require a fixed captureStart
+    // phase. Keep the absolute window and containment checks before the ring
+    // walk.
+    const heap = deriveSdkHeapBounds(layout);
+    layout.sdkHeapStart = heap.start;
+    layout.sdkHeapEnd = heap.end;
     layout.sdkHeapVerified = true;
     layout.captureWindowVerified = true;
 
     context.layout = layout;
     return layout;
+}
+
+// Derive the 10 MiB SDK heap from the verified SDK page and check that the
+// live page and capture window stay inside it. The pool base phase is free.
+export function deriveSdkHeapBounds(layout) {
+    const start = layout.sdk - SDK_HEAP_BELOW_SDK;
+    const end = layout.sdk + SDK_HEAP_ABOVE_SDK;
+
+    check(start >= WINDOW_START && end <= WINDOW_END &&
+        layout.sdkPageStart >= start && layout.sdkPageEnd <= end &&
+        layout.captureStart >= start && layout.captureEnd <= end,
+          "the FS SDK heap geometry does not contain the verified SDK page and capture window");
+
+    return {start, end};
 }
 
 // ----- Loader root -----

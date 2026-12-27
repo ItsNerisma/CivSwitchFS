@@ -18,6 +18,7 @@ const {
     cmifReply,
     collectSpans,
     extractRoleTimings,
+    frameArgSlot,
     prepPacket,
     qualifyOverlap,
     read32,
@@ -47,6 +48,25 @@ const MARKER_HEAD = [0x2F, 0x2E, 0x2E, 0x5C];
 const HELD_ROLES = [6, 7, 8, 10, 11];
 const GUARD_DELAYS = {7: 100000, 8: 150000, 10: 200000, 11: 250000};
 const START_DELAYS = {0: 0, 1: 300000, 2: 350000, 6: 1000000, 9: 1700000};
+/*
+ * The pin mini-wave runs W9 100 µs after W6 instead of the full-wave 700 µs stagger.
+ * W6 remains at +1 ms; the pin-window gate still requires canaryStart < pinStart, while
+ * the extra 600 µs of slack absorbs fast-save boots where the canary barely outlasts
+ * the pin. The copy plans keep the full-wave delay, so only the pin frame is patched.
+ */
+export const PIN_W9_START_DELAY_NS = 1100000;
+export const W9_START_DELAY_NS = START_DELAYS[9];
+
+/** Patch the SLEEP argument of W9's first step in one raw wave frame. */
+export function setW9StartDelay(waveData, delayNs) {
+    const frame = waveData?.frames?.[9];
+
+    if (!frame) {
+        throw new Error("the W9 raw frame is missing");
+    }
+
+    write64(frameArgSlot(frame.frame, frame.count, 1, 0), BigInt(delayNs));
+}
 
 /** The launched role slots of every wave, in priority order. */
 export function rolesForWave(config) {

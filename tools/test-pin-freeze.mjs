@@ -89,6 +89,10 @@ assert.equal(formatWaveOutcome(pinWave),
              " · w9=18403/655/641µs · span-missing=commit,canary · margin=-4210µs",
              "a rejected pin wave must carry its window, its round trips and the missing spans");
 
+assert.ok(formatWaveOutcome({...pinWave, roleTimings: {commit: {durationUs: 4321.4}}})
+    .includes(" · w0=4321µs"),
+          "a pin wave prints the W0 commit duration from its existing frame ticks");
+
 /* A copy wave creates no pin, so its line keeps the shape it had. */
 assert.equal(formatWaveOutcome({preReleaseUsed: 0x4690, changedPaths: [], canaryType: 1,
     canaryResult: 0, triggerCanonical: 0x2eec02, pinDiagnostics: {created: false}}),
