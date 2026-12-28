@@ -47,14 +47,20 @@ export const COPY_PIECE_COUNT = 2;
 const MARKER_HEAD = [0x2F, 0x2E, 0x2E, 0x5C];
 const HELD_ROLES = [6, 7, 8, 10, 11];
 const GUARD_DELAYS = {7: 100000, 8: 150000, 10: 200000, 11: 250000};
-const START_DELAYS = {0: 0, 1: 300000, 2: 350000, 6: 1000000, 9: 1700000};
 /*
- * The pin mini-wave runs W9 100 µs after W6 instead of the full-wave 700 µs stagger.
- * W6 remains at +1 ms; the pin-window gate still requires canaryStart < pinStart, while
- * the extra 600 µs of slack absorbs fast-save boots where the canary barely outlasts
- * the pin. The copy plans keep the full-wave delay, so only the pin frame is patched.
+ * The copy wave starts W6 and W9 700 µs earlier than the original calibration (W6 at 300 µs,
+ * W9 at 1 ms) while keeping their 700 µs stagger so the pre-release probe still sees the
+ * canary's 0x600 chunk. The guards are gated on W9's release, so they start 700 µs earlier
+ * against the unchanged bottleneck read (W1 at +300 µs): the copy margin gains 700 µs.
+ *
+ * The pin mini-wave runs W9 100 µs after W6 instead of the full-wave stagger. W6 is already
+ * at 300 µs, so W9 starts at 400 µs: canaryEnd stays anchored to the commit's end while
+ * pinEnd moves 700 µs earlier, adding that much slack to the pin window. Only the pin frame
+ * carries the short stagger; the copy plans keep the full-wave stagger.
  */
-export const PIN_W9_START_DELAY_NS = 1100000;
+const START_DELAYS = {0: 0, 1: 300000, 2: 350000, 6: 300000, 9: 1000000};
+
+export const PIN_W9_START_DELAY_NS = 400000;
 export const W9_START_DELAY_NS = START_DELAYS[9];
 
 /** Patch the SLEEP argument of W9's first step in one raw wave frame. */

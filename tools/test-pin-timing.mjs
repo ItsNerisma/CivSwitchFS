@@ -37,8 +37,8 @@ const waveData = {frames: Array.from({length: 13}, (_, index) => ({
 }))};
 const frame = waveData.frames[9].frame;
 
-assert.equal(PIN_W9_START_DELAY_NS, 1100000, "the pin wave starts W9 100 µs after W6");
-assert.equal(W9_START_DELAY_NS, 1700000, "the full-wave W9 delay stays at 1.7 ms");
+assert.equal(PIN_W9_START_DELAY_NS, 400000, "the pin wave starts W9 100 µs after W6 at 300 µs");
+assert.equal(W9_START_DELAY_NS, 1000000, "the full-wave W9 delay stays at 1 ms");
 assert.equal(PIN_W9_START_DELAY_NS < W9_START_DELAY_NS, true,
              "the pin-specific delay must be earlier than the full-wave delay");
 

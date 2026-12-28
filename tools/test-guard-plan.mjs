@@ -114,6 +114,17 @@ assert.equal(plans[3], undefined, "role slot 3 stays empty");
 assert.equal(plans[4], undefined, "role slot 4 stays empty");
 assert.equal(plans[5], undefined, "role slot 5 stays empty");
 
+function startDelayOf(plan) {
+    const waitAt = plan.findIndex(step => step.fn === WAIT_TAG &&
+        step.args[0] === gates.masterGate);
+
+    return waitAt >= 0 && plan[waitAt + 1]?.fn === SLEEP_TAG
+        ? Number(plan[waitAt + 1].args[0]) : null;
+}
+
+assert.equal(startDelayOf(plans[6]), 300000, "the copy wave starts W6 at 300 µs");
+assert.equal(startDelayOf(plans[9]), 1000000, "the copy wave starts W9 at 1 ms");
+
 const lastGuard = config.GUARD_ROLES[config.GUARD_ROLES.length - 1];
 
 for (let k = 0; k < config.GUARD_ROLES.length; k++) {

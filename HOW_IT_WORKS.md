@@ -199,7 +199,7 @@ The pin is an `OpenContentStorage` (cmd 200) whose handle is kept open across al
   the run below the array exists          the aim has nothing to land in
 ```
 
-The pin wave is the only wave still run by raw ROP workers. It launches three roles (commit, canary, release) and skips the trigger, guards and fragment. W9 sends the pin request on the root session, clears the counter floor and reads the counters, frees the reservation group, then W6's canary span brackets the pin span. W0's 3 MiB commit is what keeps the canary's `0x5A0` path buffer alive while W9 opens the pin; a shorter dirty write shrinks that span and lets a fast save filesystem return the canary before the pin ends, failing `pin-window`. The exact delay depends on the save backend, so a larger write does not make the window deterministic. In the pin mini-wave W9 starts 100 µs after W6 (1.1 ms instead of the full wave's 1.7 ms, `PIN_W9_START_DELAY_NS`); the copy waves keep the full-wave stagger. The wave qualifies the pin when the reply carries exactly one handle, the pin span sits inside the canary span, the cost matches 6,960 bytes, and the heap counters return within 192 bytes (`HEAP_JITTER_BYTES`). A qualified pin handle is saved for every later wave; the pin phase allows up to five waves (`MAX_PIN_WAVES`) and stops when the same counter vector repeats `PIN_FROZEN_WAVE_REPEATS` times in a row. Later copy waves reuse the handle: their W9 pin probe becomes a plain counter read.
+The pin wave is the only wave still run by raw ROP workers. It launches three roles (commit, canary, release) and skips the trigger, guards and fragment. W9 sends the pin request on the root session, clears the counter floor and reads the counters, frees the reservation group, then W6's canary span brackets the pin span. W0's 3 MiB commit is what keeps the canary's `0x5A0` path buffer alive while W9 opens the pin; a shorter dirty write shrinks that span and lets a fast save filesystem return the canary before the pin ends, failing `pin-window`. The exact delay depends on the save backend, so a larger write does not make the window deterministic. Both waves start W6 at 300 µs: the pin mini-wave starts W9 100 µs after W6 (400 µs, `PIN_W9_START_DELAY_NS`) while the copy waves keep the 700 µs full-wave stagger (W9 at 1 ms). Moving both 700 µs earlier leaves the canary end anchored to the commit's end and moves the pin end earlier by the shift, widening the pin window, while the copy guards start 700 µs earlier against the unchanged bottleneck read and widen the copy margin. The wave qualifies the pin when the reply carries exactly one handle, the pin span sits inside the canary span, the cost matches 6,960 bytes, and the heap counters return within 192 bytes (`HEAP_JITTER_BYTES`). A qualified pin handle is saved for every later wave; the pin phase allows up to five waves (`MAX_PIN_WAVES`) and stops when the same counter vector repeats `PIN_FROZEN_WAVE_REPEATS` times in a row. Later copy waves reuse the handle: their W9 pin probe becomes a plain counter read.
 
 ---
 
@@ -304,14 +304,14 @@ A wave is one run of the arrangement: fresh group, fresh race, fresh evidence. T
   │  ┌─────────────────────────────────────────────────────────┐   │
   │  │  W1: bottleneck (IStorage::Read 64 KiB)   at +300 µs    │   │
   │  │  W2: path piece (cmd 1002)                at +350 µs    │   │
-  │  │  W6: canary (GetEntryType, 1440-char path) at +1000 µs  │   │
+  │  │  W6: canary (GetEntryType, 1440-char path) at +300 µs   │   │
   │  │                                                         │   │
   │  │  Dispatched first. The reassembly buffer for the full   │   │
   │  │  path is allocated HERE, before the run exists.         │   │
   │  └────────────────────────┬────────────────────────────────┘   │
   │                           ▼                                    │
   │  ┌─────────────────────────────────────────────────────────┐   │
-  │  │  W9: pin probe, counter reads, release  at +1700 µs     │   │
+  │  │  W9: pin probe, counter reads, release  at +1000 µs     │   │
   │  │  CloseObject on the 59-reservation group.               │   │
   │  │  Creates the free run below the array.                  │   │
   │  └────────────────────────┬────────────────────────────────┘   │
