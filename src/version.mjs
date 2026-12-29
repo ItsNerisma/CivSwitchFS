@@ -2,6 +2,8 @@
 //
 // Bump it when the chain changes enough that a console log or a release
 // name has to tell two builds apart. The SD contract is read directly from
-// the official kaiHEN layout (SD_MANIFEST in kaihen/state.mjs); no release
+// the official kaiHEN layout (SD_MANIFEST in kaihen/sd-layout.mjs); no release
 // descriptor carries or checks this version.
-export const PAYLOAD_VERSION = 7;
+//
+// v8: kaiHEN 1.0.0 layout and the legacy /kaihen/bin/bootstrap.bin fallback.
+export const PAYLOAD_VERSION = 8;

@@ -26,7 +26,7 @@ Beware that fs vuln can be risky to utilize and may corrupt things like your sav
 - Nintendo Switch 2, firmware **23.0.1** (only exFAT fw tested, FAT32 should work too). Do not use on lower firmware!
 - **Civilization VII 1.0.0**, physical cartridge
 - CivSwitch Remote JS Loader already running (follow [CivSwitch instructions](https://github.com/Gezine/CivSwitch))
-- kaiHEN 20261201 (later versions may not work)
+- kaiHEN 1.0.0 layout (20261201 and 20261201.1 were tested on console)
 
 ### Requirements
 
@@ -50,14 +50,17 @@ npm install
    approach](https://github.com/SeanHeuc/CivSwitch/tree/main/esp32-ldn-civ7)
    is highly recommended.
 1. Download a kaiHEN release for SD card use: the latest official
-   (`kaiHEN-20261201.1.zip` from
+   (`kaihen_1_0_0.zip` from
    [ouncebrew/kaihen releases](https://github.com/ouncebrew/kaihen/releases/),
    or our CivSwitchFS-kaiHEN release if you use the split persistent install,
-   which adds `payload.js`). Copy the contents of its `sdcard/` folder to the
-   root of your microSD card. For `20261201.1`, also copy `bootstrap.bin` from
-   the zip root to `/kaihen/bootstrap.bin` by hand; newer releases already
-   include it at `sdcard/kaihen/bootstrap.bin`. Insert the card **before** you
-   start.
+   which adds `payload.js`). Copy the contents of the release zip's `sdcard/`
+   folder to the root of your microSD card. `sdcard/` is the folder inside the
+   zip that holds the SD tree; it is not a folder on the card itself. Releases
+   through 1.0.0 ship `bootstrap.bin` at the zip root only: copy it to
+   `/kaihen/bootstrap.bin` by hand. If a release's `sdcard/` folder already
+   contains `kaihen/bootstrap.bin`, copying it to the card root puts the file
+   at `/kaihen/bootstrap.bin` directly. The loader also accepts the older
+   `/kaihen/bin/bootstrap.bin` location. Insert the card **before** you start.
 2. Set up a network connection that won't get you Nintendo server access.
    Be very careful with this. If you don't know how to do this right,
    DO NOT USE THIS YET. It's not worth the risk of getting the blacklist
@@ -80,13 +83,13 @@ npm install
    as usual. The next R-held launch opens hbmenu. If it doesn't work, restart your system and run Civ7 to try again.
 8. HEN lasts until the console restarts. To use homebrew again after a restart, go into Civ7 and hit load again.
 
-**Note for the current official release (`20261201.1`):** upstream placed
-`bootstrap.bin` under `sdcard/kaihen/` only after that release. Its zip still
-has `bootstrap.bin` at the zip root, so copying `sdcard/` alone leaves
-`/kaihen/bootstrap.bin` missing. Copy that root `bootstrap.bin` to
-`/kaihen/bootstrap.bin` by hand. Builds from upstream `main` and the next
-official release already ship `sdcard/kaihen/bootstrap.bin`, so copying
-`sdcard/` needs no extra step there.
+**Note on `bootstrap.bin`:** the `1.0.0` zip has `bootstrap.bin` at its root
+only, so copying `sdcard/` alone leaves `/kaihen/bootstrap.bin` missing on the
+card. Copy the zip-root `bootstrap.bin` to `/kaihen/bootstrap.bin` by hand. A
+release tree that already contains `kaihen/bootstrap.bin` under `sdcard/`
+lands it at `/kaihen/bootstrap.bin` when `sdcard/` is copied to the card root.
+The loader still accepts the older `/kaihen/bin/bootstrap.bin` path on the
+card.
 
 **Tip:** You can go to Civ 7 settings -> Console to disable opening movies.
 
@@ -110,15 +113,16 @@ Leave it running before the game loads the save: a receiver started later only s
 
 The chain reads the official kaiHEN SD layout directly. After promotion it
 checks that the required files are on the card
-(`/kaihen/bootstrap.bin`, `/kaihen/bin/ro/main`, `/kaihen/bin/hen/main`,
-`/kaihen/bin/game/main`, `/kaihen/bin/attach/subsdk`); if one is missing it
-lists the missing paths and stops before launching. Optional files
-(`/hbmenu.nro`, `/kaihen/lib/*`, `/kaihen/system.json`,
-`/switch/ounceshell/ounceshell.nro`) only produce a warning. The old
+(`/kaihen/bootstrap.bin` or the older `/kaihen/bin/bootstrap.bin`,
+`/kaihen/bin/ro/main`, `/kaihen/bin/hen/main`, `/kaihen/bin/game/main`,
+`/kaihen/bin/attach/subsdk`); if one is missing it lists the missing paths and
+stops before launching. Optional files (`/hbmenu.nro`, `/kaihen/lib/*`,
+`/kaihen/system.json`, `/kaihen/bin/creport/rtld`, `/switch/ounceshell/ounceshell.nro`,
+`/switch/hpak.nro`) only produce a warning. The old
 `/kaihen/kaihen-civswitch.json` and `/kaihen/civswitchfs-skipcheck` files are
-no longer read. Builds with this tree run (`20261201` and `20261201.1`
-tested); older builds without `/kaihen/bin/attach/subsdk` stop with that path
-listed.
+no longer read. The layout matches kaiHEN 1.0.0 as well as 20261201 and
+20261201.1; older builds without `/kaihen/bin/attach/subsdk` stop with that
+path listed.
 
 Our releases add `/kaihen/payload.js` for the split persistent install
 (`--split`); the embedded install (`--chain`) and `tools/kaihen.mjs` do not
@@ -139,9 +143,9 @@ npm run check:sd -- "E:\"
 
 The command prints each path as required or optional with its size, exits 0
 when every required file is present, and exits 1 with the missing paths and a
-copy hint otherwise. It also points out a legacy `/kaihen/bin/bootstrap.bin`
-when `/kaihen/bootstrap.bin` is missing. Like the payload, it checks presence
-only, not sizes or release versions.
+copy hint otherwise. The older `/kaihen/bin/bootstrap.bin` path is accepted in
+place of `/kaihen/bootstrap.bin` and reported as legacy. Like the payload, it
+checks presence only, not sizes or release versions.
 
 ### Launch CivSwitchFS by itself (not for end users)
 
@@ -175,8 +179,8 @@ Then, the loader automatically shows `Awaiting payload at <ip>:9026` and you are
 boot. Once kaiHEN runs, holding R while opening a game starts hbmenu
 instead of the game. kaiHEN normally starts from SmileBASIC (a Switch
 game with a built-in BASIC interpreter); this chain starts it from
-Civilization VII. Targets the **20261201** and **20261201.1** official
-releases (and any build with the same SD tree) on firmware 23.0.1.
+Civilization VII. Targets the **1.0.0** release layout as well as
+**20261201** and **20261201.1** on firmware 23.0.1.
 
 On top of the usual setup you need:
 
@@ -189,7 +193,7 @@ Run the exploit first, wait for the success line, then the launcher:
 
 ```sh
 npm run send -- <console-ip>      # wait for "You just Civ Sevened"
-node tools/kaihen.mjs <console-ip> --dir /path/to/kaiHEN-20261201
+node tools/kaihen.mjs <console-ip> --dir /path/to/kaiHEN-1.0.0
 ```
 
 A successful run ends with (stage timings are printed on the `STAGES:` line):
@@ -243,10 +247,10 @@ the launcher) to leave the game open. For diagnostics, `__KH_PROOF_DUMP`,
 
 | Option | Effect |
 |---|---|
-| `--dir DIR` | official kaiHEN release folder (default `../kaiHEN-20261201` from the repo root). The official layout (root `bootstrap.bin` + `sdcard/`) and an SD-root layout are auto-detected |
+| `--dir DIR` | official kaiHEN release folder (default `../kaiHEN-1.0.0` from the repo root). The official layout (root `bootstrap.bin` + `sdcard/`) and an SD-root layout are auto-detected, including the older `kaihen/bin/bootstrap.bin` path. Plugins under `kaihen/plugins` are staged and checked |
 | `--status-only` | report SD state and exit |
 | `--force` | restage files even when their size already matches |
-| `--no-hbmenu`, `--no-programs` | skip staging those files |
+| `--no-hbmenu`, `--no-programs` | skip staging hbmenu, programs and hpak |
 | `--no-stage` | skip the SD probe and staging entirely (files must already be on the card) |
 | `--no-close` | leave Civilization VII open after a successful run (diagnostics; the chain normally closes it cleanly) |
 | `--probes`, `--dx` | also run the debug diagnostics (TS/SR/SB probes / DX experiments; default skip list is `dx,probes`). Their sends close the loader session copy the bootstrap needs. |
@@ -256,7 +260,8 @@ the launcher) to leave the game open. For diagnostics, `__KH_PROOF_DUMP`,
 
 - If the log says `required kaiHEN files missing on the SD card`, copy the
   listed paths from the release's `sdcard/` folder (and its root
-  `bootstrap.bin` to `/kaihen/bootstrap.bin`), then restart the game.
+  `bootstrap.bin` to `/kaihen/bootstrap.bin` or the older
+  `/kaihen/bin/bootstrap.bin`), then restart the game.
 - After a firmware update, delete `/main.npdm` from the SD card root so the
   chain captures the RO title's new signed policy instead of reusing the old
   donor file.

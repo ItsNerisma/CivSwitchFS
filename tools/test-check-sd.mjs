@@ -71,13 +71,34 @@ await withRoot(async root => {
     await writeFile(root, "/kaihen/bin/bootstrap.bin");
 
     const report = await checkSdTree(root);
-    assert.equal(report.ok, false);
+    assert.equal(report.ok, true);
     assert.equal(report.legacyBootstrap, true);
-    assert.deepEqual(report.missingRequired, ["/kaihen/bootstrap.bin"]);
+    assert.deepEqual(report.missingRequired, []);
+    const bootstrap = report.files.find(file => file.name === "bootstrap");
+    assert.equal(bootstrap.legacy, true);
+    assert.equal(bootstrap.resolvedPath, "/kaihen/bin/bootstrap.bin");
 
     const output = formatSdReport(report);
-    assert.equal(output.exitCode, 1);
-    assert.ok(output.lines.some(line => line.includes("Legacy bootstrap found")));
+    assert.equal(output.exitCode, 0);
+    assert.ok(output.lines.some(line =>
+        line.includes("Using legacy bootstrap at /kaihen/bin/bootstrap.bin")));
+});
+
+await withRoot(async root => {
+    for (const sdPath of requiredPaths) {
+        await writeFile(root, sdPath, sdPath === "/kaihen/bootstrap.bin" ? "canonical" : "x");
+    }
+    await writeFile(root, "/kaihen/bin/bootstrap.bin", "legacy-bytes");
+
+    const report = await checkSdTree(root);
+    assert.equal(report.ok, true);
+    assert.equal(report.legacyBootstrap, true);
+    const bootstrap = report.files.find(file => file.name === "bootstrap");
+    assert.equal(bootstrap.legacy, false);
+    assert.equal(bootstrap.resolvedPath, "/kaihen/bootstrap.bin");
+
+    const output = formatSdReport(report);
+    assert.ok(!output.lines.some(line => line.includes("Using legacy bootstrap")));
 });
 
 await withRoot(async root => {

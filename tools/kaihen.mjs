@@ -7,12 +7,13 @@
 //                         [--force] [--no-libs] [--no-system]
 //                         [--no-hbmenu] [--no-programs]
 //
-// DIR is the unpacked official kaiHEN release (default: kaiHEN-20261201
+// DIR is the unpacked official kaiHEN release (default: kaiHEN-1.0.0
 // next to this repository). The official layout is auto-detected:
 // an extracted zip (bootstrap.bin at the root, the SD tree under sdcard/)
 // or an SD-root layout (kaihen/bin/..., bootstrap.bin at
-// kaihen/bootstrap.bin). The main CivSwitchFS payload must have succeeded
-// on this boot.
+// kaihen/bootstrap.bin or the older kaihen/bin/bootstrap.bin). Plugin files
+// under kaihen/plugins are staged with the release tree. The main CivSwitchFS
+// payload must have succeeded on this boot.
 
 import fsp from "node:fs/promises";
 import net from "node:net";
@@ -23,8 +24,8 @@ import {confirmBrickRisk} from "./confirm-brick-risk.mjs";
 import {buildPayload, ROOT} from "./bundle.mjs";
 
 // ROOT is the repo root; the default ship sits NEXT TO the repo
-// (../kaiHEN-20261201), per the README.
-const DEFAULT_SHIP = path.join(ROOT, "..", "kaiHEN-20261201");
+// (../kaiHEN-1.0.0), per the README.
+const DEFAULT_SHIP = path.join(ROOT, "..", "kaiHEN-1.0.0");
 const TIMEOUT_MS = 900_000;
 
 const sdPath = {
@@ -33,6 +34,7 @@ const sdPath = {
     "hen": "/kaihen/bin/hen/main",
     "game": "/kaihen/bin/game/main",
     "attach": "/kaihen/bin/attach/subsdk",
+    "creport": "/kaihen/bin/creport/rtld",
     "system": "/kaihen/system.json",
     "lib-ounce": "/kaihen/lib/libounce.so.1",
     "lib-stdcpp": "/kaihen/lib/libstdc++.so.6",
@@ -43,7 +45,8 @@ const sdPath = {
     "lib-glesv2": "/kaihen/lib/libGLESv2.so.2",
     "lib-gl": "/kaihen/lib/libGL.so.1",
     "hbmenu": "/hbmenu.nro",
-    "programs": "/switch/ounceshell/ounceshell.nro"
+    "programs": "/switch/ounceshell/ounceshell.nro",
+    "hpak": "/switch/hpak.nro"
 };
 
 function usage(code) {
@@ -61,7 +64,7 @@ function usage(code) {
                    the sink cannot hold them all)
   --no-system      skip kaihen/system.json (the library list and hashes)
   --no-hbmenu      skip hbmenu.nro
-  --no-programs    skip programs/
+  --no-programs    skip programs/ and hpak.nro
   --no-stage       skip the SD status probe and staging entirely (files
                    must already be on the card)
   --no-close       leave Civilization VII open after a successful run
@@ -202,7 +205,9 @@ const REQUIRED_FILES = ["bootstrap", "ro", "hen", "game", "attach"];
 
 // The official release zip holds the SD tree under sdcard/ and its
 // bootstrap.bin at the root. An SD-root folder has no sdcard/ wrapper and
-// carries bootstrap.bin at kaihen/bootstrap.bin.
+// carries bootstrap.bin at kaihen/bootstrap.bin or the legacy
+// kaihen/bin/bootstrap.bin. The root bootstrap.bin is checked first, then
+// kaihen/bootstrap.bin, then the legacy path.
 async function sdTreeRoot(ship) {
     const sdcard = path.join(ship, "sdcard");
     const present = await fsp.access(sdcard).then(() => true, () => false);
@@ -214,7 +219,8 @@ async function resolveShipFile(ship, tree, name) {
     const candidates = [path.join(tree, sdPath[name].replace(/^\//, ""))];
 
     if (name === "bootstrap") {
-        candidates.push(path.join(ship, "bootstrap.bin"));
+        candidates.unshift(path.join(ship, "bootstrap.bin"));
+        candidates.push(path.join(tree, "kaihen/bin/bootstrap.bin"));
     }
 
     for (const source of candidates) {
@@ -227,12 +233,125 @@ async function resolveShipFile(ship, tree, name) {
     return null;
 }
 
+const NSO_HEADER_SIZE = 0x100;
+
+export async function isCompleteNso(source) {
+    let size;
+
+    try {
+        size = (await fsp.stat(source)).size;
+    } catch {
+        return false;
+    }
+
+    if (size < NSO_HEADER_SIZE) {
+        return false;
+    }
+
+    const header = Buffer.alloc(NSO_HEADER_SIZE);
+    const handle = await fsp.open(source, "r");
+
+    try {
+        await handle.read(header, 0, NSO_HEADER_SIZE, 0);
+    } finally {
+        await handle.close();
+    }
+
+    if (header.toString("latin1", 0, 4) !== "NSO0") {
+        return false;
+    }
+
+    for (let segment = 0; segment < 3; segment++) {
+        const offset = header.readUInt32LE(0x10 + segment * 0x10);
+        const storedSize = header.readUInt32LE(0x60 + segment * 4);
+
+        if (offset + storedSize > size) {
+            return false;
+        }
+    }
+    return true;
+}
+
+async function pluginShipFiles(tree) {
+    const root = path.join(tree, "kaihen", "plugins");
+    const files = [];
+
+    async function walk(directory, prefix) {
+        let entries;
+
+        try {
+            entries = await fsp.readdir(directory, {withFileTypes: true});
+        } catch {
+            return;
+        }
+
+        for (const entry of entries) {
+            if (entry.name.startsWith(".") || entry.name === "__MACOSX") {
+                continue;
+            }
+
+            const child = path.join(directory, entry.name);
+            const relative = prefix ? prefix + "/" + entry.name : entry.name;
+
+            if (entry.isDirectory()) {
+                await walk(child, relative);
+            } else if (entry.isFile()) {
+                files.push({source: child, relative});
+            }
+        }
+    }
+
+    await walk(root, "");
+    return files;
+}
+
+export async function checkShipPlugins(ship) {
+    const tree = await sdTreeRoot(ship);
+    const files = await pluginShipFiles(tree);
+    const plugins = new Map();
+    const add = (name, file) => {
+        if (!plugins.has(name)) {
+            plugins.set(name, undefined);
+        }
+
+        if (file) {
+            plugins.set(name, file);
+        }
+    };
+
+    for (const file of files) {
+        let match = /^([^/]+)\.nso$/.exec(file.relative);
+
+        if (match) {
+            add(match[1], file);
+            continue;
+        }
+
+        match = /^([^/]+)\/(.+)$/.exec(file.relative);
+
+        if (match) {
+            add(match[1], match[2] === match[1] + ".nso" ? file : undefined);
+        }
+    }
+
+    const warnings = [];
+
+    for (const [name, file] of plugins) {
+        if (!file) {
+            warnings.push("plugin " + name + " has no " + name + ".nso and will not start");
+        } else if (!await isCompleteNso(file.source)) {
+            warnings.push(file.source + " is not a complete NSO; plugin " + name + " will not start");
+        }
+    }
+    return {plugins: [...plugins.keys()], warnings};
+}
+
 export async function manifestFor(options) {
-    const names = ["bootstrap", "ro", "hen", "game", "attach",
+    const names = ["bootstrap", "ro", "hen", "game", "attach", "creport",
         ...(options.system ? ["system"] : []),
         ...(options.libs ? LIBRARY_FILES : []),
         ...(options.hbmenu ? ["hbmenu"] : []),
-        ...(options.programs ? ["programs"] : [])];
+        ...(options.programs ? ["programs", "hpak"] : [])];
     const tree = await sdTreeRoot(options.ship);
     const files = [];
     const skipped = [];
@@ -242,7 +361,9 @@ export async function manifestFor(options) {
         if (!source) {
             if (REQUIRED_FILES.includes(name)) {
                 const expected = sdPath[name] +
-                    (name === "bootstrap" ? " (or bootstrap.bin at the release root)" : "");
+                    (name === "bootstrap" ?
+                        " (or bootstrap.bin at the release root, or legacy /kaihen/bin/bootstrap.bin)" :
+                        "");
                 throw Error(`Missing ${name}: expected ${expected} under ${options.ship}`);
             }
 
@@ -253,6 +374,14 @@ export async function manifestFor(options) {
         const bytes = await fsp.readFile(source);
         files.push({name, path: sdPath[name],
             source, size: bytes.length,
+            sha256: crypto.createHash("sha256").update(bytes).digest("hex")});
+    }
+
+    for (const pluginFile of await pluginShipFiles(tree)) {
+        const bytes = await fsp.readFile(pluginFile.source);
+        files.push({name: "plugin:" + pluginFile.relative,
+            path: "/kaihen/plugins/" + pluginFile.relative,
+            source: pluginFile.source, size: bytes.length,
             sha256: crypto.createHash("sha256").update(bytes).digest("hex")});
     }
 
@@ -393,10 +522,20 @@ async function main() {
         return;
     }
 
-    // manifestFor resolves the release shape (20261201 sdcard/, the older
+    // manifestFor resolves the release shape (1.0.0 sdcard/, the older
     // flat one, or our SD-shaped layout) and throws if a chain-critical file
     // is missing.
     const files = await manifestFor(options);
+    const pluginCheck = await checkShipPlugins(options.ship);
+
+    for (const warning of pluginCheck.warnings) {
+        console.log("-- warning: " + warning + " --");
+    }
+
+    if (pluginCheck.plugins.length) {
+        console.log("-- plugins in the ship: " + pluginCheck.plugins.join(", ") + " --");
+    }
+
     // Part 2 of the split persistent chain: the kaiHEN bundle itself,
     // staged like a ship file at /kaihen/payload.js. src/chain-sd.mjs
     // (the split persist entry) loads and evals it after the promotion.
@@ -456,8 +595,8 @@ async function main() {
                 console.log(`-- staging ${missing.map(f => f.name).join(", ")} ` +
                 `(${(stagingTotal / 1048576).toFixed(1)} MiB) --`);
 
-                // kaiHEN 20261201 ships 62 MiB (the shared libraries are most
-                // of it). Try one sink for the lot; if the game heap rejects it,
+                // kaiHEN 1.0.0 ships about 63 MiB (the shared libraries are
+                // most of it). Try one sink for the lot; if the game heap rejects it,
                 // stage and materialize one file at a time so the peak
                 // allocation stays at the largest single file.
                 if (await beginSink(options.console, port, missing)) {

@@ -12,7 +12,7 @@ const {log, malloc, call_rop, read_bytes, write_bytes, closeHandle,
 export const RO_TITLE = 0x0400000000000037n;   // system RO title (launch + donor policy)
 export const HEN_TITLE = 0x040000000000003an;  // HEN title (bootstrap's own launch)
 
-export {SD_MANIFEST} from "./sd-layout.mjs";
+export {SD_MANIFEST, sdItemPaths} from "./sd-layout.mjs";
 
 // 30 ms per line, the emitStage cadence: the visual logger paints one
 // frame per yielded line, so the whole chain stays visible on the

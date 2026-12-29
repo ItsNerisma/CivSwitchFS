@@ -6,14 +6,14 @@
  *
  * Works on Linux, macOS and Windows. It checks the same SD_MANIFEST paths as
  * the console chain: required files fail the check (exit 1), optional files
- * only warn, and a legacy /kaihen/bin/bootstrap.bin is reported when the
- * canonical /kaihen/bootstrap.bin is missing.
+ * only warn, and the legacy /kaihen/bin/bootstrap.bin path is accepted when
+ * the canonical /kaihen/bootstrap.bin is missing.
  */
 
 import fs from "node:fs/promises";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
-import {SD_MANIFEST} from "../src/kaihen/sd-layout.mjs";
+import {SD_MANIFEST, sdItemPaths} from "../src/kaihen/sd-layout.mjs";
 
 const LEGACY_BOOTSTRAP_PATH = "/kaihen/bin/bootstrap.bin";
 
@@ -37,10 +37,23 @@ export async function checkSdTree(root) {
     const missingOptional = [];
 
     for (const [name, item] of Object.entries(SD_MANIFEST)) {
-        const target = sdTarget(root, item.path);
-        const info = await checkFile(target);
+        let info = {present: false, size: 0};
+        let resolvedPath = null;
+
+        for (const candidate of sdItemPaths(item)) {
+            const candidateInfo = await checkFile(sdTarget(root, candidate));
+
+            if (candidateInfo.present) {
+                info = candidateInfo;
+                resolvedPath = candidate;
+                break;
+            }
+        }
+
         const optional = Boolean(item.optional);
-        files.push({name, path: item.path, optional, present: info.present, size: info.size});
+        const legacy = Boolean(resolvedPath && resolvedPath !== item.path);
+        files.push({name, path: item.path, resolvedPath, optional,
+            present: info.present, size: info.size, legacy});
 
         if (!info.present) {
             if (optional) {
@@ -51,13 +64,13 @@ export async function checkSdTree(root) {
         }
     }
 
-    const legacy = await checkFile(sdTarget(root, LEGACY_BOOTSTRAP_PATH));
+    const legacyFile = await checkFile(sdTarget(root, LEGACY_BOOTSTRAP_PATH));
     return {
         root,
         files,
         missingRequired,
         missingOptional,
-        legacyBootstrap: legacy.present,
+        legacyBootstrap: legacyFile.present,
         ok: missingRequired.length === 0
     };
 }
@@ -79,16 +92,19 @@ function formatFileLine(file) {
     let detail = "missing";
 
     if (file.present) {
-        detail = file.size + " bytes";
+        detail = file.size + " bytes" +
+            (file.legacy ? " at " + file.resolvedPath : "");
     }
 
     return tag + " " + kind + " " + file.path + " (" + detail + ")";
 }
 
 function formatHint() {
-    return "Copy the contents of the kaiHEN release's sdcard/ folder to the SD root. " +
-        "For 20261201.1, also copy bootstrap.bin from the zip root to /kaihen/bootstrap.bin; " +
-        "newer releases already include it as sdcard/kaihen/bootstrap.bin.";
+    return "Copy the contents of the kaiHEN release's sdcard/ folder to the SD root; " +
+        "sdcard/ is the folder inside the release zip, not a path on the card. " +
+        "Releases through 1.0.0 ship bootstrap.bin at the zip root: copy it to " +
+        "/kaihen/bootstrap.bin. A release whose sdcard/ folder contains kaihen/bootstrap.bin " +
+        "lands at the same path. The older /kaihen/bin/bootstrap.bin path is still accepted.";
 }
 
 export function formatSdReport(report) {
@@ -98,8 +114,11 @@ export function formatSdReport(report) {
         lines.push(formatFileLine(file));
     }
 
-    if (report.missingRequired.includes("/kaihen/bootstrap.bin") && report.legacyBootstrap) {
-        lines.push("Legacy bootstrap found at " + LEGACY_BOOTSTRAP_PATH + ": copy it to /kaihen/bootstrap.bin.");
+    const bootstrap = report.files.find(file => file.name === "bootstrap");
+
+    if (bootstrap?.legacy) {
+        lines.push("Using legacy bootstrap at " + bootstrap.resolvedPath +
+            " (copy it to " + bootstrap.path + ").");
     }
 
     if (!report.ok) {
@@ -111,7 +130,7 @@ export function formatSdReport(report) {
     lines.push("SD layout OK: all required kaiHEN files present.");
 
     if (report.missingOptional.length > 0) {
-        lines.push("Optional files missing (R-held hbmenu and OunceShell may not work): " +
+        lines.push("Optional files missing (R-held hbmenu, shared libraries, crash reports and bundled apps may not work): " +
             report.missingOptional.join(", "));
     }
 

@@ -8,7 +8,7 @@
 
 import coreRuntime from "./core/runtime.mjs";
 import {createContext, khLog, hex, check, stageDone,
-    stageRecord, arenaSlots, ensureArena, SD_MANIFEST}
+    stageRecord, arenaSlots, ensureArena, SD_MANIFEST, sdItemPaths}
     from "./kaihen/state.mjs";
 import {armEndpoint, readFs, writeFs} from "./kaihen/endpoint.mjs";
 import {deriveLayout, findLoaderRoot, readThreadRing} from "./kaihen/layout.mjs";
@@ -118,19 +118,29 @@ async function sdFileStatus(context) {
     const manifest = globalThis.__KH_MANIFEST || SD_MANIFEST;
     const out = {};
     for (const [name, item] of Object.entries(manifest)) {
-        const entry = sdGetEntryType(context, sd, item.path);
+        let found = null;
 
-        if (!(entry.transport === 0 && entry.result === 0)) {
+        for (const candidate of sdItemPaths(item)) {
+            const entry = sdGetEntryType(context, sd, candidate);
+
+            if (entry.transport === 0 && entry.result === 0) {
+                found = candidate;
+                break;
+            }
+        }
+
+        if (!found) {
             out[name] = {present: false};
             continue;
         }
 
-        const handle = sdOpenFile(context, sd, item.path, 1);
+        const handle = sdOpenFile(context, sd, found, 1);
         try {
             const size = sdFileSize(context, handle);
             out[name] = {present: true, size: size.toString(),
                 expected: item.size,
-                ok: item.size === undefined || size === BigInt(item.size)};
+                ok: item.size === undefined || size === BigInt(item.size),
+                path: found, legacy: found !== item.path};
         } finally {
             closeHandle(handle);
         }
@@ -147,7 +157,8 @@ async function logSdFileStatus(status) {
         }
 
         if (item.ok) {
-            parts.push("SD file " + name + " ok");
+            parts.push("SD file " + name + " ok" +
+                (item.legacy ? " (legacy " + item.path + ")" : ""));
             continue;
         }
 
@@ -164,11 +175,28 @@ async function checkSdFiles(context) {
     const sd = openSdCard(context);
     const missingRequired = [];
     const missingOptional = [];
+    const paths = {};
+    const usedLegacy = [];
 
-    for (const item of Object.values(SD_MANIFEST)) {
-        const entry = sdGetEntryType(context, sd, item.path);
+    for (const [name, item] of Object.entries(SD_MANIFEST)) {
+        let found = null;
 
-        if (entry.transport === 0 && entry.result === 0) {
+        for (const candidate of sdItemPaths(item)) {
+            const entry = sdGetEntryType(context, sd, candidate);
+
+            if (entry.transport === 0 && entry.result === 0) {
+                found = candidate;
+                break;
+            }
+        }
+
+        if (found) {
+            paths[name] = found;
+
+            if (found !== item.path) {
+                usedLegacy.push({name, path: found, canonical: item.path});
+            }
+
             continue;
         }
 
@@ -178,7 +206,7 @@ async function checkSdFiles(context) {
             missingRequired.push(item.path);
         }
     }
-    return {missingRequired, missingOptional};
+    return {missingRequired, missingOptional, paths, usedLegacy};
 }
 
 export async function run() {
@@ -253,18 +281,25 @@ export async function run() {
     // launch stage consumes the boot, so a missing required file must stop
     // here, before any stage mutates state, with the exact paths to add.
     const sdFiles = await checkSdFiles(context);
+    context.sdPaths = sdFiles.paths;
 
     if (sdFiles.missingRequired.length) {
         await khLog("required kaiHEN files missing on the SD card: " +
             sdFiles.missingRequired.join(", "));
-        await khLog("copy the official kaiHEN release's sdcard/ folder to the SD card root and its bootstrap.bin to /kaihen/bootstrap.bin, then restart the game.");
+        await khLog("copy the official kaiHEN release's sdcard/ folder to the SD card root and its bootstrap.bin to /kaihen/bootstrap.bin (or /kaihen/bin/bootstrap.bin), then restart the game.");
         check(false, "missing required kaiHEN SD files: " +
             sdFiles.missingRequired.join(", "));
     }
 
     if (sdFiles.missingOptional.length) {
-        await khLog("WARNING: optional kaiHEN files missing (R-held hbmenu needs hbmenu.nro and /kaihen/lib): " +
+        await khLog("WARNING: optional kaiHEN files missing (R-held hbmenu, shared libraries, crash reports and bundled apps may not work): " +
             sdFiles.missingOptional.join(", "));
+    }
+
+    if (sdFiles.usedLegacy.length) {
+        await khLog("using legacy kaiHEN SD path: " +
+            sdFiles.usedLegacy.map(item => item.path + " (canonical " +
+                item.canonical + ")").join(", "));
     }
 
     // Reuse the signed RO policy captured on an earlier boot: a valid cache
@@ -535,8 +570,9 @@ export async function run() {
             // plain filesystem: prepareDonor converts that same session into
             // the donor domain, after which path commands no longer work on it.
             const sd = openSdCard(context);
-            context.bootstrapFile = sdReadFile(context, sd,
-                                               SD_MANIFEST.bootstrap.path,
+            const bootstrapPath = context.sdPaths && context.sdPaths.bootstrap ?
+                context.sdPaths.bootstrap : SD_MANIFEST.bootstrap.path;
+            context.bootstrapFile = sdReadFile(context, sd, bootstrapPath,
                                                0x100000);
             const roMain = sdReadFile(context, sd,
                                       SD_MANIFEST.ro.path, 0x100000);
