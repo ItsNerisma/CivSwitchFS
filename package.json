@@ -6,6 +6,7 @@
   "description": "CivSwitch FS privilege-escalation research payload",
   "scripts": {
     "build": "node tools/build.mjs",
+    "persist:build": "node tools/persist-build.mjs",
     "persist": "node tools/persist.mjs",
     "send": "node tools/send.mjs",
     "session": "node tools/session.mjs",

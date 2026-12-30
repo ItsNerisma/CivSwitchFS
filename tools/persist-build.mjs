@@ -1,5 +1,6 @@
 /** Build a standalone CivSwitchFS image, then the save installer that ships it. */
 
+import {createHash} from "node:crypto";
 import {deflateRawSync, inflateRawSync} from "node:zlib";
 import {mkdir, readFile, writeFile} from "node:fs/promises";
 import {createContext, runInContext} from "node:vm";
@@ -20,6 +21,9 @@ const Z85_DECODER = "function Z85(s){var A=" + JSON.stringify(Z85_ALPHABET) +
     ",m={},i,o=[],v;for(i=0;i<85;i++)m[A[i]]=i;" +
     "for(i=0;i<s.length;i+=5){v=(((m[s[i]]*85+m[s[i+1]])*85+m[s[i+2]])*85+m[s[i+3]])*85+m[s[i+4]];" +
     "o.push(v>>>24&255,v>>>16&255,v>>>8&255,v&255)}return o}";
+const SAVE_FILE_NAME = "XSTRIG.Civ7Save";
+const TEMPLATE_BYTES = 1_159_730;
+const TEMPLATE_SHA256 = "32fa8a0d6dd0a480d8e541e63ea44c4619bc6f7be4282cfc3cb6a4f6d305dfae";
 
 export async function buildPersistentImage(options = {}) {
     const debugPayload = options.debugPayload === true;
@@ -34,16 +38,18 @@ export async function buildPersistentImage(options = {}) {
     const corePath = options.corePath || path.join(PERSIST_DIR, "core.js");
     const templatePath = options.templatePath || path.join(PERSIST_DIR, "save_template.bin");
     const decoderPath = options.decoderPath || path.join(PERSIST_DIR, "compress_stage.js");
-    const outputDir = path.join(ROOT, "dist/persist");
+    const outputDir = options.outputDir === undefined ? path.join(ROOT, "dist/persist") : options.outputDir;
 
-    const [core, template, decoderSource, upstreamLicense, localLicense, packageJson] = await Promise.all([
-        readFile(corePath, "utf8"),
-        readFile(templatePath),
-        readFile(decoderPath, "utf8"),
-        readFile(path.join(PERSIST_DIR, "LICENSE"), "utf8"),
-        readFile(path.join(ROOT, "LICENSE"), "utf8"),
-        readFile(path.join(ROOT, "package.json"), "utf8")
-    ]);
+    const [core, template, decoderSource, saveCodecSource, upstreamLicense, localLicense, packageJson] =
+        await Promise.all([
+            readFile(corePath, "utf8"),
+            readFile(templatePath),
+            readFile(decoderPath, "utf8"),
+            readFile(path.join(PERSIST_DIR, "save-codec.js"), "utf8"),
+            readFile(path.join(PERSIST_DIR, "LICENSE"), "utf8"),
+            readFile(path.join(ROOT, "LICENSE"), "utf8"),
+            readFile(path.join(ROOT, "package.json"), "utf8")
+        ]);
 
     if (!upstreamLicense.includes("Copyright (c) 2026 Gezine") ||
         !upstreamLicense.includes("Permission is hereby granted")) {
@@ -149,6 +155,9 @@ export async function buildPersistentImage(options = {}) {
         debugPayload,
         minifyPayload
     };
+    const saveCodec = loadSaveCodec(saveCodecSource);
+    const save = buildTriggerSave(saveCodec, template, stage, image.hideTriggerText);
+    const saveSha256 = sha256Bytes(save);
     const sources = await Promise.all(["save-codec", "save-fs", "installer"].map(name =>
         readFile(path.join(PERSIST_DIR, name + ".js"), "utf8"))
     );
@@ -204,7 +213,10 @@ export async function buildPersistentImage(options = {}) {
         bytes: image.bytes,
         hideTriggerText: image.hideTriggerText,
         debugPayload: image.debugPayload,
-        minifyPayload: image.minifyPayload
+        minifyPayload: image.minifyPayload,
+        saveFile: SAVE_FILE_NAME,
+        saveBytes: save.length,
+        saveSha256: saveSha256
     };
 
     await mkdir(outputDir, {recursive: true});
@@ -212,6 +224,7 @@ export async function buildPersistentImage(options = {}) {
         writeFile(path.join(outputDir, "standalone.js"), stage, "ascii"),
         writeFile(path.join(outputDir, "persist-bootstrap.js"), bootstrapText, "ascii"),
         writeFile(path.join(outputDir, "save-template.bin"), template),
+        writeFile(path.join(outputDir, SAVE_FILE_NAME), save),
         writeFile(path.join(outputDir, "stage-probe.js"), probe, "ascii"),
         writeFile(path.join(outputDir, "LICENSE-CivSwitchFS.txt"), localLicense),
         writeFile(path.join(outputDir, "LICENSE-CivSwitch.txt"), upstreamLicense),
@@ -231,7 +244,34 @@ export async function buildPersistentImage(options = {}) {
         `${Buffer.byteLength(bootstrapText)} bytes; payload: ${Buffer.byteLength(payload)}` +
         ` bytes (${payloadMode}).`
     );
-    return {image, standalone, bootstrap: bootstrapText, manifest};
+    console.log(`Trigger save: ${SAVE_FILE_NAME} ${save.length} bytes; sha256 ${saveSha256}`);
+    return {image, standalone, bootstrap: bootstrapText, save, manifest};
+}
+
+function sha256Bytes(bytes) {
+    return createHash("sha256").update(bytes).digest("hex");
+}
+
+function loadSaveCodec(source) {
+    /*
+     * Run the codec in this realm: it checks Uint8Array instances, and a vm
+     * context would give it different constructors than the template buffer.
+     */
+    const scope = {};
+    const factory = new Function("window", source + "\nreturn window.__cfsSaveCodec;");
+    return factory(scope);
+}
+
+function buildTriggerSave(codec, template, stage, hideTriggerText) {
+    if (template.length !== TEMPLATE_BYTES || sha256Bytes(template) !== TEMPLATE_SHA256) {
+        throw new Error("Civ VII template fingerprint mismatch");
+    }
+
+    const templateBytes = new Uint8Array(template);
+    codec.inspectTemplate(templateBytes);
+    const save = codec.replace(templateBytes, stage, false, hideTriggerText);
+    codec.inspect(save);
+    return Buffer.from(save);
 }
 
 function withZ85Decoder(decoder) {
@@ -413,6 +453,9 @@ function readOptions(args) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
     try {
         await buildPersistentImage(readOptions(process.argv.slice(2)));
+        const savePath = "save:/0100c3601518c000/1000927456ed54c2a06815f1fdc5629d/saves/Single/" + SAVE_FILE_NAME;
+        console.log(`Copy dist/persist/${SAVE_FILE_NAME} to ${savePath} with a save manager that commits the save, ` +
+            "then restart the game and choose Load Game.");
     } catch (error) {
         console.error("Persistence build failed: " + error.message);
         process.exitCode = 1;
