@@ -4,7 +4,7 @@
 
 **FS privilege escalation for the Nintendo Switch 2, chained into a full kaiHEN boot.**
 
-[Install](#install) · [Usage](#usage) · [Manual kaiHEN boot](#booting-kaihen-manually) · [Troubleshooting](#troubleshooting) · [How it works](#how-it-works) · [Updating](#updating-from-civswitchfs) · [Credits](#credits)
+[Install](#install) · [Save placement](#place-the-save-directly) · [Usage](#usage) · [Manual kaiHEN boot](#booting-kaihen-manually) · [Troubleshooting](#troubleshooting) · [How it works](#how-it-works) · [Updating](#updating-from-civswitchfs) · [Credits](#credits)
 
 </div>
 
@@ -44,16 +44,6 @@ CivSwitchFS provides **access to FS privileges** through an elevated `fsp-srv` h
 9. HEN lasts until the console restarts. After a restart, launch Civ 7 and load the save again.
 
 **Tip:** Disable opening movies in Civ 7 settings -> Console.
-
-#### Update without reinstalling
-
-Build the save on your PC and copy it with a save manager that commits the save:
-
-```sh
-npm run persist:build -- --chain
-```
-
-`dist/persist/XSTRIG.Civ7Save` goes to `save:/0100c3601518c000/1000927456ed54c2a06815f1fdc5629d/saves/Single/XSTRIG.Civ7Save`, then restart Civilization VII and load it. Use `--split` instead of `--chain` for the split install.
 
 #### Log relay (optional)
 
@@ -100,6 +90,28 @@ The chain reads the official kaiHEN SD layout directly. After promotion it check
 If one is missing it lists the missing paths and stops before launching. Optional files (`/hbmenu.nro`, `/kaihen/lib/*`, `/kaihen/system.json`, `/kaihen/bin/creport/rtld`, `/switch/ounceshell/ounceshell.nro`, `/switch/hpak.nro`) only produce a warning. The old `/kaihen/kaihen-civswitch.json` and `/kaihen/civswitchfs-skipcheck` files are no longer read. The layout matches kaiHEN 1.0.0 as well as 20261201 and 20261201.1; older builds without `/kaihen/bin/attach/subsdk` stop with that path listed.
 
 Our releases add `/kaihen/payload.js` for the split persistent install (`--split`); the embedded install (`--chain`) and `tools/kaihen.mjs` do not need it.
+
+---
+
+### Place the save directly
+
+Use this to update without the network install, or to install manually when you can write Civ VII save data. Close Civilization VII first and keep a backup of the old save.
+
+Build the save (`--chain` for the embedded install, `--split` for the split install):
+
+```sh
+npm run persist:build -- --chain
+```
+
+With [sw2-webfile-manager](https://github.com/ItsNerisma/sw2-webfile-manager#edit-a-game-save) running on the console, upload and commit it in one command:
+
+```sh
+npm run persist:upload -- <console-ip>
+```
+
+Web File Manager listens on port 7777 by default; `--port <port>` selects another port. Without Web File Manager, copy `dist/persist/XSTRIG.Civ7Save` to `save:/0100c3601518c000/1000927456ed54c2a06815f1fdc5629d/saves/Single/XSTRIG.Civ7Save` with any save manager that commits the savedata. That is `save:/saves/Single/XSTRIG.Civ7Save` inside the game save, shown under the application ID and profile.
+
+Restart Civilization VII and load the save. Manual placement skips the installer's `AppOptions.txt` patch; disable intro cinematics in game settings. The split install also needs `/kaihen/payload.js` from the release on the SD card.
 
 ---
 
