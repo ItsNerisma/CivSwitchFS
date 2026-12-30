@@ -4,7 +4,7 @@
 
 **Filesystem privilege escalation for the Nintendo Switch 2, through the Civilization VII chat exploit.**
 
-[Install](#install) · [Usage](#usage) · [How it works](#how-it-works) · [Follow-up payloads](#follow-up-payloads) · [Troubleshooting](#troubleshooting) · [Credits](#credits)
+[Install](#install) · [Save placement](#place-the-save-directly) · [Usage](#usage) · [How it works](#how-it-works) · [Follow-up payloads](#follow-up-payloads) · [Troubleshooting](#troubleshooting) · [Credits](#credits)
 
 </div>
 
@@ -43,13 +43,27 @@ Wait for `Installed. Restart the game, then Load a game.` before continuing. The
 
 Restart Civilization VII and load the prepared save. Later launches start the exploit and payload from the save with no computer or network connection.
 
-To update without replaying the persistence install, build the save on your PC and copy it with a save manager that commits the save:
+---
+
+### Place the save directly
+
+Use this to update without the network install, or to install manually when you can write Civ VII save data. Close Civilization VII first and keep a backup of the old save.
+
+Build the save:
 
 ```bash
 npm run persist:build
 ```
 
-`dist/persist/XSTRIG.Civ7Save` goes to `save:/0100c3601518c000/1000927456ed54c2a06815f1fdc5629d/saves/Single/XSTRIG.Civ7Save`, then restart Civilization VII and load it.
+With [sw2-webfile-manager](https://github.com/ItsNerisma/sw2-webfile-manager#edit-a-game-save) running on the console, upload and commit it in one command:
+
+```bash
+npm run persist:upload -- <console-ip>
+```
+
+Web File Manager listens on port 7777 by default; `--port <port>` selects another port. Without Web File Manager, copy `dist/persist/XSTRIG.Civ7Save` to `save:/0100c3601518c000/1000927456ed54c2a06815f1fdc5629d/saves/Single/XSTRIG.Civ7Save` with any save manager that commits the savedata. That is `save:/saves/Single/XSTRIG.Civ7Save` inside the game save, shown under the application ID and profile.
+
+Restart Civilization VII and load the save. Manual placement skips the installer's `AppOptions.txt` patch; disable intro cinematics in the game settings if needed.
 
 ---
 
