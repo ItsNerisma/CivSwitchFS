@@ -1,9 +1,10 @@
-/** Upload the built XSTRIG.Civ7Save to the console through sw2-webfile-manager. */
+/** Build and upload XSTRIG.Civ7Save to the console through sw2-webfile-manager. */
 
 import {readFile} from "node:fs/promises";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
-import {ROOT} from "./bundle.mjs";
+import {normalizeRelayHost, normalizeRelayPort, ROOT} from "./bundle.mjs";
+import {buildPersistentImage} from "./persist-build.mjs";
 
 export const SAVE_PATH = "/0100c3601518c000/1000927456ed54c2a06815f1fdc5629d/saves/Single/XSTRIG.Civ7Save";
 const DEFAULT_PORT = 7777;
@@ -64,12 +65,38 @@ export async function uploadSave({host, port = DEFAULT_PORT, filePath = SAVE_FIL
     return {path: SAVE_PATH, bytes: bytes.length, replaced: reply.replaced === true};
 }
 
-function usage() {
-    return "Usage: npm run persist:upload -- <console-ip> [--port 7777] [--file path]";
+export async function buildAndUpload({host, port = DEFAULT_PORT, filePath = SAVE_FILE, build = true,
+    buildOptions = {}, fetchImpl = fetch, onBuilt = null}) {
+    if (build) {
+        await buildPersistentImage(buildOptions);
+    }
+
+    if (onBuilt) {
+        onBuilt();
+    }
+
+    return uploadSave({host, port, filePath, fetchImpl});
 }
 
-function parseArgs(args) {
-    const options = {host: "", port: DEFAULT_PORT, filePath: SAVE_FILE};
+function usage() {
+    return "Usage: npm run persist:upload -- <console-ip> [--port 7777] " +
+        "[--relay <pc-ip>] [--relay-port <port>] [--no-build] [--file path]";
+}
+
+export function parseArgs(args) {
+    const options = {
+        host: "",
+        port: DEFAULT_PORT,
+        filePath: "",
+        build: true,
+        debugPayload: false,
+        minifyPayload: true,
+        minifyPayloadSpecified: false,
+        relayHost: "",
+        relayPort: 0,
+        relaySpecified: false
+    };
+    let buildOptionSpecified = false;
 
     for (let index = 0; index < args.length; index++) {
         const arg = args[index];
@@ -93,6 +120,58 @@ function parseArgs(args) {
             }
 
             options.filePath = path.resolve(value);
+            options.build = false;
+            continue;
+        }
+
+        if (arg === "--no-build") {
+            options.build = false;
+            continue;
+        }
+
+        if (arg === "--debug-payload") {
+            options.debugPayload = true;
+            buildOptionSpecified = true;
+            continue;
+        }
+
+        if (arg === "--minify-payload") {
+            options.minifyPayload = true;
+            options.minifyPayloadSpecified = true;
+            buildOptionSpecified = true;
+            continue;
+        }
+
+        if (arg === "--no-minify-payload") {
+            options.minifyPayload = false;
+            options.minifyPayloadSpecified = true;
+            buildOptionSpecified = true;
+            continue;
+        }
+
+        if (arg === "--relay") {
+            const value = args[++index];
+
+            if (!value) {
+                throw new Error("Missing value for --relay: the IPv4 address of this machine");
+            }
+
+            options.relayHost = normalizeRelayHost(value);
+            options.relaySpecified = true;
+            buildOptionSpecified = true;
+            continue;
+        }
+
+        if (arg === "--relay-port") {
+            const value = args[++index];
+
+            if (!value) {
+                throw new Error("Missing value for --relay-port");
+            }
+
+            options.relayPort = normalizeRelayPort(value);
+            options.relaySpecified = true;
+            buildOptionSpecified = true;
             continue;
         }
 
@@ -115,17 +194,57 @@ function parseArgs(args) {
         throw new Error("Invalid port");
     }
 
+    if (options.debugPayload) {
+        if (options.minifyPayloadSpecified) {
+            throw new Error("Choose either --debug-payload or --minify-payload");
+        }
+
+        options.minifyPayload = false;
+    }
+
+    if (buildOptionSpecified && !options.build) {
+        throw new Error("Build options require a build; remove --no-build or --file");
+    }
+
     return options;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
     try {
         const options = parseArgs(process.argv.slice(2));
+        const filePath = options.filePath || SAVE_FILE;
 
         console.log("Close Civilization VII before uploading; the save is committed on write.");
-        console.log(`Uploading ${path.relative(ROOT, options.filePath)} to ${options.host}:${options.port}...`);
 
-        const result = await uploadSave(options);
+        if (options.build) {
+            console.log("Building the save...");
+
+            if (options.relayHost) {
+                let relayTarget = options.relayHost;
+
+                if (options.relayPort) {
+                    relayTarget += ":" + options.relayPort;
+                }
+
+                console.log("Log relay target: " + relayTarget);
+            }
+        } else {
+            console.log(`Uploading the existing ${path.relative(ROOT, filePath)}.`);
+        }
+
+        const result = await buildAndUpload({
+            host: options.host,
+            port: options.port,
+            filePath,
+            build: options.build,
+            buildOptions: {
+                debugPayload: options.debugPayload,
+                minifyPayload: options.minifyPayload,
+                relayHost: options.relayHost,
+                relayPort: options.relayPort
+            },
+            onBuilt: () => console.log(`Uploading ${path.relative(ROOT, filePath)} to ${options.host}:${options.port}...`)
+        });
         const action = result.replaced ? "Replaced" : "Created";
 
         console.log(`${action} save:/${result.path} (${result.bytes} bytes).`);

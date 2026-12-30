@@ -8,7 +8,7 @@ import http from "node:http";
 import {mkdtemp, rm, writeFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import path from "node:path";
-import {SAVE_PATH, uploadSave} from "./persist-upload.mjs";
+import {buildAndUpload, parseArgs, SAVE_PATH, uploadSave} from "./persist-upload.mjs";
 
 const received = [];
 let failNext = false;
@@ -73,7 +73,26 @@ try {
                          /Not a Civ VII save/);
     assert.equal(received.length, 2);
 
-    console.log("persist upload: request format and errors OK");
+    assert.equal(parseArgs(["192.168.1.20"]).build, true);
+    assert.equal(parseArgs(["192.168.1.20", "--no-build"]).build, false);
+
+    received.length = 0;
+
+    const buildDir = path.join(tempDir, "build");
+    const built = await buildAndUpload({
+        host: "127.0.0.1",
+        port,
+        filePath: path.join(buildDir, "XSTRIG.Civ7Save"),
+        build: true,
+        buildOptions: {outputDir: buildDir, minifyPayload: true}
+    });
+
+    assert.ok(built.bytes > 1024, "built save is " + built.bytes + " bytes");
+    assert.equal(received.length, 1);
+    assert.equal(received[0].body.subarray(0, 4).toString("latin1"), "CIV7");
+    assert.equal(received[0].query.get("path"), SAVE_PATH);
+
+    console.log("persist upload: request format, errors and automatic build OK");
 } finally {
     server.close();
     await rm(tempDir, {recursive: true, force: true});
