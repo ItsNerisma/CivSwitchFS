@@ -105,8 +105,6 @@ With [sw2-webfile-manager](https://github.com/ItsNerisma/sw2-webfile-manager#edi
 npm run persist:upload -- <console-ip>
 ```
 
-The tool builds the embedded chain (`--chain`) by default; add `--split` for the split install. It builds `dist/persist/XSTRIG.Civ7Save`, uploads it to the save, and Web File Manager commits the write. It accepts the same build options as `persist:build`, for example `--relay <pc-ip>`. Web File Manager listens on port 7777 by default; add `--port <port>` for another port. Add `--no-build` to upload the existing file without rebuilding.
-
 #### Without Web File Manager
 
 Build the save (`--chain` for the embedded install, `--split` for the split install):
@@ -121,7 +119,7 @@ Then copy `dist/persist/XSTRIG.Civ7Save` to:
 save:/0100c3601518c000/1000927456ed54c2a06815f1fdc5629d/saves/Single/XSTRIG.Civ7Save
 ```
 
-Any save manager that commits the savedata works. Inside the game save, that file is `save:/saves/Single/XSTRIG.Civ7Save`; save managers show the application ID and profile in front of it. The split install also needs `/kaihen/payload.js` from the release on the SD card.
+Any save manager that commits the savedata works. The split install also needs `/kaihen/payload.js` from the release on the SD card.
 
 #### After placement
 
