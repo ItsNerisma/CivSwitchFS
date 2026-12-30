@@ -252,9 +252,6 @@ export async function buildPersistentImage(options = {}) {
         ` bytes (${payloadMode}).`
     );
     console.log(`Trigger save: ${SAVE_FILE_NAME} ${save.length} bytes; sha256 ${saveSha256}`);
-    console.log(`Copy it to save:/saves/Single/${SAVE_FILE_NAME} with a save manager that commits the savedata, ` +
-        "then restart the game and choose Load Game.");
-    console.log("No installation was started.");
     return {image, standalone, bootstrap: bootstrapText, save, manifest};
 }
 
@@ -482,6 +479,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
         }
 
         await buildPersistentImage(options);
+        const savePath = "save:/0100c3601518c000/1000927456ed54c2a06815f1fdc5629d/saves/Single/" + SAVE_FILE_NAME;
+        console.log(`Copy dist/persist/${SAVE_FILE_NAME} to ${savePath} with a save manager that commits the save.`);
+        console.log("With sw2-webfile-manager running on the console: npm run persist:upload -- <console-ip>");
+        console.log("Close Civilization VII before replacing the save, then restart it and choose Load Game.");
     } catch (error) {
         console.error("Persistence build failed: " + error.message);
         process.exitCode = 1;
